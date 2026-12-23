@@ -83,7 +83,6 @@ import {
   calcRmFormulaQtyFromWeightKg as calculateRmQtyFromWeightKg,
   resolveRmSapWeightKg as resolveRmRowWeightKg,
 } from "../services/rmDataService";
-import { copyFirestoreRmToD1ReadOnly } from "../services/d1RmClient";
 
 interface RmSheetManagementProps {
   activeMode?: RmModeTab;
@@ -679,96 +678,6 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
   const [rmSapItems, setRmSapItems] = useState<RmSapMasterItem[]>([]);
   const [rmSapChunkCount, setRmSapChunkCount] = useState<number>(0);
   const [isRefreshingStock, setIsRefreshingStock] = useState<boolean>(false);
-  const [isCopyingToD1, setIsCopyingToD1] = useState<boolean>(false);
-
-  const canCopyRmToD1 =
-    canAccessSubMenu("rm.inbound") || canAccessSubMenu("admin.workforce");
-
-  const handleOneWayCopyToD1 = async () => {
-    if (isCopyingToD1) return;
-    const confirm = await Swal.fire({
-      title: isThai
-        ? "คัดลอกข้อมูล RM เดิมเข้า Cloudflare D1"
-        : "Copy Existing RM Data to Cloudflare D1",
-      html: `<div style="font-size:13px;line-height:1.6;text-align:left">
-        ${
-          isThai
-            ? `ระบบจะ<b>อ่านข้อมูลอย่างเดียว</b>จากฐานข้อมูลเดิม (Firebase) เพื่อนำมาคัดลอกลง Cloudflare D1:<br/>
-        • สต๊อกเหล็กแผ่น RM ทั้งหมด<br/>
-        • ประวัติรับเข้า / จ่ายออก / ย้ายช่อง (ย้อนหลัง 180 วัน)<br/>
-        • แผนจัดเตรียมจ่าย (Staging Orders)<br/>
-        • ผังคลัง รายชื่อเครื่องจักร และตำแหน่งช่อง FAC03<br/>
-        • ข้อมูล SAP Master RM<br/><br/>
-        <span style="color:#107e3e;font-weight:600">✓ ไม่แก้ไข ไม่ลบ และไม่กระทบข้อมูลใน Firebase เดิม</span>`
-            : `This performs a <b>read-only</b> one-way copy from Firebase to Cloudflare D1:<br/>
-        • RM steel sheet stock<br/>
-        • Transaction history (last 180 days)<br/>
-        • Staging orders<br/>
-        • Layouts, machines &amp; FAC03 slot positions<br/>
-        • SAP Master RM chunks<br/><br/>
-        <span style="color:#107e3e;font-weight:600">✓ Never modifies or deletes existing Firebase data</span>`
-        }
-      </div>`,
-      icon: "question",
-      showCancelButton: true,
-      confirmButtonText: isThai ? "เริ่มคัดลอก" : "Start Copy",
-      cancelButtonText: isThai ? "ยกเลิก" : "Cancel",
-      confirmButtonColor: "#087eaf",
-    });
-    if (!confirm.isConfirmed) return;
-
-    setIsCopyingToD1(true);
-    try {
-      const summary = await copyFirestoreRmToD1ReadOnly();
-      const refreshed = await refreshAllRmDataFromCloud();
-      setRmStock(refreshed.stockRecords);
-      onStockSummaryChange?.(refreshed.stockRecords);
-      setRmSapItems(refreshed.sapItems);
-      setRmSapChunkCount(refreshed.sapChunkCount);
-      onLogTransaction?.(
-        `คัดลอกข้อมูลเหล็กแผ่น RM เข้า Cloudflare D1 (${summary.stock} สต๊อก, ${summary.transactions} ประวัติ, ${summary.staging} Staging, ${summary.layouts} ผัง/ตั้งค่า, SAP ${summary.sapItems} รายการ)`,
-        "D1-RM-MIGRATION",
-        "Completed"
-      );
-      await Swal.fire({
-        title: isThai ? "คัดลอกข้อมูล RM เรียบร้อย" : "RM Data Copied Successfully",
-        html: `<div style="font-size:13px;line-height:1.65;text-align:left">
-          • ${isThai ? "สต๊อกเหล็กแผ่น RM" : "Stock records"}: <b>${summary.stock.toLocaleString()}</b> ${isThai ? "รายการ" : ""}<br/>
-          • ${isThai ? "ประวัติรายการ" : "Transactions"}: <b>${summary.transactions.toLocaleString()}</b> ${isThai ? "รายการ" : ""}<br/>
-          • ${isThai ? "แผนจัดเตรียมจ่าย (Staging)" : "Staging orders"}: <b>${summary.staging.toLocaleString()}</b> ${isThai ? "รายการ" : ""}<br/>
-          • ${isThai ? "ผังคลัง / เครื่องจักร / FAC03" : "Layouts & configs"}: <b>${summary.layouts.toLocaleString()}</b> ${isThai ? "รายการ" : ""}<br/>
-          • SAP Master RM: <b>${summary.sapItems.toLocaleString()}</b> ${isThai ? `รายการ (${summary.sapChunks} ชิ้น)` : `items (${summary.sapChunks} chunks)`}<br/>
-          <span style="color:#64748b;font-size:12px">${
-            isThai ? "แหล่งข้อมูลต้นทาง: " : "Source: "
-          }${
-            summary.sourceDb === "original"
-              ? isThai
-                ? "ฐานข้อมูลเดิม (อ่านอย่างเดียว)"
-                : "Original database (read-only)"
-              : isThai
-              ? "ฐานข้อมูลปัจจุบัน (อ่านอย่างเดียว)"
-              : "Current database (read-only)"
-          }</span>
-        </div>`,
-        icon: "success",
-        confirmButtonColor: "#087eaf",
-      });
-    } catch (err) {
-      await Swal.fire({
-        title: isThai ? "คัดลอกไม่สำเร็จ" : "Copy Failed",
-        text:
-          err instanceof Error
-            ? err.message
-            : isThai
-            ? "กรุณาตรวจสอบการตั้งค่า Cloudflare D1"
-            : "Please check Cloudflare D1 configuration",
-        icon: "error",
-        confirmButtonColor: "#087eaf",
-      });
-    } finally {
-      setIsCopyingToD1(false);
-    }
-  };
 
   const handleRefreshStockData = async () => {
     if (isRefreshingStock) return;
@@ -3095,34 +3004,6 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {canCopyRmToD1 && (
-              <button
-                type="button"
-                onClick={() => void handleOneWayCopyToD1()}
-                disabled={isCopyingToD1}
-                className={`${FIORI_BTN_SECONDARY} hidden md:inline-flex`}
-                title={
-                  isThai
-                    ? "คัดลอกข้อมูล RM เดิมจาก Firebase (อ่านอย่างเดียว) มายัง Cloudflare D1"
-                    : "Read-only copy of existing RM data from Firebase into Cloudflare D1"
-                }
-              >
-                <RefreshCw
-                  size={12}
-                  className={isCopyingToD1 ? "animate-spin text-[#087eaf]" : "text-[#087eaf] dark:text-[#38bdf8]"}
-                />
-                <span>
-                  {isCopyingToD1
-                    ? isThai
-                      ? "กำลังคัดลอก..."
-                      : "Copying..."
-                    : isThai
-                    ? "คัดลอกข้อมูลเดิมเข้า D1"
-                    : "Copy to D1"}
-                </span>
-              </button>
-            )}
-
             <button
               type="button"
               onClick={() => setIsSapModalOpen(true)}

@@ -132,7 +132,6 @@ import {
   SlitQueryOptions,
   SAP_CHUNK_SIZE,
 } from "../services/slitDataService";
-import { copyFirestoreSlitToD1ReadOnly } from "../services/d1SlitClient";
 import { loadProtectedDraft, saveProtectedDraft } from "../utils/draftStorage";
 
 export interface SapMasterItem {
@@ -1060,89 +1059,6 @@ export function SlitFilmManagement({
     canAccessSubMenu("slit.movement_history");
   const canAccessSlitInboundOutbound = canAccessSubMenu("slit.inbound_outbound");
   const canAccessSlitReturn = canAccessSubMenu("slit.return_warehouse");
-  const canCopySlitToD1 =
-    canAccessSubMenu("slit.inbound_outbound") || canAccessSubMenu("admin.workforce");
-  const [isCopyingToD1, setIsCopyingToD1] = useState<boolean>(false);
-
-  const handleOneWayCopyToD1 = async () => {
-    if (isCopyingToD1) return;
-    const confirm = await Swal.fire({
-      title: isThai
-        ? "คัดลอกข้อมูลเหล็กสลิต / ฟิล์ม เดิมเข้า Cloudflare D1"
-        : "Copy Existing Slit/Film Data to Cloudflare D1",
-      html: `<div style="font-size:13px;line-height:1.6;text-align:left">
-        ${
-          isThai
-            ? `ระบบจะ<b>อ่านข้อมูลอย่างเดียว</b>จากฐานข้อมูลเดิม (Firebase) เพื่อนำมาคัดลอกลง Cloudflare D1:<br/>
-        • รายการรับเข้า / เบิกจ่ายทั้งหมด<br/>
-        • ใบเตรียมเบิก (Pick Lists)<br/>
-        • ข้อมูล SAP Master เหล็กสลิต / ฟิล์ม<br/>
-        • ผังคลัง / ตะกร้า 3D / ลำดับใบชั่งน้ำหนัก<br/>
-        • รายการตรวจสอบอุปกรณ์ &amp; ตารางกำลังพลแผนกสลิต<br/><br/>
-        <span style="color:#107e3e;font-weight:600">✓ ไม่แก้ไข ไม่ลบ และไม่กระทบข้อมูลใน Firebase เดิม</span>`
-            : `This performs a <b>read-only</b> one-way copy from Firebase to Cloudflare D1:<br/>
-        • All inbound &amp; outbound records<br/>
-        • Pick lists<br/>
-        • SAP Master Slit/Film chunks<br/>
-        • Space layout / 3D basket config / weight ticket sequence<br/>
-        • Equipment inspection logs &amp; workforce assignments<br/><br/>
-        <span style="color:#107e3e;font-weight:600">✓ Never modifies or deletes existing Firebase data</span>`
-        }
-      </div>`,
-      icon: "question",
-      showCancelButton: true,
-      confirmButtonText: isThai ? "เริ่มคัดลอก" : "Start Copy",
-      cancelButtonText: isThai ? "ยกเลิก" : "Cancel",
-      confirmButtonColor: "#087eaf",
-    });
-    if (!confirm.isConfirmed) return;
-
-    setIsCopyingToD1(true);
-    try {
-      const summary = await copyFirestoreSlitToD1ReadOnly();
-      invalidateSlitMemoryCache();
-      setManualRefreshTick((t) => t + 1);
-      onLogTransaction?.(
-        `คัดลอกข้อมูลเหล็กสลิต / ฟิล์ม เข้า Cloudflare D1 (${summary.inbound} รับเข้า, ${summary.outbound} เบิกจ่าย, ${summary.pickLists} Pick Lists, SAP ${summary.sapItems} รายการ, ${summary.configs} ผัง/ตั้งค่า, ${summary.equipmentItems} อุปกรณ์, ${summary.workforce} กำลังพล)`,
-        "D1-SLIT-MIGRATION",
-        "Completed"
-      );
-      await Swal.fire({
-        title: isThai ? "คัดลอกข้อมูลเหล็กสลิต / ฟิล์ม เรียบร้อย" : "Slit/Film Data Copied Successfully",
-        html: `<div style="font-size:13px;line-height:1.65;text-align:left">
-          • ${isThai ? "รับเข้า (Inbound)" : "Inbound"}: <b>${summary.inbound.toLocaleString()}</b> ${isThai ? "รายการ" : ""}<br/>
-          • ${isThai ? "เบิกจ่าย (Outbound)" : "Outbound"}: <b>${summary.outbound.toLocaleString()}</b> ${isThai ? "รายการ" : ""}<br/>
-          • ${isThai ? "ใบเตรียมเบิก (Pick Lists)" : "Pick Lists"}: <b>${summary.pickLists.toLocaleString()}</b> ${isThai ? "ใบ" : ""}<br/>
-          • SAP Master: <b>${summary.sapItems.toLocaleString()}</b> ${isThai ? `รายการ (${summary.sapChunks} ชิ้น)` : `items (${summary.sapChunks} chunks)`}<br/>
-          • ${isThai ? "ผังคลัง / ตะกร้า 3D / ตั้งค่า" : "Configs & layouts"}: <b>${summary.configs.toLocaleString()}</b> ${isThai ? "รายการ" : ""}<br/>
-          • ${isThai ? "อุปกรณ์ / ประวัติตรวจ" : "Equipment / logs"}: <b>${summary.equipmentItems.toLocaleString()}</b> / <b>${summary.equipmentLogs.toLocaleString()}</b><br/>
-          • ${isThai ? "ตารางกำลังพลสลิต" : "Workforce assignments"}: <b>${summary.workforce.toLocaleString()}</b> ${isThai ? "รายการ" : ""}<br/>
-          <span style="color:#64748b;font-size:12px">${
-            isThai ? "แหล่งข้อมูลต้นทาง: " : "Source: "
-          }${
-            summary.sourceDb === "original"
-              ? isThai
-                ? "ฐานข้อมูลเดิม (อ่านอย่างเดียว)"
-                : "Original database (read-only)"
-              : isThai
-              ? "ฐานข้อมูลปัจจุบัน (อ่านอย่างเดียว)"
-              : "Current database (read-only)"
-          }</span>
-        </div>`,
-        icon: "success",
-        confirmButtonColor: "#087eaf",
-      });
-    } catch (err) {
-      await Swal.fire({
-        title: isThai ? "คัดลอกไม่สำเร็จ" : "Copy Failed",
-        text: err instanceof Error ? err.message : String(err),
-        icon: "error",
-        confirmButtonColor: "#087eaf",
-      });
-    } finally {
-      setIsCopyingToD1(false);
-    }
-  };
 
   // Mode: Inbound vs Outbound vs Operator Receive vs Movement History vs Relocate Layout vs Stock Balance vs Space Management vs Return Warehouse vs Equipment Inspection vs Transfer Car Report vs TMT Recheck vs TMT Recheck Report
   const [internalMode, setInternalMode] = useState<"inbound" | "outbound" | "operator_receive" | "movement_history" | "relocate_layout" | "stock_balance" | "space_management" | "location_3d" | "return_warehouse" | "daily_report" | "equipment_inspection" | "workforce_management" | "transfer_car_report" | "tmt_recheck" | "tmt_recheck_report">("inbound");
@@ -7137,7 +7053,7 @@ export function SlitFilmManagement({
             )}
           </div>
 
-          {/* Utilities: Cloudflare D1 Badge, Copy Button, Cloud Status, Sound & Reset */}
+          {/* Utilities: Cloudflare D1 Badge, Cloud Status, Sound & Reset */}
           <div className="flex items-center gap-1.5 ml-auto flex-shrink-0 pt-1 sm:pt-0">
             <span
               className="hidden xl:inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-[4px] text-[11px] font-semibold bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800/60 text-sky-700 dark:text-sky-300 whitespace-nowrap"
@@ -7146,31 +7062,6 @@ export function SlitFilmManagement({
               <Database size={12} />
               <span>Cloudflare D1</span>
             </span>
-
-            {canCopySlitToD1 && (
-              <button
-                type="button"
-                onClick={() => void handleOneWayCopyToD1()}
-                disabled={isCopyingToD1}
-                className="hidden md:inline-flex min-h-[34px] items-center justify-center gap-1.5 rounded-[4px] border border-[#b9c9d2] bg-white px-[10px] py-[6px] !text-[12px] font-semibold leading-tight text-[#075985] hover:bg-[#edf7fb] hover:border-[#087eaf] dark:border-[#1e3a5f] dark:bg-[#0d1b33] dark:text-[#38bdf8] dark:hover:bg-[#152b4f] disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
-                title={
-                  isThai
-                    ? "คัดลอกข้อมูลเหล็กสลิต / ฟิล์ม เดิมจาก Firebase (อ่านอย่างเดียว) มายัง Cloudflare D1"
-                    : "Read-only copy of existing Slit/Film data from Firebase into Cloudflare D1"
-                }
-              >
-                <RefreshCw size={13} className={isCopyingToD1 ? "animate-spin" : ""} />
-                <span>
-                  {isCopyingToD1
-                    ? isThai
-                      ? "กำลังคัดลอก..."
-                      : "Copying..."
-                    : isThai
-                    ? "คัดลอกข้อมูลเดิมเข้า D1"
-                    : "Copy to D1"}
-                </span>
-              </button>
-            )}
 
             <button
               type="button"
