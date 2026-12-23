@@ -1,0 +1,210 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // =========================================================================
+    // Project 1: tmt-wms-admin (Admin, Employees, Attendance, OT, Shifts, Warnings)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidWmsEmployee(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.employeeId is string && data.employeeId.size() <= 64
+        && data.employeeName is string && data.employeeName.size() <= 128
+        && data.role is string && data.role.size() <= 32
+        && data.employmentStatus in ['Active', 'Inactive']
+        && (!('allowedSections' in data) || (data.allowedSections is list && data.allowedSections.size() <= 10))
+        && (!('workShift' in data) || data.workShift in ['day', 'night'])
+        && (!('employeeGrade' in data) || data.employeeGrade in ['G0', 'G1', 'G2', 'G3', 'G4', 'G5', 'G6', 'G7', 'G8', 'G9'])
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 350000));
+    }
+
+    function isValidWmsVehicle(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.vehicleId is string && data.vehicleId.size() > 0 && data.vehicleId.size() <= 64
+        && data.vehicleType is string && data.vehicleType.size() <= 32
+        && data.activeStatus in ['Active', 'Inactive']
+        && data.operationalStatus is string && data.operationalStatus.size() <= 32
+        && (!('description' in data) || (data.description is string && data.description.size() <= 256))
+        && (!('registrationNumber' in data) || (data.registrationNumber is string && data.registrationNumber.size() <= 64))
+        && (!('department' in data) || (data.department is string && data.department.size() <= 128))
+        && (!('capacityTon' in data) || (data.capacityTon is number && data.capacityTon >= 0 && data.capacityTon <= 1000))
+        && (!('engineType' in data) || (data.engineType is string && data.engineType.size() <= 128));
+    }
+
+    function isValidWmsVehicleAssignment(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.workingDate is string && data.workingDate.size() <= 32
+        && data.vehicleId is string && data.vehicleId.size() <= 64
+        && (!('vehicleNumber' in data) || (data.vehicleNumber is string && data.vehicleNumber.size() <= 64))
+        && (!('driverName' in data) || (data.driverName is string && data.driverName.size() <= 128))
+        && (!('status' in data) || (data.status is string && data.status.size() <= 32));
+    }
+
+    function isValidWmsActivityLog(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.timestamp is string && data.timestamp.size() <= 64
+        && data.employeeId is string && data.employeeId.size() <= 64
+        && data.employeeName is string && data.employeeName.size() <= 128
+        && data.sectionId is string && data.sectionId.size() <= 32
+        && data.module is string && data.module.size() <= 128
+        && data.activity is string && data.activity.size() <= 500;
+    }
+
+    function isValidWmsWeeklyShiftSchedule(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 32
+        && data.weekStartYmd is string && data.weekStartYmd.size() == 10
+        && data.weekEndYmd is string && data.weekEndYmd.size() == 10
+        && data.workPattern in ['mon_sat', 'mon_sun']
+        && data.entries is map && data.entries.size() <= 1000
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidWmsDailyAttendance(data) {
+      return data.id is string && data.id.size() == 10 && data.id.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.dateYmd is string && data.dateYmd.size() == 10 && data.dateYmd == data.id
+        && data.entries is map && data.entries.size() <= 1000
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidWmsAttendanceSettings(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 64
+        && data.customLeaveTypes is list && data.customLeaveTypes.size() <= 100
+        && (data.customLeaveTypes.size() == 0 || (data.customLeaveTypes[0] is string && data.customLeaveTypes[0].size() <= 80))
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidWmsDailyOtPlan(data) {
+      return data.id is string && data.id.size() == 10 && data.id.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.dateYmd is string && data.dateYmd.size() == 10 && data.dateYmd == data.id
+        && data.entries is map && data.entries.size() <= 1000
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidWmsOtPlanSettings(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 64
+        && data.savedTasks is list && data.savedTasks.size() <= 200
+        && (data.savedTasks.size() == 0 || (data.savedTasks[0] is string && data.savedTasks[0].size() <= 200))
+        && data.lastTaskByEmployee is map && data.lastTaskByEmployee.size() <= 1000
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidWmsWarningLetter(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128 && isValidId(data.id)
+        && data.warningNo is string && data.warningNo.size() > 0 && data.warningNo.size() <= 64
+        && data.employeeId is string && data.employeeId.size() > 0 && data.employeeId.size() <= 64
+        && data.employeeName is string && data.employeeName.size() > 0 && data.employeeName.size() <= 128
+        && data.department is string && data.department.size() <= 128
+        && data.warningLevel in ['verbal', 'written_1', 'written_2', 'final', 'suspension']
+        && data.category is string && data.category.size() > 0 && data.category.size() <= 128
+        && data.subject is string && data.subject.size() > 0 && data.subject.size() <= 200
+        && data.incidentDate is string && data.incidentDate.size() == 10 && data.incidentDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.issueDate is string && data.issueDate.size() == 10 && data.issueDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.validityDays is number && data.validityDays >= 1 && data.validityDays <= 3650
+        && data.expiryDate is string && data.expiryDate.size() == 10 && data.expiryDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.issuedBy is string && data.issuedBy.size() > 0 && data.issuedBy.size() <= 128
+        && data.status in ['active', 'revoked']
+        && data.hasPdf is bool
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('jobPosition' in data) || (data.jobPosition is string && data.jobPosition.size() <= 128))
+        && (!('description' in data) || (data.description is string && data.description.size() <= 2000))
+        && (!('pdfFileName' in data) || (data.pdfFileName is string && data.pdfFileName.size() <= 255))
+        && (!('pdfFileSize' in data) || (data.pdfFileSize is number && data.pdfFileSize >= 0 && data.pdfFileSize <= 10485760))
+        && (!('pdfChunkCount' in data) || (data.pdfChunkCount is number && data.pdfChunkCount >= 0 && data.pdfChunkCount <= 24))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidWmsWarningLetterFileChunk(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128 && isValidId(data.id)
+        && data.warningId is string && data.warningId.size() > 0 && data.warningId.size() <= 128 && isValidId(data.warningId)
+        && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex < 24
+        && data.totalChunks is number && data.totalChunks >= 1 && data.totalChunks <= 24
+        && data.fileName is string && data.fileName.size() > 0 && data.fileName.size() <= 255
+        && data.mimeType in ['application/pdf']
+        && data.data is string && data.data.size() > 0 && data.data.size() <= 480000
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    match /wms_employees/{employeeId} {
+      allow read: if true;
+      allow create, update: if isValidId(employeeId) && isValidWmsEmployee(request.resource.data);
+      allow delete: if isValidId(employeeId);
+    }
+
+    match /wms_vehicles/{vehicleId} {
+      allow read: if true;
+      allow create, update: if isValidId(vehicleId) && isValidWmsVehicle(request.resource.data);
+      allow delete: if isValidId(vehicleId);
+    }
+
+    match /wms_vehicle_assignments/{assignmentId} {
+      allow read: if true;
+      allow create, update: if isValidId(assignmentId) && isValidWmsVehicleAssignment(request.resource.data);
+      allow delete: if isValidId(assignmentId);
+    }
+
+    match /wms_activity_logs/{logId} {
+      allow read: if true;
+      allow create, update: if isValidId(logId) && isValidWmsActivityLog(request.resource.data);
+      allow delete: if isValidId(logId);
+    }
+
+    match /wms_weekly_shift_schedules/{weekId} {
+      allow read: if true;
+      allow create, update: if isValidId(weekId) && isValidWmsWeeklyShiftSchedule(request.resource.data);
+      allow delete: if isValidId(weekId);
+    }
+
+    match /wms_daily_attendance/{dateId} {
+      allow read: if true;
+      allow create, update: if isValidId(dateId) && isValidWmsDailyAttendance(request.resource.data);
+      allow delete: if isValidId(dateId);
+    }
+
+    match /wms_attendance_settings/{configId} {
+      allow read: if true;
+      allow create, update: if isValidId(configId) && isValidWmsAttendanceSettings(request.resource.data);
+      allow delete: if isValidId(configId);
+    }
+
+    match /wms_daily_ot_plans/{dateId} {
+      allow read: if true;
+      allow create, update: if isValidId(dateId) && isValidWmsDailyOtPlan(request.resource.data);
+      allow delete: if isValidId(dateId);
+    }
+
+    match /wms_ot_plan_settings/{configId} {
+      allow read: if true;
+      allow create, update: if isValidId(configId) && isValidWmsOtPlanSettings(request.resource.data);
+      allow delete: if isValidId(configId);
+    }
+
+    match /wms_warning_letters/{warningId} {
+      allow read: if true;
+      allow create, update: if isValidId(warningId) && isValidWmsWarningLetter(request.resource.data);
+      allow delete: if isValidId(warningId);
+    }
+
+    match /wms_warning_letter_files/{chunkId} {
+      allow read: if true;
+      allow create, update: if isValidId(chunkId) && isValidWmsWarningLetterFileChunk(request.resource.data);
+      allow delete: if isValidId(chunkId);
+    }
+
+    match /test/{docId} {
+      allow read: if true;
+    }
+  }
+}

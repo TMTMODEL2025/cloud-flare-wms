@@ -1,0 +1,427 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // =========================================================================
+    // Project 5: tmt-wms-fleet (Fleet / Material Handling · Daily Buckets + EV)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidMhTransfer(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.transferCode is string && data.transferCode.size() <= 64
+        && (!('delayReason' in data) || (data.delayReason is string && data.delayReason.size() <= 500))
+        && (!('delayReasonUpdatedBy' in data) || (data.delayReasonUpdatedBy is string && data.delayReasonUpdatedBy.size() <= 128))
+        && (!('delayReasonUpdatedAt' in data) || (data.delayReasonUpdatedAt is string && data.delayReasonUpdatedAt.size() <= 64));
+    }
+
+    function isValidMhMaintenance(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.workOrderNo is string && data.workOrderNo.size() <= 64
+        && (!('requesterName' in data) || (data.requesterName is string && data.requesterName.size() <= 128))
+        && (!('vendorName' in data) || (data.vendorName is string && data.vendorName.size() <= 128))
+        && (!('vehicleId' in data) || (data.vehicleId is string && data.vehicleId.size() <= 64))
+        && (!('repairType' in data) || (data.repairType is string && data.repairType.size() <= 128))
+        && (!('repairDescription' in data) || (data.repairDescription is string && data.repairDescription.size() <= 1000))
+        && (!('workflowStage' in data) || (data.workflowStage is string && data.workflowStage.size() <= 64))
+        && (!('supervisorStatus' in data) || (data.supervisorStatus is string && data.supervisorStatus.size() <= 64))
+        && (!('managerStatus' in data) || (data.managerStatus is string && data.managerStatus.size() <= 64))
+        && (!('partsCost' in data) || (data.partsCost is number && data.partsCost >= 0))
+        && (!('laborCost' in data) || (data.laborCost is number && data.laborCost >= 0))
+        && (!('estimatedCost' in data) || (data.estimatedCost is number && data.estimatedCost >= 0))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000))
+        && (!('supervisorNotes' in data) || (data.supervisorNotes is string && data.supervisorNotes.size() <= 1000))
+        && (!('spareParts' in data) || (data.spareParts is list && data.spareParts.size() <= 100))
+        && (!('photos' in data) || (data.photos is list && data.photos.size() <= 9 && (data.photos.size() == 0 || (data.photos[0] is map && data.photos[0].dataUrl is string && data.photos[0].dataUrl.size() <= 350000))));
+    }
+
+    function isValidMhFuelStock(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.transactionNo is string && data.transactionNo.size() <= 64;
+    }
+
+    function isValidMhTireStock(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.transactionNo is string && data.transactionNo.size() <= 64
+        && (!('dotCode' in data) || (data.dotCode is string && data.dotCode.size() <= 16))
+        && (!('manufactureDate' in data) || (data.manufactureDate is string && data.manufactureDate.size() <= 32))
+        && (!('lotNo' in data) || (data.lotNo is string && data.lotNo.size() <= 64))
+        && (!('storageLocation' in data) || (data.storageLocation is string && data.storageLocation.size() <= 64));
+    }
+
+    function isValidMhTireStockPolicy(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.policyScope in ['global', 'sku']
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('skuKey' in data) || (data.skuKey is string && data.skuKey.size() <= 200))
+        && (!('tireSize' in data) || (data.tireSize is string && data.tireSize.size() <= 128))
+        && (!('brand' in data) || (data.brand is string && data.brand.size() <= 64))
+        && (!('defaultMinStock' in data) || (data.defaultMinStock is number && data.defaultMinStock >= 0 && data.defaultMinStock <= 10000))
+        && (!('defaultReorderPoint' in data) || (data.defaultReorderPoint is number && data.defaultReorderPoint >= 0 && data.defaultReorderPoint <= 10000))
+        && (!('defaultMaxStock' in data) || (data.defaultMaxStock is number && data.defaultMaxStock >= 0 && data.defaultMaxStock <= 10000))
+        && (!('defaultReorderWindowDays' in data) || (data.defaultReorderWindowDays is number && data.defaultReorderWindowDays >= 1 && data.defaultReorderWindowDays <= 3650))
+        && (!('defaultWarningBeforeDays' in data) || (data.defaultWarningBeforeDays is number && data.defaultWarningBeforeDays >= 0 && data.defaultWarningBeforeDays <= 365))
+        && (!('defaultLeadTimeDays' in data) || (data.defaultLeadTimeDays is number && data.defaultLeadTimeDays >= 0 && data.defaultLeadTimeDays <= 365))
+        && (!('defaultMaxShelfLifeMonths' in data) || (data.defaultMaxShelfLifeMonths is number && data.defaultMaxShelfLifeMonths >= 1 && data.defaultMaxShelfLifeMonths <= 240))
+        && (!('defaultShelfWarningMonths' in data) || (data.defaultShelfWarningMonths is number && data.defaultShelfWarningMonths >= 0 && data.defaultShelfWarningMonths <= 120))
+        && (!('defaultMaxServiceLifeMonths' in data) || (data.defaultMaxServiceLifeMonths is number && data.defaultMaxServiceLifeMonths >= 1 && data.defaultMaxServiceLifeMonths <= 240))
+        && (!('defaultMaxServiceLifeHours' in data) || (data.defaultMaxServiceLifeHours is number && data.defaultMaxServiceLifeHours >= 0 && data.defaultMaxServiceLifeHours <= 100000))
+        && (!('minStock' in data) || (data.minStock is number && data.minStock >= 0 && data.minStock <= 10000))
+        && (!('reorderPoint' in data) || (data.reorderPoint is number && data.reorderPoint >= 0 && data.reorderPoint <= 10000))
+        && (!('maxStock' in data) || (data.maxStock is number && data.maxStock >= 0 && data.maxStock <= 10000))
+        && (!('reorderWindowDays' in data) || (data.reorderWindowDays is number && data.reorderWindowDays >= 1 && data.reorderWindowDays <= 3650))
+        && (!('warningBeforeDays' in data) || (data.warningBeforeDays is number && data.warningBeforeDays >= 0 && data.warningBeforeDays <= 365))
+        && (!('leadTimeDays' in data) || (data.leadTimeDays is number && data.leadTimeDays >= 0 && data.leadTimeDays <= 365))
+        && (!('maxShelfLifeMonths' in data) || (data.maxShelfLifeMonths is number && data.maxShelfLifeMonths >= 1 && data.maxShelfLifeMonths <= 240))
+        && (!('maxServiceLifeMonths' in data) || (data.maxServiceLifeMonths is number && data.maxServiceLifeMonths <= 240 && data.maxServiceLifeMonths >= 1))
+        && (!('maxServiceLifeHours' in data) || (data.maxServiceLifeHours is number && data.maxServiceLifeHours >= 0 && data.maxServiceLifeHours <= 100000))
+        && (!('storageLocation' in data) || (data.storageLocation is string && data.storageLocation.size() <= 64))
+        && (!('preferredSupplier' in data) || (data.preferredSupplier is string && data.preferredSupplier.size() <= 128))
+        && (!('activeOrder' in data) || data.activeOrder == null || (data.activeOrder is map && data.activeOrder.size() <= 16))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidMhDailyDuty(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.workingDate is string && data.workingDate.size() <= 32
+        && data.employeeName is string && data.employeeName.size() <= 128
+        && data.workArea is string && data.workArea.size() <= 128
+        && data.vehicleNumber is string && data.vehicleNumber.size() <= 64
+        && data.shift is string && data.shift.size() <= 64
+        && data.team is string && data.team.size() <= 64
+        && (!('endTime' in data) || (data.endTime is string && data.endTime.size() <= 32));
+    }
+
+    function isValidMhDeliveryPoint(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.deliveryPoint is string && data.deliveryPoint.size() > 0 && data.deliveryPoint.size() <= 128
+        && data.gate is string && data.gate.size() <= 64;
+    }
+
+    function isValidMhPmSchedule(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.vehicleId is string && data.vehicleId.size() > 0 && data.vehicleId.size() <= 64
+        && data.pmCategory is string && data.pmCategory.size() <= 128
+        && (!('cycleDays' in data) || (data.cycleDays is number && data.cycleDays >= 0 && data.cycleDays <= 3650))
+        && (!('cycleMileageKm' in data) || (data.cycleMileageKm is number && data.cycleMileageKm >= 0 && data.cycleMileageKm <= 1000000))
+        && (!('startMileageKm' in data) || (data.startMileageKm is number && data.startMileageKm >= 0 && data.startMileageKm <= 10000000))
+        && (!('targetMileageKm' in data) || (data.targetMileageKm is number && data.targetMileageKm >= 0 && data.targetMileageKm <= 10000000))
+        && (!('currentMileageKm' in data) || (data.currentMileageKm is number && data.currentMileageKm >= 0 && data.currentMileageKm <= 10000000))
+        && (!('mileageDueDate' in data) || (data.mileageDueDate is string && data.mileageDueDate.size() <= 32))
+        && data.lastPmDate is string && data.lastPmDate.size() <= 32
+        && (!('nextPmDate' in data) || (data.nextPmDate is string && data.nextPmDate.size() <= 32))
+        && (!('scheduleStatus' in data) || data.scheduleStatus in ['Active', 'Paused'])
+        && (!('history' in data) || (data.history is list && data.history.size() <= 50));
+    }
+
+    function isValidMhPmMatrix(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.vehicleCategory in ['forklift', 'ev_tractor', 'diesel_tractor', 'sc_clamp']
+        && data.targetKey is string && data.targetKey.size() > 0 && data.targetKey.size() <= 64
+        && data.checks is map && data.checks.size() <= 100
+        && data.status in ['draft', 'submitted']
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('vehicleId' in data) || (data.vehicleId is string && data.vehicleId.size() <= 64))
+        && (!('itemColumnTitle' in data) || (data.itemColumnTitle is string && data.itemColumnTitle.size() <= 128))
+        && (!('columns' in data) || (data.columns is list && data.columns.size() <= 20))
+        && (!('rows' in data) || (data.rows is list && data.rows.size() <= 100))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128))
+        && (!('submittedAt' in data) || (data.submittedAt is string && data.submittedAt.size() <= 64))
+        && (!('submittedBy' in data) || (data.submittedBy is string && data.submittedBy.size() <= 128));
+    }
+
+    function isValidMhPreStartInspection(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.vehicleId is string && data.vehicleId.size() > 0 && data.vehicleId.size() <= 64
+        && data.inspectionDate is string && data.inspectionDate.size() <= 32
+        && (!('mileageKm' in data) || (data.mileageKm is number && data.mileageKm >= 0 && data.mileageKm <= 10000000))
+        && (!('operatingHours' in data) || (data.operatingHours is number && data.operatingHours >= 0 && data.operatingHours <= 1000000))
+        && (!('items' in data) || (data.items is list && data.items.size() <= 100))
+        && (!('supervisorConfirmed' in data) || data.supervisorConfirmed is bool)
+        && (!('supervisorConfirmedBy' in data) || (data.supervisorConfirmedBy is string && data.supervisorConfirmedBy.size() <= 128))
+        && (!('supervisorConfirmedById' in data) || (data.supervisorConfirmedById is string && data.supervisorConfirmedById.size() <= 64))
+        && (!('supervisorConfirmedAt' in data) || (data.supervisorConfirmedAt is string && data.supervisorConfirmedAt.size() <= 64))
+        && (!('supervisorComment' in data) || (data.supervisorComment is string && data.supervisorComment.size() <= 400));
+    }
+
+    function isValidMhPreStartTemplate(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.recordKind in ['item', 'category_config']
+        && data.category in ['diesel_tractor', 'ev_tractor', 'trailer', 'forklift', 'clamp_truck']
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('itemId' in data) || (data.itemId is string && data.itemId.size() <= 128))
+        && (!('orderNo' in data) || (data.orderNo is number && data.orderNo >= 0 && data.orderNo <= 500))
+        && (!('categoryThai' in data) || (data.categoryThai is string && data.categoryThai.size() <= 300))
+        && (!('categoryEnglish' in data) || (data.categoryEnglish is string && data.categoryEnglish.size() <= 500))
+        && (!('criteriaLines' in data) || (data.criteriaLines is list && data.criteriaLines.size() <= 20))
+        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 450000))
+        && (!('photoCleared' in data) || data.photoCleared is bool)
+        && (!('isCustom' in data) || data.isCustom is bool)
+        && (!('sectionId' in data) || data.sectionId in ['before_use', 'after_start', 'after_use_running'])
+        && (!('initialized' in data) || data.initialized is bool)
+        && (!('sections' in data) || (data.sections is list && data.sections.size() <= 10))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidMhEquipmentCheck(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.checkDate is string && data.checkDate.size() > 0 && data.checkDate.size() <= 32
+        && data.assignedEmployeeName is string && data.assignedEmployeeName.size() > 0 && data.assignedEmployeeName.size() <= 128
+        && data.supervisorName is string && data.supervisorName.size() > 0 && data.supervisorName.size() <= 128
+        && data.status in ['Pending', 'Passed', 'Defect']
+        && (!('shift' in data) || (data.shift is string && data.shift.size() <= 32))
+        && (!('team' in data) || (data.team is string && data.team.size() <= 32))
+        && (!('assignedEmployeeId' in data) || (data.assignedEmployeeId is string && data.assignedEmployeeId.size() <= 64))
+        && (!('supervisorNote' in data) || (data.supervisorNote is string && data.supervisorNote.size() <= 400))
+        && (!('tractorId' in data) || (data.tractorId is string && data.tractorId.size() <= 64))
+        && (!('tractorDescription' in data) || (data.tractorDescription is string && data.tractorDescription.size() <= 200))
+        && (!('trailerIds' in data) || (data.trailerIds is list && data.trailerIds.size() <= 12))
+        && (!('trailerDescriptions' in data) || (data.trailerDescriptions is list && data.trailerDescriptions.size() <= 12))
+        && (!('tractorMileageKm' in data) || (data.tractorMileageKm is number && data.tractorMileageKm >= 0 && data.tractorMileageKm <= 10000000))
+        && (!('checkItems' in data) || (data.checkItems is list && data.checkItems.size() <= 120))
+        && (!('inspectorNote' in data) || (data.inspectorNote is string && data.inspectorNote.size() <= 400))
+        && (!('checkedBy' in data) || (data.checkedBy is string && data.checkedBy.size() <= 128))
+        && (!('checkedAt' in data) || (data.checkedAt is string && data.checkedAt.size() <= 64));
+    }
+
+    function isValidMhFgQuickOption(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.optionType in ['product', 'origin', 'destination', 'transfer_type']
+        && data.value is string && data.value.size() > 0 && data.value.size() <= 160
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64
+        && (!('defaultTransferType' in data) || (data.defaultTransferType is string && data.defaultTransferType.size() <= 100))
+        && (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 128));
+    }
+
+    function isValidMhDailyBucket(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.domain in ['transfers', 'fuel', 'tire', 'daily_duty', 'prestart']
+        && data.dateYmd is string && data.dateYmd.size() == 10
+        && data.monthKey is string && data.monthKey.size() == 7
+        && data.shardIndex is number && data.shardIndex >= 1 && data.shardIndex <= 99
+        && (!('itemCount' in data) || (data.itemCount is number && data.itemCount >= 0 && data.itemCount <= 1000))
+        && (!('approxBytes' in data) || (data.approxBytes is number && data.approxBytes >= 0 && data.approxBytes <= 1048576))
+        && (!('items' in data) || (data.items is map && data.items.size() <= 500))
+        && (!('deletedIds' in data) || (data.deletedIds is map && data.deletedIds.size() <= 500))
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidMhMonthlySummary(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 64
+        && data.monthKey is string && data.monthKey.size() == 7
+        && data.year is number && data.year >= 2020 && data.year <= 2100
+        && data.month is number && data.month >= 1 && data.month <= 12
+        && (!('transfers' in data) || (data.transfers is map && data.transfers.size() <= 32))
+        && (!('movingCostByGroup' in data) || (data.movingCostByGroup is map && data.movingCostByGroup.size() <= 16))
+        && (!('fuel' in data) || (data.fuel is map && data.fuel.size() <= 16))
+        && (!('tire' in data) || (data.tire is map && data.tire.size() <= 16))
+        && (!('maintenance' in data) || (data.maintenance is map && data.maintenance.size() <= 16))
+        && (!('dailyDutyCount' in data) || (data.dailyDutyCount is number && data.dailyDutyCount >= 0 && data.dailyDutyCount <= 100000))
+        && (!('preStart' in data) || (data.preStart is map && data.preStart.size() <= 16))
+        && (!('migratedDomains' in data) || (data.migratedDomains is map && data.migratedDomains.size() <= 16))
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidMhVehiclePerfTargetConfig(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 64
+        && data.groupDefaults is map && data.groupDefaults.size() <= 16
+        && data.vehicleTargets is map && data.vehicleTargets.size() <= 500
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidMhVehicleMeterOverride(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 64
+        && data.monthKey is string && data.monthKey.size() == 7
+        && data.year is number && data.year >= 2020 && data.year <= 2100
+        && data.month is number && data.month >= 1 && data.month <= 12
+        && data.vehicles is map && data.vehicles.size() <= 500
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidEvChargerCode(code) {
+      return code is string && code.size() >= 2 && code.size() <= 16 && code.matches('^[A-Z0-9][A-Z0-9-]{1,15}$');
+    }
+
+    function isValidMhEvChargingSession(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.sessionCode is string && data.sessionCode.size() > 0 && data.sessionCode.size() <= 64
+        && isValidEvChargerCode(data.chargerId)
+        && data.vehicleId is string && data.vehicleId.size() > 0 && data.vehicleId.size() <= 64
+        && data.driverName is string && data.driverName.size() > 0 && data.driverName.size() <= 128
+        && data.workDate is string && data.workDate.size() >= 8 && data.workDate.size() <= 16
+        && data.monthKey is string && data.monthKey.size() == 7
+        && data.year is number && data.year >= 2020 && data.year <= 2100
+        && data.startOdometerKm is number && data.startOdometerKm >= 0 && data.startOdometerKm <= 10000000
+        && data.startHourMeter is number && data.startHourMeter >= 0 && data.startHourMeter <= 1000000
+        && data.startBatteryPct is number && data.startBatteryPct >= 0 && data.startBatteryPct <= 100
+        && data.tariffPeriod in ['peak', 'off_peak', 'normal']
+        && data.tariffRatePerKwh is number && data.tariffRatePerKwh >= 0 && data.tariffRatePerKwh <= 100
+        && data.status in ['charging', 'completed', 'cancelled']
+        && data.startTimeIso is string && data.startTimeIso.size() > 0 && data.startTimeIso.size() <= 64
+        && data.startTimeMs is number && data.startTimeMs > 0
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('driverEmployeeId' in data) || (data.driverEmployeeId is string && data.driverEmployeeId.size() <= 64))
+        && (!('shift' in data) || (data.shift is string && data.shift.size() <= 64))
+        && (!('previousOdometerKm' in data) || data.previousOdometerKm == null || (data.previousOdometerKm is number && data.previousOdometerKm >= 0 && data.previousOdometerKm <= 10000000))
+        && (!('previousHourMeter' in data) || data.previousHourMeter == null || (data.previousHourMeter is number && data.previousHourMeter >= 0 && data.previousHourMeter <= 1000000))
+        && (!('meterOverrideUsed' in data) || data.meterOverrideUsed is bool)
+        && (!('meterOverrideReason' in data) || (data.meterOverrideReason is string && data.meterOverrideReason.size() <= 300))
+        && (!('meterOverrideBy' in data) || (data.meterOverrideBy is string && data.meterOverrideBy.size() <= 128))
+        && (!('chargerPowerKw' in data) || (data.chargerPowerKw is number && data.chargerPowerKw >= 1 && data.chargerPowerKw <= 500))
+        && (!('estimatedTotalMinutes' in data) || (data.estimatedTotalMinutes is number && data.estimatedTotalMinutes >= 0 && data.estimatedTotalMinutes <= 10000))
+        && (!('estimatedFullTimeIso' in data) || (data.estimatedFullTimeIso is string && data.estimatedFullTimeIso.size() <= 64))
+        && (!('estimatedFullTimeMs' in data) || (data.estimatedFullTimeMs is number && data.estimatedFullTimeMs >= 0))
+        && (!('endTimeIso' in data) || (data.endTimeIso is string && data.endTimeIso.size() <= 64))
+        && (!('endTimeMs' in data) || (data.endTimeMs is number && data.endTimeMs >= 0))
+        && (!('endBatteryPct' in data) || (data.endBatteryPct is number && data.endBatteryPct >= 0 && data.endBatteryPct <= 100))
+        && (!('totalChargingMinutes' in data) || (data.totalChargingMinutes is number && data.totalChargingMinutes >= 0 && data.totalChargingMinutes <= 10000))
+        && (!('actualElapsedMinutes' in data) || (data.actualElapsedMinutes is number && data.actualElapsedMinutes >= 0 && data.actualElapsedMinutes <= 10000))
+        && (!('overtimeMinutes' in data) || (data.overtimeMinutes is number && data.overtimeMinutes >= 0 && data.overtimeMinutes <= 100000))
+        && (!('energyKwh' in data) || (data.energyKwh is number && data.energyKwh >= 0 && data.energyKwh <= 100000))
+        && (!('netCostThb' in data) || (data.netCostThb is number && data.netCostThb >= 0 && data.netCostThb <= 1000000))
+        && (!('stoppedBy' in data) || (data.stoppedBy is string && data.stoppedBy.size() <= 128))
+        && (!('stopMethod' in data) || data.stopMethod in ['operator', 'supervisor_force'])
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    function isValidMhEvCharger(data) {
+      return isValidEvChargerCode(data.id)
+        && isValidEvChargerCode(data.bayCode)
+        && data.id == data.bayCode
+        && data.bayStatus in ['available', 'maintenance']
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('label' in data) || (data.label is string && data.label.size() <= 80))
+        && (!('powerKw' in data) || (data.powerKw is number && data.powerKw >= 1 && data.powerKw <= 500))
+        && (!('maintenanceNote' in data) || (data.maintenanceNote is string && data.maintenanceNote.size() <= 300))
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128));
+    }
+
+    match /mh_transfers/{transferId} {
+      allow read: if true;
+      allow create, update: if isValidId(transferId) && isValidMhTransfer(request.resource.data);
+      allow delete: if isValidId(transferId);
+    }
+
+    match /mh_maintenance/{maintenanceId} {
+      allow read: if true;
+      allow create, update: if isValidId(maintenanceId) && isValidMhMaintenance(request.resource.data);
+      allow delete: if isValidId(maintenanceId);
+    }
+
+    match /mh_fuel_stock/{fuelTxId} {
+      allow read: if true;
+      allow create, update: if isValidId(fuelTxId) && isValidMhFuelStock(request.resource.data);
+      allow delete: if isValidId(fuelTxId);
+    }
+
+    match /mh_tire_stock/{tireTxId} {
+      allow read: if true;
+      allow create, update: if isValidId(tireTxId) && isValidMhTireStock(request.resource.data);
+      allow delete: if isValidId(tireTxId);
+    }
+
+    match /mh_tire_stock_policies/{policyId} {
+      allow read: if true;
+      allow create, update: if isValidId(policyId) && isValidMhTireStockPolicy(request.resource.data);
+      allow delete: if isValidId(policyId);
+    }
+
+    match /mh_daily_duty/{dutyId} {
+      allow read: if true;
+      allow create, update: if isValidId(dutyId) && isValidMhDailyDuty(request.resource.data);
+      allow delete: if isValidId(dutyId);
+    }
+
+    match /mh_delivery_points/{pointId} {
+      allow read: if true;
+      allow create, update: if isValidId(pointId) && isValidMhDeliveryPoint(request.resource.data);
+      allow delete: if isValidId(pointId);
+    }
+
+    match /mh_pm_schedules/{scheduleId} {
+      allow read: if true;
+      allow create, update: if isValidId(scheduleId) && isValidMhPmSchedule(request.resource.data);
+      allow delete: if isValidId(scheduleId);
+    }
+
+    match /mh_pm_matrix/{matrixId} {
+      allow read: if true;
+      allow create, update: if isValidId(matrixId) && isValidMhPmMatrix(request.resource.data);
+      allow delete: if isValidId(matrixId);
+    }
+
+    match /mh_prestart_inspections/{inspectionId} {
+      allow read: if true;
+      allow create, update: if isValidId(inspectionId) && isValidMhPreStartInspection(request.resource.data);
+      allow delete: if isValidId(inspectionId);
+    }
+
+    match /mh_prestart_templates/{templateDocId} {
+      allow read: if true;
+      allow create, update: if isValidId(templateDocId) && isValidMhPreStartTemplate(request.resource.data);
+      allow delete: if isValidId(templateDocId);
+    }
+
+    match /mh_equipment_checks/{checkId} {
+      allow read: if true;
+      allow create, update: if isValidId(checkId) && isValidMhEquipmentCheck(request.resource.data);
+      allow delete: if isValidId(checkId);
+    }
+
+    match /mh_fg_quick_options/{optionId} {
+      allow read: if true;
+      allow create, update: if isValidId(optionId) && isValidMhFgQuickOption(request.resource.data);
+      allow delete: if isValidId(optionId);
+    }
+
+    match /mh_daily_buckets/{bucketId} {
+      allow read: if true;
+      allow create, update: if isValidId(bucketId) && isValidMhDailyBucket(request.resource.data);
+      allow delete: if isValidId(bucketId);
+    }
+
+    match /mh_monthly_summaries/{summaryId} {
+      allow read: if true;
+      allow create, update: if isValidId(summaryId) && isValidMhMonthlySummary(request.resource.data);
+      allow delete: if isValidId(summaryId);
+    }
+
+    match /mh_vehicle_perf_targets/{configId} {
+      allow read: if true;
+      allow create, update: if isValidId(configId) && isValidMhVehiclePerfTargetConfig(request.resource.data);
+      allow delete: if isValidId(configId);
+    }
+
+    match /mh_vehicle_meter_overrides/{monthKey} {
+      allow read: if true;
+      allow create, update: if isValidId(monthKey) && isValidMhVehicleMeterOverride(request.resource.data);
+      allow delete: if isValidId(monthKey);
+    }
+
+    match /mh_ev_charging_sessions/{sessionId} {
+      allow read: if true;
+      allow create, update: if isValidId(sessionId) && isValidMhEvChargingSession(request.resource.data);
+      allow delete: if isValidId(sessionId);
+    }
+
+    match /mh_ev_chargers/{bayCode} {
+      allow read: if true;
+      allow create, update: if isValidId(bayCode) && isValidMhEvCharger(request.resource.data);
+      allow delete: if isValidId(bayCode);
+    }
+  }
+}

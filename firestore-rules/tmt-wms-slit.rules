@@ -1,0 +1,163 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // =========================================================================
+    // Project 2: tmt-wms-slit (Slit Film Warehouse · Daily Buckets + SAP Chunks)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidWarehouseDailyBucket(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.dateYmd is string && data.dateYmd.size() == 10
+        && data.monthKey is string && data.monthKey.size() == 7
+        && data.shardIndex is number && data.shardIndex >= 1 && data.shardIndex <= 99
+        && (!('itemCount' in data) || (data.itemCount is number && data.itemCount >= 0 && data.itemCount <= 1000))
+        && (!('approxBytes' in data) || (data.approxBytes is number && data.approxBytes >= 0 && data.approxBytes <= 1048576))
+        && (!('items' in data) || (data.items is map && data.items.size() <= 500))
+        && (!('deletedIds' in data) || (data.deletedIds is map && data.deletedIds.size() <= 1000))
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidInboundRecord(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.batch is string && data.batch.size() <= 32
+        && data.location is string && data.location.size() <= 64;
+    }
+
+    function isValidOutboundRecord(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.batch is string && data.batch.size() <= 32
+        && data.location is string && data.location.size() <= 64;
+    }
+
+    function isValidPickList(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.orderNo is string && data.orderNo.size() <= 64;
+    }
+
+    function isValidSapChunk(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.chunkIndex is number
+        && data.items is list && data.items.size() <= 1000;
+    }
+
+    function isValidSpaceConfig(data) {
+      return data.id is string && data.id.size() <= 128;
+    }
+
+    function isValidSlitEquipmentItem(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 128
+        && data.code is string && data.code.size() > 0 && data.code.size() <= 64
+        && data.area is string && data.area.size() > 0 && data.area.size() <= 128
+        && data.quantity is number && data.quantity >= 1 && data.quantity <= 99999
+        && data.status in ['ready', 'repair_needed', 'in_maintenance', 'out_of_service']
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && (!('lastInspector' in data) || (data.lastInspector is string && data.lastInspector.size() <= 128))
+        && (!('lastInspectionDate' in data) || (data.lastInspectionDate is string && data.lastInspectionDate.size() <= 64))
+        && (!('lastShift' in data) || data.lastShift in ['day', 'night'])
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidSlitEquipmentLog(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.equipmentId is string && data.equipmentId.size() > 0 && data.equipmentId.size() <= 128
+        && data.equipmentName is string && data.equipmentName.size() > 0 && data.equipmentName.size() <= 128
+        && data.equipmentCode is string && data.equipmentCode.size() > 0 && data.equipmentCode.size() <= 64
+        && data.area is string && data.area.size() > 0 && data.area.size() <= 128
+        && data.inspectionDate is string && data.inspectionDate.size() > 0 && data.inspectionDate.size() <= 32
+        && data.shift in ['day', 'night']
+        && data.status in ['ready', 'repair_needed', 'in_maintenance', 'out_of_service']
+        && data.inspector is string && data.inspector.size() > 0 && data.inspector.size() <= 128
+        && data.timestamp is string && data.timestamp.size() > 0 && data.timestamp.size() <= 64
+        && (!('remarks' in data) || (data.remarks is string && data.remarks.size() <= 500))
+        && (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function isValidSlitWorkforceAssignment(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.workingDate is string && data.workingDate.size() > 0 && data.workingDate.size() <= 32
+        && data.employeeName is string && data.employeeName.size() > 0 && data.employeeName.size() <= 128
+        && data.shift in ['day', 'night']
+        && data.area is string && data.area.size() > 0 && data.area.size() <= 128
+        && data.machineGroup in ['TM', 'CF', 'ML', 'ZF']
+        && data.duty is string && data.duty.size() > 0 && data.duty.size() <= 128
+        && data.status in ['active', 'standby', 'completed']
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64
+        && (!('employeeId' in data) || (data.employeeId is string && data.employeeId.size() <= 64))
+        && (!('department' in data) || (data.department is string && data.department.size() <= 128))
+        && (!('machineGroups' in data) || (data.machineGroups is list && data.machineGroups.size() <= 10 && (data.machineGroups.size() == 0 || data.machineGroups[0] is string)))
+        && (!('machines' in data) || (data.machines is list && data.machines.size() <= 50 && (data.machines.size() == 0 || data.machines[0] is string)))
+        && (!('notes' in data) || (data.notes is string && data.notes.size() <= 500))
+        && (!('assignedBy' in data) || (data.assignedBy is string && data.assignedBy.size() <= 128))
+        && (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    match /slit_inbound_buckets/{bucketId} {
+      allow read: if true;
+      allow create, update: if isValidId(bucketId) && isValidWarehouseDailyBucket(request.resource.data);
+      allow delete: if isValidId(bucketId);
+    }
+
+    match /slit_outbound_buckets/{bucketId} {
+      allow read: if true;
+      allow create, update: if isValidId(bucketId) && isValidWarehouseDailyBucket(request.resource.data);
+      allow delete: if isValidId(bucketId);
+    }
+
+    match /slit_inbound/{recordId} {
+      allow read: if true;
+      allow create, update: if isValidId(recordId) && isValidInboundRecord(request.resource.data);
+      allow delete: if isValidId(recordId);
+    }
+
+    match /slit_outbound/{recordId} {
+      allow read: if true;
+      allow create, update: if isValidId(recordId) && isValidOutboundRecord(request.resource.data);
+      allow delete: if isValidId(recordId);
+    }
+
+    match /slit_picklists/{orderId} {
+      allow read: if true;
+      allow create, update: if isValidId(orderId) && isValidPickList(request.resource.data);
+      allow delete: if isValidId(orderId);
+    }
+
+    match /slit_sap_chunks/{chunkId} {
+      allow read: if true;
+      allow create, update: if isValidId(chunkId) && isValidSapChunk(request.resource.data);
+      allow delete: if isValidId(chunkId);
+    }
+
+    match /slit_space_config/{configId} {
+      allow read: if true;
+      allow create, update: if isValidId(configId) && isValidSpaceConfig(request.resource.data);
+      allow delete: if isValidId(configId);
+    }
+
+    match /slit_equipment_items/{equipmentId} {
+      allow read: if true;
+      allow create, update: if isValidId(equipmentId) && isValidSlitEquipmentItem(request.resource.data);
+      allow delete: if isValidId(equipmentId);
+    }
+
+    match /slit_equipment_logs/{logId} {
+      allow read: if true;
+      allow create, update: if isValidId(logId) && isValidSlitEquipmentLog(request.resource.data);
+      allow delete: if isValidId(logId);
+    }
+
+    match /slit_workforce_assignments/{assignmentId} {
+      allow read: if true;
+      allow create, update: if isValidId(assignmentId) && isValidSlitWorkforceAssignment(request.resource.data);
+      allow delete: if isValidId(assignmentId);
+    }
+  }
+}

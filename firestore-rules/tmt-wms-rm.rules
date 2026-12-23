@@ -1,0 +1,111 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // =========================================================================
+    // Project 4: tmt-wms-rm (RM Steel Sheet Warehouse · Stock Chunks + Tx Buckets)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidWarehouseStockChunk(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.bucketIndex is number && data.bucketIndex >= 0 && data.bucketIndex <= 64
+        && data.shardIndex is number && data.shardIndex >= 1 && data.shardIndex <= 99
+        && (!('itemCount' in data) || (data.itemCount is number && data.itemCount >= 0 && data.itemCount <= 1000))
+        && (!('approxBytes' in data) || (data.approxBytes is number && data.approxBytes >= 0 && data.approxBytes <= 1048576))
+        && (!('items' in data) || (data.items is map && data.items.size() <= 500))
+        && (!('deletedIds' in data) || (data.deletedIds is map && data.deletedIds.size() <= 1000))
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidWarehouseDailyBucket(data) {
+      return data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.dateYmd is string && data.dateYmd.size() == 10
+        && data.monthKey is string && data.monthKey.size() == 7
+        && data.shardIndex is number && data.shardIndex >= 1 && data.shardIndex <= 99
+        && (!('itemCount' in data) || (data.itemCount is number && data.itemCount >= 0 && data.itemCount <= 1000))
+        && (!('approxBytes' in data) || (data.approxBytes is number && data.approxBytes >= 0 && data.approxBytes <= 1048576))
+        && (!('items' in data) || (data.items is map && data.items.size() <= 500))
+        && (!('deletedIds' in data) || (data.deletedIds is map && data.deletedIds.size() <= 1000))
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidRmStock(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.batch is string && data.batch.size() <= 128
+        && data.location is string && data.location.size() <= 64;
+    }
+
+    function isValidRmTransaction(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.batch is string && data.batch.size() <= 128
+        && data.txType is string && data.txType.size() <= 32;
+    }
+
+    function isValidRmStaging(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.orderNo is string && data.orderNo.size() <= 64;
+    }
+
+    function isValidRmLayout(data) {
+      return data.id is string && data.id.size() <= 128
+        && (
+          ('bayCode' in data && data.bayCode is string && data.bayCode.size() <= 64)
+          || ('machines' in data && data.machines is list && data.machines.size() <= 100)
+        );
+    }
+
+    function isValidRmSapChunk(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.chunkIndex is number
+        && data.items is list && data.items.size() <= 1000;
+    }
+
+    match /rm_stock_chunks/{chunkId} {
+      allow read: if true;
+      allow create, update: if isValidId(chunkId) && isValidWarehouseStockChunk(request.resource.data);
+      allow delete: if isValidId(chunkId);
+    }
+
+    match /rm_tx_buckets/{bucketId} {
+      allow read: if true;
+      allow create, update: if isValidId(bucketId) && isValidWarehouseDailyBucket(request.resource.data);
+      allow delete: if isValidId(bucketId);
+    }
+
+    match /rm_stock/{recordId} {
+      allow read: if true;
+      allow create, update: if isValidId(recordId) && isValidRmStock(request.resource.data);
+      allow delete: if isValidId(recordId);
+    }
+
+    match /rm_transactions/{txId} {
+      allow read: if true;
+      allow create, update: if isValidId(txId) && isValidRmTransaction(request.resource.data);
+      allow delete: if isValidId(txId);
+    }
+
+    match /rm_staging/{stagingId} {
+      allow read: if true;
+      allow create, update: if isValidId(stagingId) && isValidRmStaging(request.resource.data);
+      allow delete: if isValidId(stagingId);
+    }
+
+    match /rm_layouts/{layoutId} {
+      allow read: if true;
+      allow create, update: if isValidId(layoutId) && isValidRmLayout(request.resource.data);
+      allow delete: if isValidId(layoutId);
+    }
+
+    match /rm_sap_chunks/{chunkId} {
+      allow read: if true;
+      allow create, update: if isValidId(chunkId) && isValidRmSapChunk(request.resource.data);
+      allow delete: if isValidId(chunkId);
+    }
+  }
+}

@@ -1,0 +1,1386 @@
+{
+  "entities": {
+    "SlitInboundRecord": {
+      "title": "Slit Inbound Record",
+      "description": "Barcode scan record for inbound slit coil",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "mode": { "type": "string", "maxLength": 32 },
+        "scanTimestamp": { "type": "string", "maxLength": 64 },
+        "batch": { "type": "string", "maxLength": 32 },
+        "machine": { "type": "string", "maxLength": 32 },
+        "location": { "type": "string", "maxLength": 64 },
+        "previousLocation": { "type": "string", "maxLength": 64 },
+        "orderNo": { "type": "string", "maxLength": 64 },
+        "transferDocNo": { "type": "string", "maxLength": 64 },
+        "hasSapData": { "type": "boolean" },
+        "certThickness": { "type": "string", "maxLength": 32 },
+        "width": { "type": "string", "maxLength": 32 },
+        "weightKg": { "type": "number" },
+        "unrestricted": { "type": "string", "maxLength": 64 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "manufacturer": { "type": "string", "maxLength": 64 },
+        "storageLocation": { "type": "string", "maxLength": 64 },
+        "salesDoc": { "type": "string", "maxLength": 64 },
+        "materialNo": { "type": "string", "maxLength": 64 },
+        "targetThickness": { "type": "string", "maxLength": 32 },
+        "qualityClass": { "type": "string", "maxLength": 32 },
+        "description": { "type": "string", "maxLength": 256 },
+        "coilNo": { "type": "string", "maxLength": 64 },
+        "conditionText": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "batch", "location"]
+    },
+    "SlitOutboundRecord": {
+      "title": "Slit Outbound Record",
+      "description": "Barcode scan record for outbound slit coil",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "mode": { "type": "string", "maxLength": 32 },
+        "scanTimestamp": { "type": "string", "maxLength": 64 },
+        "batch": { "type": "string", "maxLength": 32 },
+        "machine": { "type": "string", "maxLength": 32 },
+        "location": { "type": "string", "maxLength": 64 },
+        "previousLocation": { "type": "string", "maxLength": 64 },
+        "orderNo": { "type": "string", "maxLength": 64 },
+        "hasSapData": { "type": "boolean" },
+        "certThickness": { "type": "string", "maxLength": 32 },
+        "width": { "type": "string", "maxLength": 32 },
+        "weightKg": { "type": "number" },
+        "unrestricted": { "type": "string", "maxLength": 64 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "manufacturer": { "type": "string", "maxLength": 64 },
+        "storageLocation": { "type": "string", "maxLength": 64 },
+        "salesDoc": { "type": "string", "maxLength": 64 },
+        "materialNo": { "type": "string", "maxLength": 64 },
+        "targetThickness": { "type": "string", "maxLength": 32 },
+        "qualityClass": { "type": "string", "maxLength": 32 },
+        "description": { "type": "string", "maxLength": 256 },
+        "coilNo": { "type": "string", "maxLength": 64 },
+        "conditionText": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "batch", "location"]
+    },
+    "SlitPickListOrder": {
+      "title": "Slit Pick List Order",
+      "description": "Pick list order with target items to dispatch",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "orderNo": { "type": "string", "maxLength": 64 },
+        "machine": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "orderNo"]
+    },
+    "SlitSapChunk": {
+      "title": "Slit SAP Master Data Chunk",
+      "description": "Bundled chunk of up to 800 SAP Master Data records to minimize Firestore read/write operations",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "chunkIndex": { "type": "number" },
+        "totalChunks": { "type": "number" },
+        "totalItems": { "type": "number" },
+        "itemCount": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "chunkIndex"]
+    },
+    "SlitWarehouseSpaceConfig": {
+      "title": "Slit Warehouse Space Configuration & Real-time Summary",
+      "description": "Real-time storage capacities, master basket layout, status overrides, and space summary metrics across buildings H, F, E9, E10, I",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id"]
+    },
+    "CoilStockRecord": {
+      "title": "Coil Stock Record",
+      "description": "Steel coil inventory record in the dedicated Coil warehouse database",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "batch": { "type": "string", "maxLength": 64 },
+        "coilNo": { "type": "string", "maxLength": 64 },
+        "location": { "type": "string", "maxLength": 64 },
+        "previousLocation": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "maxLength": 32 },
+        "weightKg": { "type": "number" },
+        "initialWeightKg": { "type": "number" },
+        "certThickness": { "type": "string", "maxLength": 32 },
+        "targetThickness": { "type": "string", "maxLength": 32 },
+        "width": { "type": "string", "maxLength": 32 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "manufacturer": { "type": "string", "maxLength": 64 },
+        "supplier": { "type": "string", "maxLength": 64 },
+        "machine": { "type": "string", "maxLength": 32 },
+        "orderNo": { "type": "string", "maxLength": 64 },
+        "materialNo": { "type": "string", "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 256 },
+        "skinpass": { "type": "string", "maxLength": 64 },
+        "storageLocation": { "type": "string", "maxLength": 64 },
+        "conditionText": { "type": "string", "maxLength": 256 },
+        "heatNo": { "type": "string", "maxLength": 64 },
+        "actualWeightKg": { "type": "number" },
+        "scanTimestamp": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "batch", "location"]
+    },
+    "CoilTransactionRecord": {
+      "title": "Coil Transaction Record",
+      "description": "Transaction log for steel coil inbound, staging, issue, and layout relocation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "txType": { "type": "string", "maxLength": 32 },
+        "batch": { "type": "string", "maxLength": 64 },
+        "coilNo": { "type": "string", "maxLength": 64 },
+        "weightKg": { "type": "number" },
+        "fromLocation": { "type": "string", "maxLength": 64 },
+        "toLocation": { "type": "string", "maxLength": 64 },
+        "machineId": { "type": "string", "maxLength": 32 },
+        "orderNo": { "type": "string", "maxLength": 64 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "width": { "type": "string", "maxLength": 32 },
+        "thickness": { "type": "string", "maxLength": 32 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "dateYmd": { "type": "string", "maxLength": 16 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "batch", "txType"]
+    },
+    "CoilStagingOrder": {
+      "title": "Coil Staging Order",
+      "description": "Staging / pick list order for preparing steel coils before machine issue",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "orderNo": { "type": "string", "maxLength": 64 },
+        "machineId": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "maxLength": 32 },
+        "createdDate": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "orderNo"]
+    },
+    "CoilLayoutZone": {
+      "title": "Coil Layout Zone",
+      "description": "Storage bay and layout zone configuration for steel coils",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "bayCode": { "type": "string", "maxLength": 64 },
+        "zoneName": { "type": "string", "maxLength": 128 },
+        "maxCapacityTons": { "type": "number" },
+        "maxCoils": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "bayCode"]
+    },
+    "CoilSapChunk": {
+      "title": "Coil SAP Master Data Chunk",
+      "description": "Bundled chunk of SAP Master Data for Steel Coils",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "chunkIndex": { "type": "number" },
+        "totalChunks": { "type": "number" },
+        "totalItems": { "type": "number" },
+        "itemCount": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "chunkIndex"]
+    },
+    "CoilInboundPlanDateDoc": {
+      "title": "Coil Inbound Plan Date Shard",
+      "description": "Date-sharded SAP ZMMR010 vendor packing list inbound plan for Coil warehouse capacity planning",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "delivDateYmd": { "type": "string", "maxLength": 16 },
+        "shardIndex": { "type": "number" },
+        "itemCount": { "type": "number" },
+        "totalWeightKg": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "delivDateYmd", "shardIndex", "itemCount", "totalWeightKg", "updatedAt"]
+    },
+    "MhTransferRecord": {
+      "title": "Material Handling Transfer Record",
+      "description": "Forklift / Material Handling internal transport operation record with 3-part weight breakdown, multi-trip batching, and 20-minute SLA timer",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "transferCode": { "type": "string", "maxLength": 64 },
+        "originFacility": { "type": "string", "maxLength": 128 },
+        "destinationFacility": { "type": "string", "maxLength": 128 },
+        "sku": { "type": "string", "maxLength": 64 },
+        "itemName": { "type": "string", "maxLength": 128 },
+        "productCategory": { "type": "string", "maxLength": 64 },
+        "transferType": { "type": "string", "maxLength": 64 },
+        "batchNumber": { "type": "string", "maxLength": 64 },
+        "palletId": { "type": "string", "maxLength": 64 },
+        "quantity": { "type": "number" },
+        "unit": { "type": "string", "maxLength": 32 },
+        "weightTon": { "type": "number" },
+        "fullBundles": { "type": "number" },
+        "weightPerBundleKg": { "type": "number" },
+        "remainderWeightKg": { "type": "number" },
+        "totalBundles": { "type": "number" },
+        "totalWeightKg": { "type": "number" },
+        "startTime": { "type": "string", "maxLength": 32 },
+        "startTimeMs": { "type": "number" },
+        "endTime": { "type": "string", "maxLength": 32 },
+        "endTimeMs": { "type": "number" },
+        "durationSeconds": { "type": "number" },
+        "durationMinutes": { "type": "number" },
+        "isSlaOverdue": { "type": "boolean" },
+        "tripIndex": { "type": "number" },
+        "totalTrips": { "type": "number" },
+        "batchGroupId": { "type": "string", "maxLength": 64 },
+        "recorderName": { "type": "string", "maxLength": 128 },
+        "workingDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "maxLength": 32 },
+        "priority": { "type": "string", "maxLength": 32 },
+        "vehicleNumber": { "type": "string", "maxLength": 64 },
+        "driverName": { "type": "string", "maxLength": 128 },
+        "workArea": { "type": "string", "maxLength": 128 },
+        "shift": { "type": "string", "maxLength": 64 },
+        "team": { "type": "string", "maxLength": 64 },
+        "transportCost": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "delayReason": { "type": "string", "maxLength": 500 },
+        "delayReasonUpdatedBy": { "type": "string", "maxLength": 128 },
+        "delayReasonUpdatedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "transferCode"]
+    },
+    "MhDailyDutyRecord": {
+      "title": "Material Handling Daily Duty Assignment",
+      "description": "Supervisor daily duty and manpower planning assignment mapping an employee to shift, forklift vehicle, work area, team A/B/C, and shift end time",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "workingDate": { "type": "string", "maxLength": 32 },
+        "employeeId": { "type": "string", "maxLength": 64 },
+        "employeeName": { "type": "string", "maxLength": 128 },
+        "workArea": { "type": "string", "maxLength": 128 },
+        "vehicleNumber": { "type": "string", "maxLength": 64 },
+        "shift": { "type": "string", "maxLength": 64 },
+        "team": { "type": "string", "maxLength": 64 },
+        "endTime": { "type": "string", "maxLength": 32 },
+        "supervisorName": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "workingDate", "employeeName", "workArea", "vehicleNumber", "shift", "team"]
+    },
+    "MhMaintenanceRecord": {
+      "title": "Material Handling Maintenance Record",
+      "description": "Forklift 3-stage maintenance and repair work order record (Employee Request -> Supervisor Inspection & Costing -> Manager Approval)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "workOrderNo": { "type": "string", "maxLength": 64 },
+        "requesterName": { "type": "string", "maxLength": 128 },
+        "vehicleId": { "type": "string", "maxLength": 64 },
+        "vehicleNumber": { "type": "string", "maxLength": 64 },
+        "vehicleType": { "type": "string", "maxLength": 64 },
+        "vehicleDescription": { "type": "string", "maxLength": 256 },
+        "repairType": { "type": "string", "maxLength": 128 },
+        "repairDescription": { "type": "string", "maxLength": 1000 },
+        "workflowStage": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "maxLength": 64 },
+        "workingDate": { "type": "string", "maxLength": 32 },
+        "spareParts": { "type": "array", "items": { "type": "object" } },
+        "partsCost": { "type": "number" },
+        "laborCost": { "type": "number" },
+        "estimatedCost": { "type": "number" },
+        "actualCost": { "type": "number" },
+        "technicianName": { "type": "string", "maxLength": 128 },
+        "vendorName": { "type": "string", "maxLength": 128 },
+        "workshopBay": { "type": "string", "maxLength": 128 },
+        "operatingHours": { "type": "number" },
+        "supervisorStatus": { "type": "string", "maxLength": 64 },
+        "supervisorName": { "type": "string", "maxLength": 128 },
+        "supervisorCheckedAt": { "type": "string", "maxLength": 64 },
+        "supervisorNotes": { "type": "string", "maxLength": 1000 },
+        "managerStatus": { "type": "string", "maxLength": 64 },
+        "managerName": { "type": "string", "maxLength": 128 },
+        "managerApprovedAt": { "type": "string", "maxLength": 64 },
+        "managerDecisionNote": { "type": "string", "maxLength": 1000 },
+        "progressStatus": { "type": "string", "maxLength": 64 },
+        "photos": { "type": "array", "items": { "type": "object" } },
+        "feedbackThread": { "type": "array", "items": { "type": "object" } },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "completedAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "workOrderNo"]
+    },
+    "MhFuelStockRecord": {
+      "title": "Material Handling Fuel Stock Record",
+      "description": "Forklift & fleet fuel stock inbound and outbound transaction record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "transactionNo": { "type": "string", "maxLength": 64 },
+        "date": { "type": "string", "maxLength": 32 },
+        "time": { "type": "string", "maxLength": 32 },
+        "transactionType": { "type": "string", "maxLength": 32 },
+        "fuelType": { "type": "string", "maxLength": 64 },
+        "liters": { "type": "number" },
+        "pricePerLiter": { "type": "number" },
+        "totalCost": { "type": "number" },
+        "driverOrReceiver": { "type": "string", "maxLength": 128 },
+        "recordedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "transactionNo"]
+    },
+    "MhTireStockRecord": {
+      "title": "Material Handling Tire Stock Record",
+      "description": "Forklift & fleet tire stock inbound and replacement outbound record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "transactionNo": { "type": "string", "maxLength": 64 },
+        "date": { "type": "string", "maxLength": 32 },
+        "time": { "type": "string", "maxLength": 32 },
+        "transactionType": { "type": "string", "maxLength": 32 },
+        "tireSize": { "type": "string", "maxLength": 128 },
+        "brand": { "type": "string", "maxLength": 64 },
+        "tireTypes": {
+          "type": "array",
+          "description": "Selected tire component types on inbound/outbound transaction (ยางนอก, ยางใน, ยางรอง)"
+        },
+        "qtyByType": {
+          "type": "object",
+          "description": "Tire quantities broken down by component type (outer, inner, flap)"
+        },
+        "unitCostByType": {
+          "type": "object",
+          "description": "Tire unit cost (THB) broken down by component type (outer, inner, flap)"
+        },
+        "compatibleVehicles": {
+          "type": "array",
+          "description": "Vehicle and trailer IDs compatible with this tire size"
+        },
+        "qty": { "type": "number" },
+        "unitCost": { "type": "number" },
+        "totalCost": { "type": "number" },
+        "dotCode": { "type": "string", "maxLength": 16 },
+        "manufactureDate": { "type": "string", "maxLength": 32 },
+        "lotNo": { "type": "string", "maxLength": 64 },
+        "storageLocation": { "type": "string", "maxLength": 64 },
+        "technicianOrReceiver": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "transactionNo"]
+    },
+    "MhTireStockPolicyRecord": {
+      "title": "Material Handling Tire Stock Policy & Procurement Record",
+      "description": "Global default policy or per-SKU override for forklift tire inventory thresholds (Min/ROP/Max), post-withdrawal reorder window, FIFO/in-service aging limits, storage location, and active PR/PO replenishment status",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "policyScope": { "type": "string", "enum": ["global", "sku"], "maxLength": 16 },
+        "skuKey": { "type": "string", "maxLength": 200 },
+        "tireSize": { "type": "string", "maxLength": 128 },
+        "brand": { "type": "string", "maxLength": 64 },
+        "defaultMinStock": { "type": "number" },
+        "defaultReorderPoint": { "type": "number" },
+        "defaultMaxStock": { "type": "number" },
+        "defaultReorderWindowDays": { "type": "number" },
+        "defaultWarningBeforeDays": { "type": "number" },
+        "defaultLeadTimeDays": { "type": "number" },
+        "defaultMaxShelfLifeMonths": { "type": "number" },
+        "defaultShelfWarningMonths": { "type": "number" },
+        "defaultMaxServiceLifeMonths": { "type": "number" },
+        "defaultMaxServiceLifeHours": { "type": "number" },
+        "minStock": { "type": "number" },
+        "reorderPoint": { "type": "number" },
+        "maxStock": { "type": "number" },
+        "reorderWindowDays": { "type": "number" },
+        "warningBeforeDays": { "type": "number" },
+        "leadTimeDays": { "type": "number" },
+        "maxShelfLifeMonths": { "type": "number" },
+        "maxServiceLifeMonths": { "type": "number" },
+        "maxServiceLifeHours": { "type": "number" },
+        "storageLocation": { "type": "string", "maxLength": 64 },
+        "preferredSupplier": { "type": "string", "maxLength": 128 },
+        "activeOrder": { "type": "object" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "policyScope", "updatedAt"]
+    },
+    "MhDeliveryPointRecord": {
+      "title": "Material Handling Delivery Point",
+      "description": "Configured buildings, delivery points, and gate numbers for Material Handling transport origin/destination selection",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "deliveryPoint": { "type": "string", "maxLength": 128 },
+        "gate": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "deliveryPoint", "gate"]
+    },
+    "MhPmScheduleRecord": {
+      "title": "Material Handling PM Schedule Record",
+      "description": "Preventive maintenance (PM) schedule, cycle interval (days and/or mileage km), due date tracking, and completion history per Material Handling vehicle",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "vehicleId": { "type": "string", "maxLength": 64 },
+        "vehicleNumber": { "type": "string", "maxLength": 64 },
+        "vehicleType": { "type": "string", "maxLength": 64 },
+        "vehicleDescription": { "type": "string", "maxLength": 256 },
+        "pmTitle": { "type": "string", "maxLength": 128 },
+        "pmCategory": { "type": "string", "maxLength": 128 },
+        "cycleDays": { "type": "number" },
+        "cycleHours": { "type": "number" },
+        "currentHours": { "type": "number" },
+        "cycleMileageKm": { "type": "number" },
+        "startMileageKm": { "type": "number" },
+        "targetMileageKm": { "type": "number" },
+        "currentMileageKm": { "type": "number" },
+        "mileageDueDate": { "type": "string", "maxLength": 32 },
+        "lastPmDate": { "type": "string", "maxLength": 32 },
+        "nextPmDate": { "type": "string", "maxLength": 32 },
+        "warningDaysBefore": { "type": "number" },
+        "responsibleTech": { "type": "string", "maxLength": 128 },
+        "checklistSummary": { "type": "string", "maxLength": 500 },
+        "estimatedCost": { "type": "number" },
+        "scheduleStatus": { "type": "string", "maxLength": 32 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "history": { "type": "array", "items": { "type": "object" } },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "vehicleId", "pmCategory", "lastPmDate"]
+    },
+    "MhPmMatrixRecord": {
+      "title": "Material Handling Interactive PM Matrix Record",
+      "description": "Interactive PM checklist matrix (Replace/Inspect/D/W/250H/500H/1000H/2000H) with editable headers and items per vehicle category or individual vehicle",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "vehicleCategory": { "type": "string", "enum": ["forklift", "ev_tractor", "diesel_tractor", "sc_clamp"], "maxLength": 32 },
+        "targetKey": { "type": "string", "maxLength": 64 },
+        "vehicleId": { "type": "string", "maxLength": 64 },
+        "itemColumnTitle": { "type": "string", "maxLength": 128 },
+        "columns": { "type": "array", "items": { "type": "object" } },
+        "rows": { "type": "array", "items": { "type": "object" } },
+        "checks": { "type": "object" },
+        "status": { "type": "string", "enum": ["draft", "submitted"], "maxLength": 32 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "submittedAt": { "type": "string", "maxLength": 64 },
+        "submittedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "vehicleCategory", "targetKey", "checks", "status", "updatedAt"]
+    },
+    "MhPreStartInspectionRecord": {
+      "title": "Material Handling Pre-Start Daily Inspection Record",
+      "description": "Daily vehicle pre-start inspection checklist and mileage/operating hours reading",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "vehicleId": { "type": "string", "maxLength": 64 },
+        "vehicleDescription": { "type": "string", "maxLength": 256 },
+        "operatorName": { "type": "string", "maxLength": 128 },
+        "shift": { "type": "string", "maxLength": 64 },
+        "operatingHours": { "type": "number" },
+        "mileageKm": { "type": "number" },
+        "items": { "type": "array", "items": { "type": "object" } },
+        "overallResult": { "type": "string", "maxLength": 128 },
+        "inspectorSignature": { "type": "string", "maxLength": 128 },
+        "inspectionDate": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "supervisorConfirmed": { "type": "boolean" },
+        "supervisorConfirmedBy": { "type": "string", "maxLength": 128 },
+        "supervisorConfirmedById": { "type": "string", "maxLength": 64 },
+        "supervisorConfirmedAt": { "type": "string", "maxLength": 64 },
+        "supervisorComment": { "type": "string", "maxLength": 400 }
+      },
+      "required": ["id", "vehicleId", "inspectionDate"]
+    },
+    "MhEquipmentCheckRecord": {
+      "title": "Material Handling Tractor & Trailer Assigned Equipment Check",
+      "description": "Supervisor-allocated equipment check assignments for tractors (TT/TTEV) and trailers (TTL) with operator inspection results",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "checkDate": { "type": "string", "maxLength": 32 },
+        "shift": { "type": "string", "maxLength": 32 },
+        "team": { "type": "string", "maxLength": 32 },
+        "assignedEmployeeId": { "type": "string", "maxLength": 64 },
+        "assignedEmployeeName": { "type": "string", "maxLength": 128 },
+        "supervisorName": { "type": "string", "maxLength": 128 },
+        "supervisorNote": { "type": "string", "maxLength": 400 },
+        "tractorId": { "type": "string", "maxLength": 64 },
+        "tractorDescription": { "type": "string", "maxLength": 200 },
+        "trailerIds": { "type": "array", "items": { "type": "string" } },
+        "trailerDescriptions": { "type": "array", "items": { "type": "string" } },
+        "status": { "type": "string", "enum": ["Pending", "Passed", "Defect"], "maxLength": 32 },
+        "tractorMileageKm": { "type": "number" },
+        "checkItems": { "type": "array", "items": { "type": "object" } },
+        "inspectorNote": { "type": "string", "maxLength": 400 },
+        "checkedBy": { "type": "string", "maxLength": 128 },
+        "checkedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "checkDate", "assignedEmployeeName", "supervisorName", "status"]
+    },
+    "WmsEmployee": {
+      "title": "WMS Centralized Employee Record",
+      "description": "Centralized employee directory for Admin & Workforce, section-based Employee ID login, and menu permissions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "employeeId": { "type": "string", "maxLength": 64 },
+        "employeeName": { "type": "string", "maxLength": 128 },
+        "department": { "type": "string", "maxLength": 128 },
+        "jobPosition": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "maxLength": 32 },
+        "employeeGrade": { "type": "string", "enum": ["G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9"], "maxLength": 4 },
+        "phoneNumber": { "type": "string", "maxLength": 32 },
+        "employmentStatus": { "type": "string", "maxLength": 32 },
+        "allowedSections": { "type": "array", "items": { "type": "string" } },
+        "rbacMode": { "type": "string", "enum": ["default", "custom"], "maxLength": 16 },
+        "menuPermissions": { "type": "object", "description": "Granular per-submenu RBAC action map (subMenuId -> RbacAction[])" },
+        "rbacUpdatedAt": { "type": "string", "maxLength": 64 },
+        "rbacUpdatedBy": { "type": "string", "maxLength": 128 },
+        "workShift": { "type": "string", "enum": ["day", "night"], "maxLength": 16 },
+        "photoUrl": { "type": "string", "maxLength": 350000 },
+        "licenseType": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "employeeId", "employeeName", "role", "employmentStatus"]
+    },
+    "WmsVehicle": {
+      "title": "WMS Centralized Vehicle Record",
+      "description": "Centralized vehicle fleet registry (Tractors TT-, Forklifts FL-, Trailers TTL-) shared across the entire warehouse",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "vehicleId": { "type": "string", "maxLength": 64 },
+        "number": { "type": "string", "maxLength": 64 },
+        "vehicleType": { "type": "string", "maxLength": 32 },
+        "type": { "type": "string", "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 256 },
+        "registrationNumber": { "type": "string", "maxLength": 64 },
+        "activeStatus": { "type": "string", "maxLength": 32 },
+        "operationalStatus": { "type": "string", "maxLength": 32 },
+        "department": { "type": "string", "maxLength": 128 },
+        "capacityTon": { "type": "number" },
+        "engineType": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "vehicleId", "vehicleType", "activeStatus", "operationalStatus"]
+    },
+    "WmsVehicleAssignment": {
+      "title": "WMS Vehicle Assignment Record",
+      "description": "Shared daily vehicle and driver dispatch assignment record across the warehouse",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "workingDate": { "type": "string", "maxLength": 32 },
+        "vehicleId": { "type": "string", "maxLength": 64 },
+        "vehicleNumber": { "type": "string", "maxLength": 64 },
+        "vehicleType": { "type": "string", "maxLength": 64 },
+        "driverId": { "type": "string", "maxLength": 64 },
+        "driverName": { "type": "string", "maxLength": 128 },
+        "shift": { "type": "string", "maxLength": 64 },
+        "workArea": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 32 },
+        "assignedBy": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "workingDate", "vehicleId"]
+    },
+    "WmsActivityLog": {
+      "title": "WMS Activity Audit Log",
+      "description": "Cross-module activity audit log stamped with logged-in employee ID, name, and section",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "dateYmd": { "type": "string", "maxLength": 16 },
+        "timeHm": { "type": "string", "maxLength": 16 },
+        "employeeId": { "type": "string", "maxLength": 64 },
+        "employeeName": { "type": "string", "maxLength": 128 },
+        "department": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "maxLength": 32 },
+        "sectionId": { "type": "string", "maxLength": 32 },
+        "sectionLabel": { "type": "string", "maxLength": 64 },
+        "module": { "type": "string", "maxLength": 128 },
+        "reference": { "type": "string", "maxLength": 128 },
+        "activity": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "timestamp", "employeeId", "employeeName", "sectionId", "module", "activity"]
+    },
+    "SlitEquipmentItem": {
+      "title": "Slit & Film Equipment Inspection Master Item",
+      "description": "Shared central registry of cranes, slings, chains, hooks, and safety equipment in the Slit/Film section",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 128 },
+        "code": { "type": "string", "maxLength": 64 },
+        "area": { "type": "string", "maxLength": 128 },
+        "quantity": { "type": "number" },
+        "status": { "type": "string", "maxLength": 32 },
+        "lastInspector": { "type": "string", "maxLength": 128 },
+        "lastInspectionDate": { "type": "string", "maxLength": 64 },
+        "lastShift": { "type": "string", "maxLength": 16 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "name", "code", "area", "quantity", "status", "createdAt"]
+    },
+    "SlitEquipmentLog": {
+      "title": "Slit & Film Equipment Inspection Log",
+      "description": "Shared central daily/shift equipment inspection history log across all devices",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "equipmentId": { "type": "string", "maxLength": 128 },
+        "equipmentName": { "type": "string", "maxLength": 128 },
+        "equipmentCode": { "type": "string", "maxLength": 64 },
+        "area": { "type": "string", "maxLength": 128 },
+        "inspectionDate": { "type": "string", "maxLength": 32 },
+        "shift": { "type": "string", "maxLength": 16 },
+        "status": { "type": "string", "maxLength": 32 },
+        "inspector": { "type": "string", "maxLength": 128 },
+        "remarks": { "type": "string", "maxLength": 500 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "equipmentId", "equipmentName", "equipmentCode", "area", "inspectionDate", "shift", "status", "inspector", "timestamp"]
+    },
+    "SlitWorkforceAssignment": {
+      "title": "Slit & Film Workforce Duty Assignment",
+      "description": "Workforce responsibility assignment for Slit/Film section mapping employee, shift, area/building, machine group (TM/CF/ML/ZF), specific machines, and duty",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "workingDate": { "type": "string", "maxLength": 32 },
+        "employeeId": { "type": "string", "maxLength": 64 },
+        "employeeName": { "type": "string", "maxLength": 128 },
+        "department": { "type": "string", "maxLength": 128 },
+        "shift": { "type": "string", "maxLength": 16 },
+        "area": { "type": "string", "maxLength": 128 },
+        "machineGroup": { "type": "string", "maxLength": 16 },
+        "machineGroups": { "type": "array", "items": { "type": "string" } },
+        "machines": { "type": "array", "items": { "type": "string" } },
+        "duty": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 32 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "assignedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "workingDate", "employeeName", "shift", "area", "machineGroup", "duty", "status", "createdAt"]
+    },
+    "WmsWeeklyShiftSchedule": {
+      "title": "WMS Weekly Shift Schedule",
+      "description": "Weekly workforce shift schedule (Mon-Sun) grouped by section, storing primary Day/Night shift and per-day overrides per employee",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 32 },
+        "weekStartYmd": { "type": "string", "maxLength": 16 },
+        "weekEndYmd": { "type": "string", "maxLength": 16 },
+        "workPattern": { "type": "string", "enum": ["mon_sat", "mon_sun"], "maxLength": 16 },
+        "entries": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "weekStartYmd", "weekEndYmd", "workPattern", "entries", "updatedAt"]
+    },
+    "RmStockRecord": {
+      "title": "RM Steel Sheet Stock Record",
+      "description": "Steel sheet (RM) inventory record for internal Batch, internal Bundle (BAHCH HU), and external inbound",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "inboundCategory": { "type": "string", "maxLength": 32 },
+        "inboundSubMode": { "type": "string", "maxLength": 32 },
+        "machine": { "type": "string", "maxLength": 32 },
+        "location": { "type": "string", "maxLength": 64 },
+        "previousLocation": { "type": "string", "maxLength": 64 },
+        "storageLocation": { "type": "string", "maxLength": 64 },
+        "materialNo": { "type": "string", "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 256 },
+        "batch": { "type": "string", "maxLength": 128 },
+        "batchHu": { "type": "string", "maxLength": 128 },
+        "certThickness": { "type": "string", "maxLength": 32 },
+        "width": { "type": "string", "maxLength": 32 },
+        "length": { "type": "string", "maxLength": 32 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "unrestricted": { "type": "string", "maxLength": 64 },
+        "manufacturer": { "type": "string", "maxLength": 128 },
+        "inboundQty": { "type": "number" },
+        "weightKg": { "type": "number" },
+        "initialWeightKg": { "type": "number" },
+        "status": { "type": "string", "maxLength": 32 },
+        "orderNo": { "type": "string", "maxLength": 64 },
+        "hasSapData": { "type": "boolean" },
+        "scanTimestamp": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "batch", "location"]
+    },
+    "RmTransactionRecord": {
+      "title": "RM Steel Sheet Transaction Record",
+      "description": "Transaction log for RM steel sheet inbound, staging, issue, return, and layout relocation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "txType": { "type": "string", "maxLength": 32 },
+        "inboundCategory": { "type": "string", "maxLength": 32 },
+        "inboundSubMode": { "type": "string", "maxLength": 32 },
+        "batch": { "type": "string", "maxLength": 128 },
+        "batchHu": { "type": "string", "maxLength": 128 },
+        "materialNo": { "type": "string", "maxLength": 64 },
+        "description": { "type": "string", "maxLength": 256 },
+        "inboundQty": { "type": "number" },
+        "weightKg": { "type": "number" },
+        "fromLocation": { "type": "string", "maxLength": 64 },
+        "toLocation": { "type": "string", "maxLength": 64 },
+        "storageLocation": { "type": "string", "maxLength": 64 },
+        "machineId": { "type": "string", "maxLength": 32 },
+        "orderNo": { "type": "string", "maxLength": 64 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "certThickness": { "type": "string", "maxLength": 32 },
+        "width": { "type": "string", "maxLength": 32 },
+        "length": { "type": "string", "maxLength": 32 },
+        "unrestricted": { "type": "string", "maxLength": 64 },
+        "manufacturer": { "type": "string", "maxLength": 128 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "dateYmd": { "type": "string", "maxLength": 16 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "batch", "txType"]
+    },
+    "RmStagingOrder": {
+      "title": "RM Steel Sheet Staging Order",
+      "description": "Staging / pick list order for preparing RM steel sheets",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "orderNo": { "type": "string", "maxLength": 64 },
+        "machineId": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "maxLength": 32 },
+        "createdDate": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "orderNo"]
+    },
+    "RmLayoutZone": {
+      "title": "RM Steel Sheet Layout Zone",
+      "description": "Storage bay and layout zone configuration for RM steel sheets",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "bayCode": { "type": "string", "maxLength": 64 },
+        "zoneName": { "type": "string", "maxLength": 128 },
+        "maxCapacityTons": { "type": "number" },
+        "maxBundles": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "bayCode"]
+    },
+    "RmSapChunk": {
+      "title": "RM Steel Sheet SAP Master Data Chunk",
+      "description": "Bundled chunk of SAP Master Data for RM Steel Sheet",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "chunkIndex": { "type": "number" },
+        "totalChunks": { "type": "number" },
+        "totalItems": { "type": "number" },
+        "itemCount": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "chunkIndex"]
+    },
+    "MhPreStartTemplateDoc": {
+      "title": "Material Handling Pre-Start Checklist Template Document",
+      "description": "Per-vehicle-category inspection checklist template item or category section config synced across devices",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "recordKind": { "type": "string", "enum": ["item", "category_config"] },
+        "category": { "type": "string", "enum": ["diesel_tractor", "ev_tractor", "trailer", "forklift", "clamp_truck"] },
+        "itemId": { "type": "string", "maxLength": 128 },
+        "orderNo": { "type": "number" },
+        "categoryThai": { "type": "string", "maxLength": 300 },
+        "categoryEnglish": { "type": "string", "maxLength": 500 },
+        "criteriaLines": { "type": "array", "items": { "type": "string" } },
+        "imageUrl": { "type": "string", "maxLength": 450000 },
+        "photoCleared": { "type": "boolean" },
+        "isCustom": { "type": "boolean" },
+        "sectionId": { "type": "string", "enum": ["before_use", "after_start", "after_use_running"] },
+        "initialized": { "type": "boolean" },
+        "sections": { "type": "array", "items": { "type": "object" } },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "recordKind", "category", "updatedAt"]
+    },
+    "MhFgQuickOptionRecord": {
+      "title": "Material Handling FG Quick Entry Custom Option",
+      "description": "User-entered custom product, origin, destination, or transfer type options and product-to-transfer-type mappings saved from Quick FG Transfer Entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "optionType": { "type": "string", "enum": ["product", "origin", "destination", "transfer_type"] },
+        "value": { "type": "string", "maxLength": 160 },
+        "defaultTransferType": { "type": "string", "maxLength": 100 },
+        "createdBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "optionType", "value", "createdAt", "updatedAt"]
+    },
+    "MhDailyBucketDoc": {
+      "title": "Material Handling Daily Bucket Document",
+      "description": "Size-sharded daily bucket bundling high-frequency Material Handling records (transfers, fuel, tire, daily_duty, prestart) as a conflict-safe ID-keyed map to reduce Firestore reads and writes by >95%",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "domain": { "type": "string", "enum": ["transfers", "fuel", "tire", "daily_duty", "prestart"], "maxLength": 32 },
+        "dateYmd": { "type": "string", "maxLength": 10 },
+        "monthKey": { "type": "string", "maxLength": 7 },
+        "shardIndex": { "type": "number" },
+        "itemCount": { "type": "number" },
+        "approxBytes": { "type": "number" },
+        "items": { "type": "object" },
+        "deletedIds": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "domain", "dateYmd", "monthKey", "shardIndex", "updatedAt"]
+    },
+    "MhMonthlySummaryDoc": {
+      "title": "Material Handling Monthly Pre-Aggregated Summary",
+      "description": "Pre-aggregated monthly summary for Material Handling reports and Moving Cost (Baht/Ton) by 4 vehicle groups, enabling 12-read annual reporting and tracking migrated legacy domains",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "monthKey": { "type": "string", "maxLength": 7 },
+        "year": { "type": "number" },
+        "month": { "type": "number" },
+        "transfers": { "type": "object" },
+        "movingCostByGroup": { "type": "object" },
+        "fuel": { "type": "object" },
+        "tire": { "type": "object" },
+        "maintenance": { "type": "object" },
+        "dailyDutyCount": { "type": "number" },
+        "preStart": { "type": "object" },
+        "migratedDomains": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "monthKey", "year", "month", "updatedAt"]
+    },
+    "MhVehiclePerfTargetConfig": {
+      "title": "Material Handling Vehicle Performance Target KM Config",
+      "description": "Compact single-document configuration storing default monthly Target KM per vehicle group and per-vehicle overrides for Vehicle Performance Analytics",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "groupDefaults": { "type": "object" },
+        "vehicleTargets": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "groupDefaults", "vehicleTargets", "updatedAt"]
+    },
+    "MhVehicleMeterOverrideDoc": {
+      "title": "Material Handling Monthly Vehicle Closing Meter Override",
+      "description": "Compact monthly document (YYYY-MM) storing optional manual closing Start/End Odometer KM and Hour-Meter overrides per vehicle to complement Pre-Start Inspection logs",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "monthKey": { "type": "string", "maxLength": 7 },
+        "year": { "type": "number" },
+        "month": { "type": "number" },
+        "vehicles": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "monthKey", "year", "month", "vehicles", "updatedAt"]
+    },
+    "MhEvChargingSession": {
+      "title": "Material Handling EV Charging Session",
+      "description": "EV vehicle charging session record with pre-charge odometer/hour meter readings, TOU electricity tariff snapshot, real-time charging timeline, and post-charging kWh and cost outputs",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "sessionCode": { "type": "string", "maxLength": 64 },
+        "chargerId": { "type": "string", "minLength": 2, "maxLength": 16, "pattern": "^[A-Z0-9][A-Z0-9-]{1,15}$" },
+        "vehicleId": { "type": "string", "maxLength": 64 },
+        "driverName": { "type": "string", "maxLength": 128 },
+        "driverEmployeeId": { "type": "string", "maxLength": 64 },
+        "shift": { "type": "string", "maxLength": 64 },
+        "workDate": { "type": "string", "maxLength": 16 },
+        "monthKey": { "type": "string", "maxLength": 10 },
+        "year": { "type": "number" },
+        "startOdometerKm": { "type": "number" },
+        "startHourMeter": { "type": "number" },
+        "previousOdometerKm": { "type": "number" },
+        "previousHourMeter": { "type": "number" },
+        "startBatteryPct": { "type": "number" },
+        "meterOverrideUsed": { "type": "boolean" },
+        "meterOverrideReason": { "type": "string", "maxLength": 300 },
+        "meterOverrideBy": { "type": "string", "maxLength": 128 },
+        "tariffPeriod": { "type": "string", "enum": ["peak", "off_peak", "normal"], "maxLength": 16 },
+        "tariffRatePerKwh": { "type": "number" },
+        "chargerPowerKw": { "type": "number" },
+        "status": { "type": "string", "enum": ["charging", "completed", "cancelled"], "maxLength": 16 },
+        "startTimeIso": { "type": "string", "maxLength": 64 },
+        "startTimeMs": { "type": "number" },
+        "estimatedTotalMinutes": { "type": "number" },
+        "estimatedFullTimeIso": { "type": "string", "maxLength": 64 },
+        "estimatedFullTimeMs": { "type": "number" },
+        "endTimeIso": { "type": "string", "maxLength": 64 },
+        "endTimeMs": { "type": "number" },
+        "endBatteryPct": { "type": "number" },
+        "totalChargingMinutes": { "type": "number" },
+        "actualElapsedMinutes": { "type": "number" },
+        "overtimeMinutes": { "type": "number" },
+        "energyKwh": { "type": "number" },
+        "netCostThb": { "type": "number" },
+        "stoppedBy": { "type": "string", "maxLength": 128 },
+        "stopMethod": { "type": "string", "enum": ["operator", "supervisor_force"], "maxLength": 32 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "sessionCode", "chargerId", "vehicleId", "driverName", "workDate", "monthKey", "year", "startOdometerKm", "startHourMeter", "startBatteryPct", "tariffPeriod", "tariffRatePerKwh", "status", "startTimeIso", "startTimeMs", "createdAt", "updatedAt"]
+    },
+    "MhEvChargerBay": {
+      "title": "Material Handling EV Charger Bay Configuration",
+      "description": "Dynamic operational readiness, power rating, and maintenance state for EV charging bays (CS-01 through CS-05 and any future added bays)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 16, "pattern": "^[A-Z0-9][A-Z0-9-]{1,15}$" },
+        "bayCode": { "type": "string", "minLength": 2, "maxLength": 16, "pattern": "^[A-Z0-9][A-Z0-9-]{1,15}$" },
+        "label": { "type": "string", "maxLength": 80 },
+        "powerKw": { "type": "number" },
+        "bayStatus": { "type": "string", "enum": ["available", "maintenance"], "maxLength": 24 },
+        "maintenanceNote": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "bayCode", "bayStatus", "updatedAt"]
+    },
+    "WmsDailyAttendance": {
+      "title": "WMS Daily Workforce Attendance",
+      "description": "Daily employee attendance roll-call record keyed by YYYY-MM-DD, storing status (present, late, leave, absent, off), leaveType, leaveNoticeType (advance/emergency), offType (วันหยุดประจำสัปดาห์), check-in time, shift snapshot, and remarks per employee",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 10, "maxLength": 16, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "dateYmd": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "entries": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "dateYmd", "entries", "updatedAt"]
+    },
+    "WmsAttendanceLeaveTypeConfig": {
+      "title": "WMS Attendance Custom Leave Types Config",
+      "description": "Shared list of user-added custom leave types for daily employee attendance roll call",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "customLeaveTypes": { "type": "array", "items": { "type": "string" } },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "customLeaveTypes", "updatedAt"]
+    },
+    "WmsDailyOtPlan": {
+      "title": "WMS Daily Workforce OT Plan",
+      "description": "Daily employee overtime plan keyed by YYYY-MM-DD, storing OT assignment status, shift (day/night), startTime (default 17:30 day / 05:30 night), endTime (default 20:30 day / 08:30 night), calculated hours, and task/remarks per employee",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 10, "maxLength": 16, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "dateYmd": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "entries": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "dateYmd", "entries", "updatedAt"]
+    },
+    "WmsOtPlanTaskPresets": {
+      "title": "WMS OT Plan Reusable Task Presets & Employee Last Duty",
+      "description": "Shared list of reusable OT assignment task topics and per-employee latest assigned OT task memory synced across devices",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "savedTasks": { "type": "array", "items": { "type": "string" } },
+        "lastTaskByEmployee": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "savedTasks", "lastTaskByEmployee", "updatedAt"]
+    },
+    "WmsWarningLetter": {
+      "title": "WMS Employee Warning Letter Record",
+      "description": "Employee disciplinary warning letter metadata including warning level, offense category, incident/issue/expiry dates, validity period (days), status, and linked chunked PDF attachment metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "warningNo": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "employeeId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "employeeName": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "department": { "type": "string", "maxLength": 128 },
+        "jobPosition": { "type": "string", "maxLength": 128 },
+        "warningLevel": { "type": "string", "enum": ["verbal", "written_1", "written_2", "final", "suspension"] },
+        "category": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "incidentDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "issueDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "validityDays": { "type": "number" },
+        "expiryDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "issuedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "hasPdf": { "type": "boolean" },
+        "pdfFileName": { "type": "string", "maxLength": 255 },
+        "pdfFileSize": { "type": "number" },
+        "pdfChunkCount": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": [
+        "id",
+        "warningNo",
+        "employeeId",
+        "employeeName",
+        "department",
+        "warningLevel",
+        "category",
+        "subject",
+        "incidentDate",
+        "issueDate",
+        "validityDays",
+        "expiryDate",
+        "issuedBy",
+        "status",
+        "hasPdf",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WmsWarningLetterFileChunk": {
+      "title": "WMS Warning Letter PDF File Chunk",
+      "description": "On-demand base64 PDF file chunk stored separately from warning letter metadata to keep list queries compact and stay well within Firestore 1MB document limits",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "warningId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chunkIndex": { "type": "number" },
+        "totalChunks": { "type": "number" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "mimeType": { "type": "string", "enum": ["application/pdf"] },
+        "data": { "type": "string", "minLength": 1, "maxLength": 480000 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "warningId", "chunkIndex", "totalChunks", "fileName", "mimeType", "data", "updatedAt"]
+    },
+    "WarehouseStockChunk": {
+      "title": "Warehouse Stock Chunk",
+      "description": "Hash-partitioned Firestore stock chunk bundling multiple inventory items into compact documents to conserve free-tier quota",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bucketIndex": { "type": "number" },
+        "shardIndex": { "type": "number" },
+        "itemCount": { "type": "number" },
+        "approxBytes": { "type": "number" },
+        "items": { "type": "object" },
+        "deletedIds": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "bucketIndex", "shardIndex", "updatedAt"]
+    },
+    "WarehouseDailyBucket": {
+      "title": "Warehouse Daily Bucket",
+      "description": "Date-sharded Firestore daily bucket bundling scan/transaction records by YYYY-MM-DD to conserve free-tier quota",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "dateYmd": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "monthKey": { "type": "string", "minLength": 7, "maxLength": 7 },
+        "shardIndex": { "type": "number" },
+        "itemCount": { "type": "number" },
+        "approxBytes": { "type": "number" },
+        "items": { "type": "object" },
+        "deletedIds": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "dateYmd", "monthKey", "shardIndex", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/slit_inbound_buckets/{bucketId}": {
+      "schema": "WarehouseDailyBucket",
+      "description": "Quota-optimized daily bucket shards for scanned inbound slit coils"
+    },
+    "/slit_outbound_buckets/{bucketId}": {
+      "schema": "WarehouseDailyBucket",
+      "description": "Quota-optimized daily bucket shards for dispatched outbound slit coils"
+    },
+    "/slit_inbound/{recordId}": {
+      "schema": "SlitInboundRecord",
+      "description": "Collection of scanned inbound slit coils"
+    },
+    "/slit_outbound/{recordId}": {
+      "schema": "SlitOutboundRecord",
+      "description": "Collection of dispatched outbound slit coils"
+    },
+    "/slit_picklists/{orderId}": {
+      "schema": "SlitPickListOrder",
+      "description": "Collection of dispatch pick lists"
+    },
+    "/slit_sap_chunks/{chunkId}": {
+      "schema": "SlitSapChunk",
+      "description": "Collection of bundled SAP Master Data chunks"
+    },
+    "/slit_space_config/{configId}": {
+      "schema": "SlitWarehouseSpaceConfig",
+      "description": "Collection of warehouse space configurations, basket layouts, and real-time space summary metrics"
+    },
+    "/coil_stock_chunks/{chunkId}": {
+      "schema": "WarehouseStockChunk",
+      "description": "Quota-optimized hash-partitioned stock chunks for steel coil inventory"
+    },
+    "/coil_tx_buckets/{bucketId}": {
+      "schema": "WarehouseDailyBucket",
+      "description": "Quota-optimized daily bucket shards for steel coil transactions"
+    },
+    "/coil_stock/{recordId}": {
+      "schema": "CoilStockRecord",
+      "description": "Dedicated collection for steel coil inventory stock"
+    },
+    "/coil_transactions/{txId}": {
+      "schema": "CoilTransactionRecord",
+      "description": "Dedicated collection for steel coil transactions (+inbound, issue, -staging, relocate)"
+    },
+    "/coil_staging/{stagingId}": {
+      "schema": "CoilStagingOrder",
+      "description": "Dedicated collection for steel coil staging and pick list orders"
+    },
+    "/coil_layouts/{layoutId}": {
+      "schema": "CoilLayoutZone",
+      "description": "Dedicated collection for steel coil storage layouts and bay capacities"
+    },
+    "/coil_sap_chunks/{chunkId}": {
+      "schema": "CoilSapChunk",
+      "description": "Dedicated collection for steel coil SAP master data chunks"
+    },
+    "/coil_inbound_plans/{planId}": {
+      "schema": "CoilInboundPlanDateDoc",
+      "description": "Date-sharded SAP ZMMR010 inbound delivery plan documents for steel coil capacity planning"
+    },
+    "/rm_stock_chunks/{chunkId}": {
+      "schema": "WarehouseStockChunk",
+      "description": "Quota-optimized hash-partitioned stock chunks for RM steel sheet inventory"
+    },
+    "/rm_tx_buckets/{bucketId}": {
+      "schema": "WarehouseDailyBucket",
+      "description": "Quota-optimized daily bucket shards for RM steel sheet transactions"
+    },
+    "/rm_stock/{recordId}": {
+      "schema": "RmStockRecord",
+      "description": "Dedicated collection for RM steel sheet inventory stock (Batch and BAHCH HU)"
+    },
+    "/rm_transactions/{txId}": {
+      "schema": "RmTransactionRecord",
+      "description": "Dedicated collection for RM steel sheet transactions (+inbound, issue, -staging, relocate, return)"
+    },
+    "/rm_staging/{stagingId}": {
+      "schema": "RmStagingOrder",
+      "description": "Dedicated collection for RM steel sheet staging and pick list orders"
+    },
+    "/rm_layouts/{layoutId}": {
+      "schema": "RmLayoutZone",
+      "description": "Dedicated collection for RM steel sheet storage layouts and bay capacities"
+    },
+    "/rm_sap_chunks/{chunkId}": {
+      "schema": "RmSapChunk",
+      "description": "Dedicated collection for RM steel sheet SAP master data chunks"
+    },
+    "/mh_transfers/{transferId}": {
+      "schema": "MhTransferRecord",
+      "description": "Dedicated collection for Material Handling transport operations"
+    },
+    "/mh_maintenance/{maintenanceId}": {
+      "schema": "MhMaintenanceRecord",
+      "description": "Dedicated collection for Material Handling maintenance and repair work orders"
+    },
+    "/mh_fuel_stock/{fuelTxId}": {
+      "schema": "MhFuelStockRecord",
+      "description": "Dedicated collection for Material Handling fuel stock inbound and outbound records"
+    },
+    "/mh_tire_stock/{tireTxId}": {
+      "schema": "MhTireStockRecord",
+      "description": "Dedicated collection for Material Handling tire stock inbound and replacement records"
+    },
+    "/mh_tire_stock_policies/{policyId}": {
+      "schema": "MhTireStockPolicyRecord",
+      "description": "Dedicated collection for Material Handling tire stock global policy, per-SKU Min/ROP/Max & reorder window overrides, and active PR/PO procurement status"
+    },
+    "/mh_daily_duty/{dutyId}": {
+      "schema": "MhDailyDutyRecord",
+      "description": "Dedicated collection for supervisor daily duty assignments (workArea, vehicle, shift, team)"
+    },
+    "/mh_delivery_points/{pointId}": {
+      "schema": "MhDeliveryPointRecord",
+      "description": "Dedicated collection for Material Handling delivery points and gate mappings"
+    },
+    "/mh_fg_quick_options/{optionId}": {
+      "schema": "MhFgQuickOptionRecord",
+      "description": "Dedicated collection for custom FG Quick Transfer dropdown options (product, origin, destination)"
+    },
+    "/mh_pm_schedules/{scheduleId}": {
+      "schema": "MhPmScheduleRecord",
+      "description": "Dedicated collection for Material Handling vehicle Preventive Maintenance (PM) schedules and history"
+    },
+    "/mh_pm_matrix/{matrixId}": {
+      "schema": "MhPmMatrixRecord",
+      "description": "Dedicated collection for Material Handling interactive PM checklist matrices (Forklift, Electric Tractor, Diesel Tractor, SC Clamp Truck)"
+    },
+    "/mh_prestart_inspections/{inspectionId}": {
+      "schema": "MhPreStartInspectionRecord",
+      "description": "Dedicated collection for Material Handling daily pre-start inspection checklists and mileage readings"
+    },
+    "/mh_prestart_templates/{templateDocId}": {
+      "schema": "MhPreStartTemplateDoc",
+      "description": "Dedicated collection for per-vehicle-category pre-start inspection checklist items, reference photos, and 3-section grouping configs"
+    },
+    "/mh_equipment_checks/{checkId}": {
+      "schema": "MhEquipmentCheckRecord",
+      "description": "Dedicated collection for supervisor-allocated tractor and trailer equipment check assignments and operator results"
+    },
+    "/mh_daily_buckets/{bucketId}": {
+      "schema": "MhDailyBucketDoc",
+      "description": "Dedicated collection for Material Handling Daily Bucket shards bundling transfers, fuel, tire, daily_duty, and prestart records"
+    },
+    "/mh_monthly_summaries/{summaryId}": {
+      "schema": "MhMonthlySummaryDoc",
+      "description": "Dedicated collection for pre-aggregated Material Handling monthly KPIs, Moving Cost (Baht/Ton) rollups, and legacy migration flags"
+    },
+    "/mh_vehicle_perf_targets/{configId}": {
+      "schema": "MhVehiclePerfTargetConfig",
+      "description": "Compact single-document storage for monthly Target Distance (KM) defaults per vehicle group and per-vehicle overrides"
+    },
+    "/mh_vehicle_meter_overrides/{monthKey}": {
+      "schema": "MhVehicleMeterOverrideDoc",
+      "description": "Compact monthly storage (YYYY-MM) for manual closing odometer KM and hour-meter overrides per vehicle"
+    },
+    "/mh_ev_charging_sessions/{sessionId}": {
+      "schema": "MhEvChargingSession",
+      "description": "EV vehicle charging session logs with TOU electricity tariff, pre-charge meters, live progress, and completed kWh/cost records"
+    },
+    "/mh_ev_chargers/{bayCode}": {
+      "schema": "MhEvChargerBay",
+      "description": "EV charging bay operational readiness and maintenance configuration for CS-01 through CS-05"
+    },
+    "/wms_employees/{employeeId}": {
+      "schema": "WmsEmployee",
+      "description": "Centralized employee directory and section access permissions managed from Admin & Workforce"
+    },
+    "/wms_vehicles/{vehicleId}": {
+      "schema": "WmsVehicle",
+      "description": "Centralized shared vehicle fleet registry across the warehouse"
+    },
+    "/wms_vehicle_assignments/{assignmentId}": {
+      "schema": "WmsVehicleAssignment",
+      "description": "Centralized shared vehicle and driver daily assignment records"
+    },
+    "/wms_activity_logs/{logId}": {
+      "schema": "WmsActivityLog",
+      "description": "Cross-module operational audit log referencing logged-in employee and section"
+    },
+    "/slit_equipment_items/{equipmentId}": {
+      "schema": "SlitEquipmentItem",
+      "description": "Centralized shared master list of Slit/Film equipment for inspection synced in real-time across all devices"
+    },
+    "/slit_equipment_logs/{logId}": {
+      "schema": "SlitEquipmentLog",
+      "description": "Centralized shared shift inspection logs for Slit/Film equipment synced in real-time across all devices"
+    },
+    "/slit_workforce_assignments/{assignmentId}": {
+      "schema": "SlitWorkforceAssignment",
+      "description": "Centralized shared workforce duty assignments for Slit/Film section (employee, shift, area/building, TM/CF/ML/ZF machine, duty)"
+    },
+    "/wms_weekly_shift_schedules/{weekId}": {
+      "schema": "WmsWeeklyShiftSchedule",
+      "description": "Centralized weekly shift schedules (Mon-Sun) keyed by week start Monday YYYY-MM-DD for Admin & Workforce"
+    },
+    "/wms_daily_attendance/{dateId}": {
+      "schema": "WmsDailyAttendance",
+      "description": "Centralized daily employee attendance roll-call records keyed by YYYY-MM-DD for Admin & Workforce"
+    },
+    "/wms_attendance_settings/{configId}": {
+      "schema": "WmsAttendanceLeaveTypeConfig",
+      "description": "Centralized custom leave type options added by supervisors for daily attendance roll call"
+    },
+    "/wms_daily_ot_plans/{dateId}": {
+      "schema": "WmsDailyOtPlan",
+      "description": "Centralized daily employee OT planning records keyed by YYYY-MM-DD for Admin & Workforce"
+    },
+    "/wms_ot_plan_settings/{configId}": {
+      "schema": "WmsOtPlanTaskPresets",
+      "description": "Centralized reusable OT task topics and per-employee latest OT task memory for Plan OT"
+    },
+    "/wms_warning_letters/{warningId}": {
+      "schema": "WmsWarningLetter",
+      "description": "Centralized employee warning letter metadata, history, and validity tracking for Admin & Workforce"
+    },
+    "/wms_warning_letter_files/{chunkId}": {
+      "schema": "WmsWarningLetterFileChunk",
+      "description": "On-demand chunked PDF attachments linked to employee warning letters"
+    }
+  }
+}
