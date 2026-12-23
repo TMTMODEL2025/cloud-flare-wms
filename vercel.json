@@ -2,7 +2,15 @@
   "framework": "vite",
   "rewrites": [
     {
-      "source": "/(.*)",
+      "source": "/api/d1/(.*)",
+      "destination": "/api/d1"
+    },
+    {
+      "source": "/api/d1",
+      "destination": "/api/d1"
+    },
+    {
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ],
