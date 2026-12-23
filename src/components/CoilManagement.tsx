@@ -107,7 +107,6 @@ import { showToast } from "../utils/swalUtils";
 import { loadProtectedDraft, saveProtectedDraft } from "../utils/draftStorage";
 import { useLanguage } from "../contexts/LanguageContext";
 import { useAuth } from "../contexts/AuthContext";
-import { upsertRmTransferFromPickListScan } from "../services/forkliftDataService";
 import {
   CoilModeTab,
   CoilStockRecord,
@@ -149,6 +148,7 @@ import {
   invalidateCoilMemoryCache,
   formatNowTimestamp,
 } from "../services/coilDataService";
+import { copyFirestoreCoilToD1ReadOnly } from "../services/d1CoilClient";
 import { CoilInboundPlanItem } from "../utils/coilInboundPlan";
 import {
   resolveCoilStockDisplayStatus,
@@ -1758,6 +1758,94 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   const [manualRefreshTick, setManualRefreshTick] = useState<number>(0);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [isCameraOpen, setIsCameraOpen] = useState<boolean>(false);
+  const [isCopyingToD1, setIsCopyingToD1] = useState<boolean>(false);
+
+  const canCopyCoilToD1 =
+    canAccessSubMenu("coil.inbound") || canAccessSubMenu("admin.workforce");
+
+  const handleOneWayCopyToD1 = async () => {
+    if (isCopyingToD1) return;
+    const confirm = await Swal.fire({
+      title: isThai
+        ? "คัดลอกข้อมูลเหล็กม้วนเดิมเข้า Cloudflare D1"
+        : "Copy Existing Coil Data to Cloudflare D1",
+      html: `<div style="font-size:13px;line-height:1.6;text-align:left">
+        ${
+          isThai
+            ? `ระบบจะ<b>อ่านข้อมูลอย่างเดียว</b>จากฐานข้อมูลเดิม (Firebase) เพื่อนำมาคัดลอกลง Cloudflare D1:<br/>
+        • สต๊อกเหล็กม้วนทั้งหมด<br/>
+        • ประวัติรับเข้า / เตรียมเบิก / จ่ายออก / ย้ายช่อง (ย้อนหลัง 180 วัน)<br/>
+        • ใบเตรียมเบิก (Staging Orders)<br/>
+        • ผังคลังและรายชื่อเครื่องจักร<br/>
+        • ข้อมูล SAP Master เหล็กม้วน &amp; แผนรับเข้า (Inbound Plans)<br/><br/>
+        <span style="color:#107e3e;font-weight:600">✓ ไม่แก้ไข ไม่ลบ และไม่กระทบข้อมูลใน Firebase เดิม</span>`
+            : `This performs a <b>read-only</b> one-way copy from Firebase to Cloudflare D1:<br/>
+        • All steel coil stock<br/>
+        • Transaction history (last 180 days)<br/>
+        • Staging orders<br/>
+        • Layouts &amp; machine list<br/>
+        • SAP Master Coil chunks &amp; Inbound Plans<br/><br/>
+        <span style="color:#107e3e;font-weight:600">✓ Never modifies or deletes existing Firebase data</span>`
+        }
+      </div>`,
+      icon: "question",
+      showCancelButton: true,
+      confirmButtonText: isThai ? "เริ่มคัดลอก" : "Start Copy",
+      cancelButtonText: isThai ? "ยกเลิก" : "Cancel",
+      confirmButtonColor: "#087eaf",
+    });
+    if (!confirm.isConfirmed) return;
+
+    setIsCopyingToD1(true);
+    try {
+      const summary = await copyFirestoreCoilToD1ReadOnly();
+      invalidateCoilMemoryCache();
+      setManualRefreshTick((t) => t + 1);
+      onLogTransaction?.(
+        `คัดลอกข้อมูลเหล็กม้วนเข้า Cloudflare D1 (${summary.stock} สต๊อก, ${summary.transactions} ประวัติ, ${summary.staging} Staging, ${summary.layouts} ผัง/เครื่อง, SAP ${summary.sapItems} รายการ, แผนรับเข้า ${summary.inboundPlans} วัน)`,
+        "D1-COIL-MIGRATION",
+        "Completed"
+      );
+      await Swal.fire({
+        title: isThai ? "คัดลอกข้อมูลเหล็กม้วนเรียบร้อย" : "Coil Data Copied Successfully",
+        html: `<div style="font-size:13px;line-height:1.65;text-align:left">
+          • ${isThai ? "สต๊อกเหล็กม้วน" : "Coil stock"}: <b>${summary.stock.toLocaleString()}</b> ${isThai ? "รายการ" : ""}<br/>
+          • ${isThai ? "ประวัติรายการ" : "Transactions"}: <b>${summary.transactions.toLocaleString()}</b> ${isThai ? "รายการ" : ""}<br/>
+          • ${isThai ? "ใบเตรียมเบิก (Staging)" : "Staging orders"}: <b>${summary.staging.toLocaleString()}</b> ${isThai ? "รายการ" : ""}<br/>
+          • ${isThai ? "ผังคลัง / เครื่องจักร" : "Layouts & machines"}: <b>${summary.layouts.toLocaleString()}</b> ${isThai ? "รายการ" : ""}<br/>
+          • SAP Master: <b>${summary.sapItems.toLocaleString()}</b> ${isThai ? `รายการ (${summary.sapChunks} ชิ้น)` : `items (${summary.sapChunks} chunks)`}<br/>
+          • ${isThai ? "แผนรับเข้า (Inbound Plans)" : "Inbound plans"}: <b>${summary.inboundPlans.toLocaleString()}</b> ${isThai ? "วัน" : "days"}<br/>
+          <span style="color:#64748b;font-size:12px">${
+            isThai ? "แหล่งข้อมูลต้นทาง: " : "Source: "
+          }${
+            summary.sourceDb === "original"
+              ? isThai
+                ? "ฐานข้อมูลเดิม (อ่านอย่างเดียว)"
+                : "Original database (read-only)"
+              : isThai
+              ? "ฐานข้อมูลปัจจุบัน (อ่านอย่างเดียว)"
+              : "Current database (read-only)"
+          }</span>
+        </div>`,
+        icon: "success",
+        confirmButtonColor: "#087eaf",
+      });
+    } catch (err) {
+      await Swal.fire({
+        title: isThai ? "คัดลอกไม่สำเร็จ" : "Copy Failed",
+        text:
+          err instanceof Error
+            ? err.message
+            : isThai
+            ? "กรุณาตรวจสอบการตั้งค่า Cloudflare D1"
+            : "Please check Cloudflare D1 configuration",
+        icon: "error",
+        confirmButtonColor: "#087eaf",
+      });
+    } finally {
+      setIsCopyingToD1(false);
+    }
+  };
 
   // Sync Cloud Realtime mode toggle
   useEffect(() => {
@@ -3672,40 +3760,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
         )
       : [];
 
+    // Material Handling module has been decoupled; mark staged items locally without dispatching to MH
     if (dispatchToMh && undispatchedItems.length > 0) {
-      let dispatchedTransferId: string | undefined;
-      try {
-        const dispatchInputs = undispatchedItems.map((itm) => {
-          const cleanCode = itm.batch.trim().toUpperCase();
-          const enriched = enrichBatchFromCoilStockOrSap(cleanCode);
-          const scannedWeightKg =
-            Number(itm.weightKg) > 0 ? Number(itm.weightKg) : Number(enriched.weightKg) || 0;
-          const scannedOriginLoc =
-            itm.sourceLocation && itm.sourceLocation !== "-"
-              ? itm.sourceLocation
-              : enriched.sourceLocation && enriched.sourceLocation !== "-"
-              ? enriched.sourceLocation
-              : "";
-          return {
-            batch: cleanCode,
-            weightKg: scannedWeightKg,
-            originLocation: scannedOriginLoc,
-          };
-        });
-
-        const rmTransfer = await upsertRmTransferFromPickListScan({
-          rmProductType: "coil",
-          sourceCollection: "coil_staging",
-          sourceOrderNo: latestOrder.orderNo,
-          sourceOrderDocId: latestOrder.id,
-          machineId: latestOrder.machineId,
-          items: dispatchInputs,
-        });
-        dispatchedTransferId = rmTransfer?.id;
-      } catch (err) {
-        console.error("Failed to dispatch Coil RM transfer to Material Handling:", err);
-      }
-
       const undispatchedBatchSet = new Set(
         undispatchedItems.map((itm) => itm.batch.trim().toUpperCase())
       );
@@ -3717,7 +3773,6 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
             ? {
                 ...itm,
                 deliveryStatus: "in_transit" as const,
-                ...(dispatchedTransferId ? { mhTransferId: dispatchedTransferId } : {}),
               }
             : itm
         ),
@@ -4337,20 +4392,6 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     setIsEmergencyModalOpen(false);
 
     await saveCoilStagingOrderToCloud(tempOrder);
-
-    // Auto-dispatch RM transfer job to Material Handling (ย้ายงาน RM)
-    void upsertRmTransferFromPickListScan({
-      rmProductType: "coil",
-      sourceCollection: "coil_staging",
-      sourceOrderNo: tempOrdNo,
-      sourceOrderDocId: tempOrder.id,
-      machineId: emergencyMachineId,
-      items: emergencyScannedBatches.map((b) => ({
-        batch: b.batch,
-        weightKg: Number(b.weightKg) || 0,
-        originLocation: b.sourceLocation && b.sourceLocation !== "-" ? b.sourceLocation : "",
-      })),
-    }).catch(console.error);
 
     playBeep("success");
     showToast(
@@ -6699,15 +6740,40 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
           })}
         </div>
 
-        {/* Right Utilities: Isolated DB Badge, Cloud Real-time Toggle, Reload, Sound, Reset */}
+        {/* Right Utilities: Cloudflare D1 Badge, One-Way Copy, Cloud Real-time Toggle, Reload, Sound, Reset */}
         <div className="flex items-center gap-1 sm:gap-1.5 ml-auto flex-nowrap sm:flex-wrap">
           <span
             className="hidden xl:inline-flex items-center gap-1 h-[28px] px-2 rounded-[4px] text-[10px] font-semibold bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800/60 text-sky-700 dark:text-sky-300 whitespace-nowrap"
-            title="ฐานข้อมูลแยกอิสระสำหรับเหล็กม้วน (dbCoil: coil_stock, coil_transactions, coil_staging, coil_layouts)"
+            title="ฐานข้อมูลกลาง Cloudflare D1 สำหรับเหล็กม้วน (coil_stock, coil_transactions, coil_staging, coil_layouts, coil_sap_chunks, coil_inbound_plans)"
           >
             <Database size={11} />
-            <span>dbCoil (แยกอิสระ 100%)</span>
+            <span>Cloudflare D1</span>
           </span>
+
+          {canCopyCoilToD1 && (
+            <button
+              type="button"
+              onClick={() => void handleOneWayCopyToD1()}
+              disabled={isCopyingToD1}
+              className="hidden md:inline-flex items-center gap-1 h-[28px] px-2 rounded-[4px] !text-[10.5px] font-semibold leading-none border bg-white dark:bg-[#0c1930] border-[#b9c9d2] dark:border-[#1e3a5f] text-[#075985] dark:text-[#38bdf8] hover:bg-[#edf7fb] dark:hover:bg-[#152b4f] disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer whitespace-nowrap"
+              title={
+                isThai
+                  ? "คัดลอกข้อมูลเหล็กม้วนเดิมจาก Firebase (อ่านอย่างเดียว) มายัง Cloudflare D1"
+                  : "Read-only copy of existing Coil data from Firebase into Cloudflare D1"
+              }
+            >
+              <RefreshCw size={11} className={isCopyingToD1 ? "animate-spin" : ""} />
+              <span>
+                {isCopyingToD1
+                  ? isThai
+                    ? "กำลังคัดลอก..."
+                    : "Copying..."
+                  : isThai
+                  ? "คัดลอกข้อมูลเดิมเข้า D1"
+                  : "Copy to D1"}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"

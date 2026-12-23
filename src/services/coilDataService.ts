@@ -1,33 +1,32 @@
-import {
-  collection,
-  doc,
-  setDoc,
-  deleteDoc,
-  onSnapshot,
-  writeBatch,
-  getDoc,
-  getDocs,
-  getDocsFromServer,
-  query,
-  where,
-} from "firebase/firestore";
-import { dbCoil, handleFirestoreError, OperationType } from "./firebase";
 import { getActiveRecorderDisplay } from "./authWorkforceService";
+import { subscribeD1AdminEvent } from "./d1AdminClient";
+import {
+  d1CoilClearAll,
+  d1CoilClearSap,
+  d1CoilDeleteStaging,
+  d1CoilDeleteStock,
+  d1CoilFetchInboundPlans,
+  d1CoilFetchLayouts,
+  d1CoilFetchSap,
+  d1CoilFetchStaging,
+  d1CoilFetchStock,
+  d1CoilFetchTransactions,
+  d1CoilFinalizeSapChunks,
+  d1CoilPruneStock,
+  d1CoilPutLayout,
+  d1CoilPutSapChunk,
+  d1CoilPutStaging,
+  d1CoilSyncInboundPlans,
+  d1CoilSyncStaging,
+  d1CoilSyncStock,
+  d1CoilSyncTransactions,
+} from "./d1CoilClient";
 import {
   readFreshIdbCache,
   readIdbCacheEntry,
   writeIdbCache,
   deleteIdbCache,
 } from "../utils/idbCache";
-import {
-  fetchDailyBucketsFromFirestore,
-  fetchStockChunksFromFirestore,
-  subscribeDailyBucketsFromFirestore,
-  subscribeStockChunksFromFirestore,
-  upsertDailyBucketRecordsInFirestore,
-  upsertDirtyStockChunksInFirestore,
-  writeFullStockChunksToFirestore,
-} from "./warehouseChunkStore";
 
 import {
   DEFAULT_COIL_MACHINES,
@@ -41,7 +40,7 @@ import {
 } from "../utils/coilInboundPlan";
 
 // ============================================================================
-// Dedicated Firestore Collections for Steel Coil Management (tmt-wms-coil)
+// Steel Coil Collections (Backed by Cloudflare D1; original names kept for cache keys)
 // ============================================================================
 export const COIL_STOCK_COLLECTION = "coil_stock";
 export const COIL_STOCK_CHUNKS_COLLECTION = "coil_stock_chunks";
@@ -59,9 +58,9 @@ const COIL_MACHINES_BAY_CODE = "COIL_MACHINES_CONFIG";
 const COIL_MACHINES_CACHE_KEY = "tmt_wms_coil_machines_v1";
 const COIL_MACHINES_MEMORY_KEY = `${COIL_LAYOUTS_COLLECTION}/${COIL_MACHINES_DOC_ID}`;
 
-const COIL_STOCK_CHUNK_PREFIX = "coil_stk";
-const COIL_TX_BUCKET_PREFIX = "coil_tx";
-const COIL_TX_SHARDS_PER_DAY = 4;
+function handleCoilD1Error(error: unknown, path: string): void {
+  console.error(`[Coil D1] ${path} failed:`, error instanceof Error ? error.message : error);
+}
 
 export type CoilModeTab =
   | "inbound"
@@ -771,15 +770,11 @@ function removeCoilStagingMemoryCache(orderNo: string): void {
   );
 }
 
-async function runCoilFirestoreWriteWithGuard(
+async function runCoilD1WriteWithGuard(
   writeFn: () => Promise<void>,
-  opType: OperationType,
   path: string,
-  timeoutMs = 15000
+  timeoutMs = 25000
 ): Promise<boolean> {
-  if (isCoilWritePaused()) {
-    return false;
-  }
   try {
     const timeoutPromise = new Promise<"timeout">((resolve) =>
       setTimeout(() => resolve("timeout"), timeoutMs)
@@ -789,21 +784,13 @@ async function runCoilFirestoreWriteWithGuard(
       timeoutPromise,
     ]);
     if (result === "timeout") {
-      console.warn(`Firestore write timed out after ${timeoutMs}ms on ${path}`);
+      console.warn(`Cloudflare D1 write timed out after ${timeoutMs}ms on ${path}`);
       return false;
     }
     invalidateCoilMemoryCache(path);
     return true;
   } catch (error) {
-    const errMsg = error instanceof Error ? error.message : String(error);
-    if (
-      errMsg.includes("resource-exhausted") ||
-      errMsg.includes("RESOURCE_EXHAUSTED") ||
-      errMsg.includes("Quota limit exceeded")
-    ) {
-      markCoilWriteExhausted();
-    }
-    handleFirestoreError(error, opType, path);
+    handleCoilD1Error(error, path);
     return false;
   }
 }
@@ -1204,87 +1191,58 @@ export function subscribeToCoilStock(
 
   const isFullStockQuery = !options?.onlyPositiveStock;
 
-  if (!coilCloudRealtimeEnabled) {
-    const cached = !options?.forceRefresh
-      ? getFreshCoilCache<CoilStockRecord[]>(COIL_STOCK_COLLECTION)
-      : null;
-    if (cached) {
-      sortAndEmit(cached);
-      return () => {
-        isDisposed = true;
-      };
+  const loadStock = async (forceRefresh = false) => {
+    if (!forceRefresh && isFullStockQuery) {
+      const idbEntry = await readIdbCacheEntry<CoilStockRecord[]>(
+        `${COIL_IDB_PREFIX}${COIL_STOCK_COLLECTION}`
+      );
+      if (isDisposed) return;
+      if (idbEntry && Array.isArray(idbEntry.data)) {
+        coilMemoryCache.set(COIL_STOCK_COLLECTION, {
+          data: idbEntry.data,
+          fetchedAt: idbEntry.fetchedAt,
+        });
+        sortAndEmit(idbEntry.data);
+        if (Date.now() - idbEntry.fetchedAt <= COIL_MEMORY_CACHE_TTL_MS) {
+          return;
+        }
+      }
     }
 
-    void (async () => {
-      if (!options?.forceRefresh && isFullStockQuery) {
-        const idbEntry = await readIdbCacheEntry<CoilStockRecord[]>(
-          `${COIL_IDB_PREFIX}${COIL_STOCK_COLLECTION}`
-        );
-        if (isDisposed) return;
-        if (idbEntry && Array.isArray(idbEntry.data)) {
-          coilMemoryCache.set(COIL_STOCK_COLLECTION, {
-            data: idbEntry.data,
-            fetchedAt: idbEntry.fetchedAt,
-          });
-          sortAndEmit(idbEntry.data);
-          if (Date.now() - idbEntry.fetchedAt <= COIL_MEMORY_CACHE_TTL_MS) {
-            return;
-          }
-        }
+    try {
+      const list = await d1CoilFetchStock<CoilStockRecord>();
+      if (isDisposed) return;
+      setCoilCache(COIL_STOCK_COLLECTION, list);
+      sortAndEmit(list);
+    } catch (error) {
+      if (isDisposed) return;
+      const fallback = getAnyCoilCache<CoilStockRecord[]>(COIL_STOCK_COLLECTION) || [];
+      const mergedFallback = mergeLocalCoilStockOverrides(fallback);
+      if (mergedFallback.length > 0) {
+        sortAndEmit(mergedFallback);
       }
+      onError?.(error);
+      handleCoilD1Error(error, COIL_STOCK_COLLECTION);
+    }
+  };
 
-      try {
-        const list = await fetchStockChunksFromFirestore<CoilStockRecord>({
-          db: dbCoil,
-          collectionName: COIL_STOCK_CHUNKS_COLLECTION,
-          forceServer: Boolean(options?.forceRefresh),
-        });
-        if (isDisposed) return;
-        setCoilCache(COIL_STOCK_COLLECTION, list);
-        sortAndEmit(list);
-      } catch (error) {
-        if (isDisposed) return;
-        const fallback = getAnyCoilCache<CoilStockRecord[]>(COIL_STOCK_COLLECTION) || [];
-        const mergedFallback = mergeLocalCoilStockOverrides(fallback);
-        if (mergedFallback.length > 0) {
-          sortAndEmit(mergedFallback);
-        }
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, COIL_STOCK_CHUNKS_COLLECTION);
-      }
-    })();
-
-    return () => {
-      isDisposed = true;
-    };
+  const cached = !options?.forceRefresh
+    ? getFreshCoilCache<CoilStockRecord[]>(COIL_STOCK_COLLECTION)
+    : null;
+  if (cached) {
+    sortAndEmit(cached);
+  } else {
+    void loadStock(Boolean(options?.forceRefresh));
   }
 
-  const warmStock = getAnyCoilCache<CoilStockRecord[]>(COIL_STOCK_COLLECTION);
-  if (warmStock) {
-    sortAndEmit(warmStock);
-  }
-
-  const unsub = registerCoilFirestoreListener(
-    COIL_STOCK_CHUNKS_COLLECTION,
-    subscribeStockChunksFromFirestore<CoilStockRecord>({
-      db: dbCoil,
-      collectionName: COIL_STOCK_CHUNKS_COLLECTION,
-      onData: (list) => {
-        if (isDisposed) return;
-        setCoilCache(COIL_STOCK_COLLECTION, list);
-        sortAndEmit(list);
-      },
-      onError: (error) => {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, COIL_STOCK_CHUNKS_COLLECTION);
-      },
-    })
-  );
+  const unsubSse = subscribeD1AdminEvent("d1_coil_stock_updated", () => {
+    invalidateCoilMemoryCache(COIL_STOCK_COLLECTION);
+    void loadStock(true);
+  });
 
   return () => {
     isDisposed = true;
-    unsub();
+    unsubSse();
   };
 }
 
@@ -1319,92 +1277,60 @@ export function subscribeToCoilTransactions(
 
   const isDefaultTxQuery = !explicitDateFilter;
 
-  if (!coilCloudRealtimeEnabled) {
-    const cached = !options?.forceRefresh
-      ? getFreshCoilCache<CoilTransactionRecord[]>(COIL_TRANSACTIONS_COLLECTION)
-      : null;
-    if (cached) {
-      sortAndEmit(cached);
-      return () => {
-        isDisposed = true;
-      };
+  const loadTx = async (forceRefresh = false) => {
+    if (!forceRefresh && isDefaultTxQuery) {
+      const idbEntry = await readIdbCacheEntry<CoilTransactionRecord[]>(
+        `${COIL_IDB_PREFIX}${COIL_TRANSACTIONS_COLLECTION}`
+      );
+      if (isDisposed) return;
+      if (idbEntry && Array.isArray(idbEntry.data)) {
+        coilMemoryCache.set(COIL_TRANSACTIONS_COLLECTION, {
+          data: idbEntry.data,
+          fetchedAt: idbEntry.fetchedAt,
+        });
+        sortAndEmit(idbEntry.data);
+        if (Date.now() - idbEntry.fetchedAt <= COIL_MEMORY_CACHE_TTL_MS) {
+          return;
+        }
+      }
     }
 
-    void (async () => {
-      if (!options?.forceRefresh && isDefaultTxQuery) {
-        const idbEntry = await readIdbCacheEntry<CoilTransactionRecord[]>(
-          `${COIL_IDB_PREFIX}${COIL_TRANSACTIONS_COLLECTION}`
-        );
-        if (isDisposed) return;
-        if (idbEntry && Array.isArray(idbEntry.data)) {
-          coilMemoryCache.set(COIL_TRANSACTIONS_COLLECTION, {
-            data: idbEntry.data,
-            fetchedAt: idbEntry.fetchedAt,
-          });
-          sortAndEmit(idbEntry.data);
-          if (Date.now() - idbEntry.fetchedAt <= COIL_MEMORY_CACHE_TTL_MS) {
-            return;
-          }
-        }
+    try {
+      const list = await d1CoilFetchTransactions<CoilTransactionRecord>({
+        startDate,
+        endDate: explicitEndDate,
+      });
+      if (isDisposed) return;
+      if (isDefaultTxQuery) {
+        setCoilCache(COIL_TRANSACTIONS_COLLECTION, list);
       }
+      sortAndEmit(list);
+    } catch (error) {
+      if (isDisposed) return;
+      onError?.(error);
+      handleCoilD1Error(error, COIL_TRANSACTIONS_COLLECTION);
+    }
+  };
 
-      try {
-        const list = await fetchDailyBucketsFromFirestore<CoilTransactionRecord>({
-          db: dbCoil,
-          collectionName: COIL_TX_BUCKETS_COLLECTION,
-          startDate,
-          endDate: explicitEndDate,
-          getDateYmd: (r) => r.dateYmd || r.timestamp,
-          forceServer: Boolean(options?.forceRefresh),
-        });
-        if (isDisposed) return;
-        if (isDefaultTxQuery) {
-          setCoilCache(COIL_TRANSACTIONS_COLLECTION, list);
-        }
-        sortAndEmit(list);
-      } catch (error) {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, COIL_TX_BUCKETS_COLLECTION);
-      }
-    })();
-
-    return () => {
-      isDisposed = true;
-    };
+  const cached = !options?.forceRefresh
+    ? getFreshCoilCache<CoilTransactionRecord[]>(COIL_TRANSACTIONS_COLLECTION)
+    : null;
+  if (cached && isDefaultTxQuery) {
+    sortAndEmit(cached);
+  } else {
+    void loadTx(Boolean(options?.forceRefresh));
   }
 
-  const warmTx = getAnyCoilCache<CoilTransactionRecord[]>(COIL_TRANSACTIONS_COLLECTION);
-  if (warmTx) {
-    sortAndEmit(warmTx);
-  }
-
-  const unsub = registerCoilFirestoreListener(
-    COIL_TX_BUCKETS_COLLECTION,
-    subscribeDailyBucketsFromFirestore<CoilTransactionRecord>({
-      db: dbCoil,
-      collectionName: COIL_TX_BUCKETS_COLLECTION,
-      startDate,
-      endDate: explicitEndDate,
-      getDateYmd: (r) => r.dateYmd || r.timestamp,
-      onData: (list) => {
-        if (isDisposed) return;
-        if (isDefaultTxQuery) {
-          setCoilCache(COIL_TRANSACTIONS_COLLECTION, list);
-        }
-        sortAndEmit(list);
-      },
-      onError: (error) => {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, COIL_TX_BUCKETS_COLLECTION);
-      },
-    })
-  );
+  const unsubSse = subscribeD1AdminEvent("d1_coil_tx_updated", () => {
+    if (isDefaultTxQuery) {
+      invalidateCoilMemoryCache(COIL_TRANSACTIONS_COLLECTION);
+    }
+    void loadTx(true);
+  });
 
   return () => {
     isDisposed = true;
-    unsub();
+    unsubSse();
   };
 }
 
@@ -1414,7 +1340,6 @@ export function subscribeToCoilStaging(
   options?: { forceRefresh?: boolean }
 ): () => void {
   let isDisposed = false;
-  const colRef = collection(dbCoil, COIL_STAGING_COLLECTION);
 
   const sortAndEmit = (raw: CoilStagingOrder[]) => {
     if (isDisposed) return;
@@ -1423,86 +1348,58 @@ export function subscribeToCoilStaging(
     onData(sorted);
   };
 
-  if (!coilCloudRealtimeEnabled) {
-    const cached = !options?.forceRefresh
-      ? getFreshCoilCache<CoilStagingOrder[]>(COIL_STAGING_COLLECTION)
-      : null;
-    if (cached) {
-      sortAndEmit(cached);
-      return () => {
-        isDisposed = true;
-      };
+  const loadStaging = async (forceRefresh = false) => {
+    if (!forceRefresh) {
+      const idbEntry = await readIdbCacheEntry<CoilStagingOrder[]>(
+        `${COIL_IDB_PREFIX}${COIL_STAGING_COLLECTION}`
+      );
+      if (isDisposed) return;
+      if (idbEntry && Array.isArray(idbEntry.data)) {
+        coilMemoryCache.set(COIL_STAGING_COLLECTION, {
+          data: idbEntry.data,
+          fetchedAt: idbEntry.fetchedAt,
+        });
+        sortAndEmit(idbEntry.data);
+        if (Date.now() - idbEntry.fetchedAt <= COIL_MEMORY_CACHE_TTL_MS) {
+          return;
+        }
+      }
     }
 
-    void (async () => {
-      if (!options?.forceRefresh) {
-        const idbEntry = await readIdbCacheEntry<CoilStagingOrder[]>(
-          `${COIL_IDB_PREFIX}${COIL_STAGING_COLLECTION}`
-        );
-        if (isDisposed) return;
-        if (idbEntry && Array.isArray(idbEntry.data)) {
-          coilMemoryCache.set(COIL_STAGING_COLLECTION, {
-            data: idbEntry.data,
-            fetchedAt: idbEntry.fetchedAt,
-          });
-          sortAndEmit(idbEntry.data);
-          if (Date.now() - idbEntry.fetchedAt <= COIL_MEMORY_CACHE_TTL_MS) {
-            return;
-          }
-        }
+    try {
+      const list = await d1CoilFetchStaging<CoilStagingOrder>();
+      if (isDisposed) return;
+      setCoilCache(COIL_STAGING_COLLECTION, list);
+      sortAndEmit(list);
+    } catch (error) {
+      if (isDisposed) return;
+      const fallback = getAnyCoilCache<CoilStagingOrder[]>(COIL_STAGING_COLLECTION) || [];
+      const mergedFallback = mergeLocalCoilStagingOverrides(fallback);
+      if (mergedFallback.length > 0) {
+        sortAndEmit(mergedFallback);
       }
+      onError?.(error);
+      handleCoilD1Error(error, COIL_STAGING_COLLECTION);
+    }
+  };
 
-      try {
-        const snapshot = await getDocs(colRef);
-        if (isDisposed) return;
-        const list: CoilStagingOrder[] = [];
-        snapshot.forEach((d) => list.push(d.data() as CoilStagingOrder));
-        setCoilCache(COIL_STAGING_COLLECTION, list);
-        sortAndEmit(list);
-      } catch (error) {
-        if (isDisposed) return;
-        const fallback = getAnyCoilCache<CoilStagingOrder[]>(COIL_STAGING_COLLECTION) || [];
-        const mergedFallback = mergeLocalCoilStagingOverrides(fallback);
-        if (mergedFallback.length > 0) {
-          sortAndEmit(mergedFallback);
-        }
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, COIL_STAGING_COLLECTION);
-      }
-    })();
-
-    return () => {
-      isDisposed = true;
-    };
+  const cached = !options?.forceRefresh
+    ? getFreshCoilCache<CoilStagingOrder[]>(COIL_STAGING_COLLECTION)
+    : null;
+  if (cached) {
+    sortAndEmit(cached);
+  } else {
+    void loadStaging(Boolean(options?.forceRefresh));
   }
 
-  const warmStaging = getAnyCoilCache<CoilStagingOrder[]>(COIL_STAGING_COLLECTION);
-  if (warmStaging) {
-    sortAndEmit(warmStaging);
-  }
-
-  const unsub = registerCoilFirestoreListener(
-    COIL_STAGING_COLLECTION,
-    onSnapshot(
-      colRef,
-      (snapshot) => {
-        if (isDisposed) return;
-        const list: CoilStagingOrder[] = [];
-        snapshot.forEach((d) => list.push(d.data() as CoilStagingOrder));
-        setCoilCache(COIL_STAGING_COLLECTION, list);
-        sortAndEmit(list);
-      },
-      (error) => {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, COIL_STAGING_COLLECTION);
-      }
-    )
-  );
+  const unsubSse = subscribeD1AdminEvent("d1_coil_staging_updated", () => {
+    invalidateCoilMemoryCache(COIL_STAGING_COLLECTION);
+    void loadStaging(true);
+  });
 
   return () => {
     isDisposed = true;
-    unsub();
+    unsubSse();
   };
 }
 
@@ -1512,7 +1409,6 @@ export function subscribeToCoilLayouts(
   options?: { forceRefresh?: boolean }
 ): () => void {
   let isDisposed = false;
-  const colRef = collection(dbCoil, COIL_LAYOUTS_COLLECTION);
 
   const emitOrSeed = (raw: CoilLayoutZone[]) => {
     if (isDisposed) return;
@@ -1525,98 +1421,63 @@ export function subscribeToCoilLayouts(
     onData(sorted);
   };
 
-  if (!coilCloudRealtimeEnabled) {
-    const cached = !options?.forceRefresh
-      ? getFreshCoilCache<CoilLayoutZone[]>(COIL_LAYOUTS_COLLECTION)
-      : null;
-    if (cached) {
-      emitOrSeed(cached);
-      return () => {
-        isDisposed = true;
-      };
+  const loadLayouts = async (forceRefresh = false) => {
+    if (!forceRefresh) {
+      const idbFresh = await readFreshIdbCache<CoilLayoutZone[]>(
+        `${COIL_IDB_PREFIX}${COIL_LAYOUTS_COLLECTION}`,
+        COIL_STATIC_CACHE_TTL_MS
+      );
+      if (isDisposed) return;
+      if (idbFresh && idbFresh.length > 0) {
+        coilMemoryCache.set(COIL_LAYOUTS_COLLECTION, {
+          data: idbFresh,
+          fetchedAt: Date.now(),
+        });
+        emitOrSeed(idbFresh);
+        return;
+      }
     }
 
-    void (async () => {
-      if (!options?.forceRefresh) {
-        const idbFresh = await readFreshIdbCache<CoilLayoutZone[]>(
-          `${COIL_IDB_PREFIX}${COIL_LAYOUTS_COLLECTION}`,
-          COIL_STATIC_CACHE_TTL_MS
-        );
-        if (isDisposed) return;
-        if (idbFresh && idbFresh.length > 0) {
-          coilMemoryCache.set(COIL_LAYOUTS_COLLECTION, {
-            data: idbFresh,
-            fetchedAt: Date.now(),
-          });
-          emitOrSeed(idbFresh);
-          return;
+    try {
+      const docs = await d1CoilFetchLayouts();
+      if (isDisposed) return;
+      const list: CoilLayoutZone[] = [];
+      for (const d of docs) {
+        const data = d.data as unknown as CoilLayoutZone & { bayCode?: string };
+        if (d.id === COIL_MACHINES_DOC_ID || data?.bayCode === COIL_MACHINES_BAY_CODE) {
+          continue;
+        }
+        if (data && data.bayCode) {
+          list.push(data);
         }
       }
+      setCoilCache(COIL_LAYOUTS_COLLECTION, list);
+      emitOrSeed(list);
+    } catch (error) {
+      if (isDisposed) return;
+      onError?.(error);
+      onData(DEFAULT_COIL_LAYOUT_ZONES);
+      handleCoilD1Error(error, COIL_LAYOUTS_COLLECTION);
+    }
+  };
 
-      try {
-        const snapshot = await getDocs(colRef);
-        if (isDisposed) return;
-        const list: CoilLayoutZone[] = [];
-        snapshot.forEach((d) => {
-          const data = d.data() as CoilLayoutZone & { bayCode?: string };
-          if (d.id === COIL_MACHINES_DOC_ID || data.bayCode === COIL_MACHINES_BAY_CODE) {
-            return;
-          }
-          list.push(data);
-        });
-        setCoilCache(COIL_LAYOUTS_COLLECTION, list);
-        emitOrSeed(list);
-      } catch (error) {
-        if (isDisposed) return;
-        onError?.(error);
-        onData(DEFAULT_COIL_LAYOUT_ZONES);
-        handleFirestoreError(error, OperationType.GET, COIL_LAYOUTS_COLLECTION);
-      }
-    })();
-
-    return () => {
-      isDisposed = true;
-    };
+  const cached = !options?.forceRefresh
+    ? getFreshCoilCache<CoilLayoutZone[]>(COIL_LAYOUTS_COLLECTION)
+    : null;
+  if (cached) {
+    emitOrSeed(cached);
+  } else {
+    void loadLayouts(Boolean(options?.forceRefresh));
   }
 
-  const warmLayouts = getAnyCoilCache<CoilLayoutZone[]>(COIL_LAYOUTS_COLLECTION);
-  if (warmLayouts) {
-    emitOrSeed(
-      warmLayouts.filter(
-        (z) => z.id !== COIL_MACHINES_DOC_ID && z.bayCode !== COIL_MACHINES_BAY_CODE
-      )
-    );
-  }
-
-  const unsub = registerCoilFirestoreListener(
-    COIL_LAYOUTS_COLLECTION,
-    onSnapshot(
-      colRef,
-      (snapshot) => {
-        if (isDisposed) return;
-        const list: CoilLayoutZone[] = [];
-        snapshot.forEach((d) => {
-          const data = d.data() as CoilLayoutZone & { bayCode?: string };
-          if (d.id === COIL_MACHINES_DOC_ID || data.bayCode === COIL_MACHINES_BAY_CODE) {
-            return;
-          }
-          list.push(data);
-        });
-        setCoilCache(COIL_LAYOUTS_COLLECTION, list);
-        emitOrSeed(list);
-      },
-      (error) => {
-        if (isDisposed) return;
-        onError?.(error);
-        onData(DEFAULT_COIL_LAYOUT_ZONES);
-        handleFirestoreError(error, OperationType.GET, COIL_LAYOUTS_COLLECTION);
-      }
-    )
-  );
+  const unsubSse = subscribeD1AdminEvent("d1_coil_layouts_updated", () => {
+    invalidateCoilMemoryCache(COIL_LAYOUTS_COLLECTION);
+    void loadLayouts(true);
+  });
 
   return () => {
     isDisposed = true;
-    unsub();
+    unsubSse();
   };
 }
 
@@ -1664,7 +1525,6 @@ export function subscribeToCoilMachines(
   options?: { forceRefresh?: boolean }
 ): () => void {
   let isDisposed = false;
-  const docRef = doc(dbCoil, COIL_LAYOUTS_COLLECTION, COIL_MACHINES_DOC_ID);
 
   const subscriber = (machines: string[]) => {
     if (!isDisposed) {
@@ -1692,78 +1552,58 @@ export function subscribeToCoilMachines(
     }
   };
 
-  if (!coilCloudRealtimeEnabled) {
-    const freshMem = !options?.forceRefresh
-      ? getFreshCoilCache<string[]>(COIL_MACHINES_MEMORY_KEY)
-      : null;
-    if (freshMem && freshMem.length > 0) {
-      return () => {
-        isDisposed = true;
-        coilMachinesLocalSubscribers.delete(subscriber);
-      };
+  const loadMachines = async (forceRefresh = false) => {
+    if (!forceRefresh) {
+      const idbFresh = await readFreshIdbCache<string[]>(
+        `${COIL_IDB_PREFIX}${COIL_MACHINES_MEMORY_KEY}`,
+        COIL_STATIC_CACHE_TTL_MS
+      );
+      if (isDisposed) return;
+      if (idbFresh && idbFresh.length > 0) {
+        const cleaned = sanitizeCoilMachineList(idbFresh);
+        coilMemoryCache.set(COIL_MACHINES_MEMORY_KEY, {
+          data: cleaned,
+          fetchedAt: Date.now(),
+        });
+        onData(cleaned);
+        return;
+      }
     }
 
-    void (async () => {
-      if (!options?.forceRefresh) {
-        const idbFresh = await readFreshIdbCache<string[]>(
-          `${COIL_IDB_PREFIX}${COIL_MACHINES_MEMORY_KEY}`,
-          COIL_STATIC_CACHE_TTL_MS
-        );
-        if (isDisposed) return;
-        if (idbFresh && idbFresh.length > 0) {
-          const cleaned = sanitizeCoilMachineList(idbFresh);
-          coilMemoryCache.set(COIL_MACHINES_MEMORY_KEY, {
-            data: cleaned,
-            fetchedAt: Date.now(),
-          });
-          onData(cleaned);
-          return;
-        }
+    try {
+      const docs = await d1CoilFetchLayouts();
+      if (isDisposed) return;
+      const machineDoc = docs.find(
+        (d) => d.id === COIL_MACHINES_DOC_ID || d.data?.bayCode === COIL_MACHINES_BAY_CODE
+      );
+      if (machineDoc) {
+        applyDocData(machineDoc.data);
+      } else {
+        setCoilCache(COIL_MACHINES_MEMORY_KEY, initialList);
       }
+    } catch (error) {
+      if (isDisposed) return;
+      onError?.(error);
+      handleCoilD1Error(error, COIL_MACHINES_MEMORY_KEY);
+    }
+  };
 
-      try {
-        const snap = await getDoc(docRef);
-        if (isDisposed) return;
-        if (snap.exists()) {
-          applyDocData(snap.data());
-        } else {
-          setCoilCache(COIL_MACHINES_MEMORY_KEY, initialList);
-        }
-      } catch (error) {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, COIL_MACHINES_MEMORY_KEY);
-      }
-    })();
-
-    return () => {
-      isDisposed = true;
-      coilMachinesLocalSubscribers.delete(subscriber);
-    };
+  const freshMem = !options?.forceRefresh
+    ? getFreshCoilCache<string[]>(COIL_MACHINES_MEMORY_KEY)
+    : null;
+  if (!freshMem || freshMem.length === 0) {
+    void loadMachines(Boolean(options?.forceRefresh));
   }
 
-  const unsub = registerCoilFirestoreListener(
-    COIL_MACHINES_MEMORY_KEY,
-    onSnapshot(
-      docRef,
-      (snap) => {
-        if (isDisposed) return;
-        if (snap.exists()) {
-          applyDocData(snap.data());
-        }
-      },
-      (error) => {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, COIL_MACHINES_MEMORY_KEY);
-      }
-    )
-  );
+  const unsubSse = subscribeD1AdminEvent("d1_coil_layouts_updated", () => {
+    invalidateCoilMemoryCache(COIL_MACHINES_MEMORY_KEY);
+    void loadMachines(true);
+  });
 
   return () => {
     isDisposed = true;
     coilMachinesLocalSubscribers.delete(subscriber);
-    unsub();
+    unsubSse();
   };
 }
 
@@ -1771,24 +1611,18 @@ export async function saveCoilMachinesToCloud(machines: string[]): Promise<strin
   const finalList = sanitizeCoilMachineList(machines);
   writeLocalCoilMachines(finalList, true);
 
-  const docRef = doc(dbCoil, COIL_LAYOUTS_COLLECTION, COIL_MACHINES_DOC_ID);
-  await runCoilFirestoreWriteWithGuard(
-    () =>
-      setDoc(
-        docRef,
-        {
-          id: COIL_MACHINES_DOC_ID,
-          bayCode: COIL_MACHINES_BAY_CODE,
-          machines: finalList,
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      ),
-    OperationType.WRITE,
+  await runCoilD1WriteWithGuard(
+    async () => {
+      await d1CoilPutLayout(COIL_MACHINES_DOC_ID, {
+        id: COIL_MACHINES_DOC_ID,
+        bayCode: COIL_MACHINES_BAY_CODE,
+        machines: finalList,
+        updatedAt: new Date().toISOString(),
+      });
+    },
     COIL_MACHINES_MEMORY_KEY
   );
 
-  // Re-warm cache after runCoilFirestoreWriteWithGuard invalidation
   setCoilCache(COIL_MACHINES_MEMORY_KEY, finalList);
   return finalList;
 }
@@ -1827,27 +1661,14 @@ export async function saveCoilInboundToCloud(
   upsertCoilStockMemoryCache([stockPayload]);
   prependCoilTxMemoryCache([txPayload]);
 
-  const committed = await runCoilFirestoreWriteWithGuard(
+  const committed = await runCoilD1WriteWithGuard(
     async () => {
       await Promise.all([
-        upsertDirtyStockChunksInFirestore<CoilStockRecord>({
-          db: dbCoil,
-          collectionName: COIL_STOCK_CHUNKS_COLLECTION,
-          prefix: COIL_STOCK_CHUNK_PREFIX,
-          upserts: [stockPayload],
-        }),
-        upsertDailyBucketRecordsInFirestore<CoilTransactionRecord>({
-          db: dbCoil,
-          collectionName: COIL_TX_BUCKETS_COLLECTION,
-          prefix: COIL_TX_BUCKET_PREFIX,
-          records: [txPayload],
-          getDateYmd: (r) => r.dateYmd || r.timestamp,
-          shardsPerDay: COIL_TX_SHARDS_PER_DAY,
-        }),
+        d1CoilSyncStock({ upserts: [stockPayload] }),
+        d1CoilSyncTransactions([txPayload]),
       ]);
     },
-    OperationType.WRITE,
-    `${COIL_STOCK_CHUNKS_COLLECTION}/${stockPayload.id}`
+    `${COIL_STOCK_COLLECTION}/${stockPayload.id}`
   );
 
   if (committed) {
@@ -1890,27 +1711,14 @@ export async function batchSaveCoilInboundToCloud(
   upsertCoilStockMemoryCache(stockPayloads);
   prependCoilTxMemoryCache(txPayloads);
 
-  const committed = await runCoilFirestoreWriteWithGuard(
+  const committed = await runCoilD1WriteWithGuard(
     async () => {
       await Promise.all([
-        upsertDirtyStockChunksInFirestore<CoilStockRecord>({
-          db: dbCoil,
-          collectionName: COIL_STOCK_CHUNKS_COLLECTION,
-          prefix: COIL_STOCK_CHUNK_PREFIX,
-          upserts: stockPayloads,
-        }),
-        upsertDailyBucketRecordsInFirestore<CoilTransactionRecord>({
-          db: dbCoil,
-          collectionName: COIL_TX_BUCKETS_COLLECTION,
-          prefix: COIL_TX_BUCKET_PREFIX,
-          records: txPayloads,
-          getDateYmd: (r) => r.dateYmd || r.timestamp,
-          shardsPerDay: COIL_TX_SHARDS_PER_DAY,
-        }),
+        d1CoilSyncStock({ upserts: stockPayloads }),
+        d1CoilSyncTransactions(txPayloads),
       ]);
     },
-    OperationType.WRITE,
-    COIL_STOCK_CHUNKS_COLLECTION
+    COIL_STOCK_COLLECTION
   );
 
   if (committed) {
@@ -1974,9 +1782,9 @@ export async function saveCoilStagingOrderToCloud(
   upsertLocalCoilStagingOverrides([cleanOrder]);
   upsertCoilStagingMemoryCache([cleanOrder]);
 
-  const committed = await runCoilFirestoreWriteWithGuard(
+  const committed = await runCoilD1WriteWithGuard(
     async () => {
-      await setDoc(doc(dbCoil, COIL_STAGING_COLLECTION, cleanOrder.id), cleanOrder, { merge: true });
+      await d1CoilPutStaging(cleanOrder.id, cleanOrder);
 
       if (syncStockStatus) {
         const cachedStock = getAnyCoilCache<CoilStockRecord[]>(COIL_STOCK_COLLECTION) || [];
@@ -2036,27 +1844,14 @@ export async function saveCoilStagingOrderToCloud(
 
         if (stockUpserts.length > 0) {
           upsertCoilStockMemoryCache(stockUpserts);
-          await upsertDirtyStockChunksInFirestore<CoilStockRecord>({
-            db: dbCoil,
-            collectionName: COIL_STOCK_CHUNKS_COLLECTION,
-            prefix: COIL_STOCK_CHUNK_PREFIX,
-            upserts: stockUpserts,
-          });
+          await d1CoilSyncStock({ upserts: stockUpserts });
         }
         if (txPayloads.length > 0) {
           prependCoilTxMemoryCache(txPayloads);
-          await upsertDailyBucketRecordsInFirestore<CoilTransactionRecord>({
-            db: dbCoil,
-            collectionName: COIL_TX_BUCKETS_COLLECTION,
-            prefix: COIL_TX_BUCKET_PREFIX,
-            records: txPayloads,
-            getDateYmd: (r) => r.dateYmd || r.timestamp,
-            shardsPerDay: COIL_TX_SHARDS_PER_DAY,
-          });
+          await d1CoilSyncTransactions(txPayloads);
         }
       }
     },
-    OperationType.WRITE,
     `${COIL_STAGING_COLLECTION}/${cleanOrder.id}`
   );
 
@@ -2086,26 +1881,13 @@ export async function markCoilStagingBatchesDelivered(params: {
   );
 
   try {
-    let targetOrder: CoilStagingOrder | null = null;
-    const directSnap = await getDoc(doc(dbCoil, COIL_STAGING_COLLECTION, docId));
-    if (directSnap.exists()) {
-      targetOrder = directSnap.data() as CoilStagingOrder;
-    } else if (cleanOrderNo) {
-      const qSnap = await getDocs(
-        query(collection(dbCoil, COIL_STAGING_COLLECTION), where("orderNo", "==", cleanOrderNo))
-      );
-      if (!qSnap.empty) {
-        targetOrder = qSnap.docs[0].data() as CoilStagingOrder;
-      } else {
-        const allSnap = await getDocs(collection(dbCoil, COIL_STAGING_COLLECTION));
-        allSnap.forEach((d) => {
-          const data = d.data() as CoilStagingOrder;
-          if (!targetOrder && String(data?.orderNo || "").trim().toUpperCase() === cleanOrderNo) {
-            targetOrder = data;
-          }
-        });
-      }
-    }
+    const allOrders = await d1CoilFetchStaging<CoilStagingOrder>();
+    const targetOrder =
+      allOrders.find((o) => o.id === docId) ||
+      (cleanOrderNo
+        ? allOrders.find((o) => String(o?.orderNo || "").trim().toUpperCase() === cleanOrderNo)
+        : undefined) ||
+      null;
 
     if (!targetOrder || !Array.isArray(targetOrder.items)) {
       return false;
@@ -2142,7 +1924,7 @@ export async function markCoilStagingBatchesDelivered(params: {
     );
     return true;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${COIL_STAGING_COLLECTION}/${docId}`);
+    handleCoilD1Error(error, `${COIL_STAGING_COLLECTION}/${docId}`);
     return false;
   }
 }
@@ -2156,15 +1938,18 @@ export async function batchSaveCoilStagingOrdersToCloud(
   upsertLocalCoilStagingOverrides(cleaned);
   upsertCoilStagingMemoryCache(cleaned);
 
-  const committed = await runCoilFirestoreWriteWithGuard(
+  const committed = await runCoilD1WriteWithGuard(
     async () => {
-      const batch = writeBatch(dbCoil);
-      for (const ord of cleaned) {
-        batch.set(doc(dbCoil, COIL_STAGING_COLLECTION, ord.id), ord, { merge: true });
+      const BATCH = 150;
+      for (let i = 0; i < cleaned.length; i += BATCH) {
+        const slice = cleaned.slice(i, i + BATCH);
+        await d1CoilSyncStaging({
+          mode: "merge",
+          orders: slice,
+          silent: i + BATCH < cleaned.length,
+        });
       }
-      await batch.commit();
     },
-    OperationType.WRITE,
     COIL_STAGING_COLLECTION
   );
 
@@ -2182,9 +1967,9 @@ export async function deleteCoilStagingOrderFromCloud(
   markLocalCoilStagingDeleted(order.orderNo);
   removeCoilStagingMemoryCache(order.orderNo);
 
-  await runCoilFirestoreWriteWithGuard(
+  await runCoilD1WriteWithGuard(
     async () => {
-      await deleteDoc(doc(dbCoil, COIL_STAGING_COLLECTION, docId));
+      await d1CoilDeleteStaging(docId);
 
       const cachedStock = getAnyCoilCache<CoilStockRecord[]>(COIL_STOCK_COLLECTION) || [];
       const cachedByBatch = new Map<string, CoilStockRecord>();
@@ -2216,15 +2001,9 @@ export async function deleteCoilStagingOrderFromCloud(
       }
       if (stockResets.length > 0) {
         upsertCoilStockMemoryCache(stockResets);
-        await upsertDirtyStockChunksInFirestore<CoilStockRecord>({
-          db: dbCoil,
-          collectionName: COIL_STOCK_CHUNKS_COLLECTION,
-          prefix: COIL_STOCK_CHUNK_PREFIX,
-          upserts: stockResets,
-        });
+        await d1CoilSyncStock({ upserts: stockResets });
       }
     },
-    OperationType.DELETE,
     `${COIL_STAGING_COLLECTION}/${docId}`
   );
 }
@@ -2284,23 +2063,11 @@ export async function issueCoilToMachineInCloud(params: {
   upsertCoilStockMemoryCache([updatedStock]);
   prependCoilTxMemoryCache([txPayload]);
 
-  const committed = await runCoilFirestoreWriteWithGuard(
+  const committed = await runCoilD1WriteWithGuard(
     async () => {
       const tasks: Promise<unknown>[] = [
-        upsertDirtyStockChunksInFirestore<CoilStockRecord>({
-          db: dbCoil,
-          collectionName: COIL_STOCK_CHUNKS_COLLECTION,
-          prefix: COIL_STOCK_CHUNK_PREFIX,
-          upserts: [updatedStock],
-        }),
-        upsertDailyBucketRecordsInFirestore<CoilTransactionRecord>({
-          db: dbCoil,
-          collectionName: COIL_TX_BUCKETS_COLLECTION,
-          prefix: COIL_TX_BUCKET_PREFIX,
-          records: [txPayload],
-          getDateYmd: (r) => r.dateYmd || r.timestamp,
-          shardsPerDay: COIL_TX_SHARDS_PER_DAY,
-        }),
+        d1CoilSyncStock({ upserts: [updatedStock] }),
+        d1CoilSyncTransactions([txPayload]),
       ];
 
       if (stagingOrder) {
@@ -2313,17 +2080,12 @@ export async function issueCoilToMachineInCloud(params: {
           ...stagingOrder,
           items: updatedItems,
         });
-        tasks.push(
-          setDoc(doc(dbCoil, COIL_STAGING_COLLECTION, cleanStaging.id), cleanStaging, {
-            merge: true,
-          })
-        );
+        tasks.push(d1CoilPutStaging(cleanStaging.id, cleanStaging));
       }
 
       await Promise.all(tasks);
     },
-    OperationType.WRITE,
-    `${COIL_STOCK_CHUNKS_COLLECTION}/${updatedStock.id}`
+    `${COIL_STOCK_COLLECTION}/${updatedStock.id}`
   );
 
   if (committed) {
@@ -2382,27 +2144,14 @@ export async function relocateCoilsInCloud(params: {
   upsertCoilStockMemoryCache(updatedRecords);
   prependCoilTxMemoryCache(txPayloads);
 
-  const committed = await runCoilFirestoreWriteWithGuard(
+  const committed = await runCoilD1WriteWithGuard(
     async () => {
       await Promise.all([
-        upsertDirtyStockChunksInFirestore<CoilStockRecord>({
-          db: dbCoil,
-          collectionName: COIL_STOCK_CHUNKS_COLLECTION,
-          prefix: COIL_STOCK_CHUNK_PREFIX,
-          upserts: updatedRecords,
-        }),
-        upsertDailyBucketRecordsInFirestore<CoilTransactionRecord>({
-          db: dbCoil,
-          collectionName: COIL_TX_BUCKETS_COLLECTION,
-          prefix: COIL_TX_BUCKET_PREFIX,
-          records: txPayloads,
-          getDateYmd: (r) => r.dateYmd || r.timestamp,
-          shardsPerDay: COIL_TX_SHARDS_PER_DAY,
-        }),
+        d1CoilSyncStock({ upserts: updatedRecords }),
+        d1CoilSyncTransactions(txPayloads),
       ]);
     },
-    OperationType.WRITE,
-    COIL_STOCK_CHUNKS_COLLECTION
+    COIL_STOCK_COLLECTION
   );
 
   if (committed) {
@@ -2426,25 +2175,24 @@ export async function saveCoilLayoutZoneToCloud(zone: CoilLayoutZone): Promise<v
     updatedAt: new Date().toISOString(),
   };
 
-  await runCoilFirestoreWriteWithGuard(
-    () => setDoc(doc(dbCoil, COIL_LAYOUTS_COLLECTION, docId), payload, { merge: true }),
-    OperationType.WRITE,
+  await runCoilD1WriteWithGuard(
+    () => d1CoilPutLayout(docId, payload as unknown as Record<string, unknown>),
     `${COIL_LAYOUTS_COLLECTION}/${docId}`
   );
 }
 
 export async function seedDefaultCoilLayoutsIfEmpty(): Promise<void> {
-  await runCoilFirestoreWriteWithGuard(
+  await runCoilD1WriteWithGuard(
     async () => {
-      const snap = await getDocs(collection(dbCoil, COIL_LAYOUTS_COLLECTION));
-      if (!snap.empty) return;
-      const batch = writeBatch(dbCoil);
+      const existing = await d1CoilFetchLayouts();
+      const nonMachine = existing.filter(
+        (d) => d.id !== COIL_MACHINES_DOC_ID && d.data?.bayCode !== COIL_MACHINES_BAY_CODE
+      );
+      if (nonMachine.length > 0) return;
       for (const z of DEFAULT_COIL_LAYOUT_ZONES) {
-        batch.set(doc(dbCoil, COIL_LAYOUTS_COLLECTION, z.id), z, { merge: true });
+        await d1CoilPutLayout(z.id, z as unknown as Record<string, unknown>, { silent: true });
       }
-      await batch.commit();
     },
-    OperationType.WRITE,
     COIL_LAYOUTS_COLLECTION
   );
 }
@@ -2497,27 +2245,14 @@ export async function returnCoilToStockInCloud(
   upsertCoilStockMemoryCache([updated]);
   prependCoilTxMemoryCache([tx]);
 
-  const committed = await runCoilFirestoreWriteWithGuard(
+  const committed = await runCoilD1WriteWithGuard(
     async () => {
       await Promise.all([
-        upsertDirtyStockChunksInFirestore<CoilStockRecord>({
-          db: dbCoil,
-          collectionName: COIL_STOCK_CHUNKS_COLLECTION,
-          prefix: COIL_STOCK_CHUNK_PREFIX,
-          upserts: [updated],
-        }),
-        upsertDailyBucketRecordsInFirestore<CoilTransactionRecord>({
-          db: dbCoil,
-          collectionName: COIL_TX_BUCKETS_COLLECTION,
-          prefix: COIL_TX_BUCKET_PREFIX,
-          records: [tx],
-          getDateYmd: (r) => r.dateYmd || r.timestamp,
-          shardsPerDay: COIL_TX_SHARDS_PER_DAY,
-        }),
+        d1CoilSyncStock({ upserts: [updated] }),
+        d1CoilSyncTransactions([tx]),
       ]);
     },
-    OperationType.WRITE,
-    `${COIL_STOCK_CHUNKS_COLLECTION}/${updated.id}`
+    `${COIL_STOCK_COLLECTION}/${updated.id}`
   );
 
   if (committed) {
@@ -2540,17 +2275,9 @@ export async function deleteCoilStockFromCloud(id: string): Promise<void> {
       cached.filter((r) => r.id !== docId && r.id !== id)
     );
   }
-  await runCoilFirestoreWriteWithGuard(
-    async () => {
-      await upsertDirtyStockChunksInFirestore<CoilStockRecord>({
-        db: dbCoil,
-        collectionName: COIL_STOCK_CHUNKS_COLLECTION,
-        prefix: COIL_STOCK_CHUNK_PREFIX,
-        deleteIds: [docId],
-      });
-    },
-    OperationType.DELETE,
-    `${COIL_STOCK_CHUNKS_COLLECTION}/${docId}`
+  await runCoilD1WriteWithGuard(
+    () => d1CoilDeleteStock(docId),
+    `${COIL_STOCK_COLLECTION}/${docId}`
   );
 }
 
@@ -2565,100 +2292,24 @@ export interface ClearCoilDataResult {
   errors: string[];
 }
 
-async function deleteCoilCollectionInChunks(
-  colName: string
-): Promise<{ deleted: number; errors: string[] }> {
-  const colRef = collection(dbCoil, colName);
-  let snap;
-  try {
-    snap = await getDocsFromServer(colRef);
-  } catch {
-    snap = await getDocs(colRef);
-  }
-
-  if (snap.empty) {
-    return { deleted: 0, errors: [] };
-  }
-
-  const docs = snap.docs;
-  const CHUNK_LIMIT = 350;
-  let deleted = 0;
-  const errors: string[] = [];
-
-  for (let i = 0; i < docs.length; i += CHUNK_LIMIT) {
-    const slice = docs.slice(i, i + CHUNK_LIMIT);
-    try {
-      const batch = writeBatch(dbCoil);
-      slice.forEach((d) => batch.delete(d.ref));
-      await batch.commit();
-      deleted += slice.length;
-    } catch (batchErr) {
-      const batchMsg = batchErr instanceof Error ? batchErr.message : String(batchErr);
-      if (
-        batchMsg.includes("resource-exhausted") ||
-        batchMsg.includes("RESOURCE_EXHAUSTED") ||
-        batchMsg.includes("Quota limit exceeded")
-      ) {
-        markCoilWriteExhausted();
-        errors.push(`${colName}: ${batchMsg}`);
-        break;
-      }
-      // Fallback per-doc delete so one malformed legacy doc ID never blocks wiping valid docs
-      for (const d of slice) {
-        try {
-          await deleteDoc(d.ref);
-          deleted += 1;
-        } catch (docErr) {
-          errors.push(
-            `${colName}/${d.id}: ${docErr instanceof Error ? docErr.message : String(docErr)}`
-          );
-        }
-      }
-    }
-  }
-
-  return { deleted, errors };
-}
-
 export async function clearAllCoilDataFromCloud(options?: {
   includeSapChunks?: boolean;
 }): Promise<ClearCoilDataResult> {
-  // Reset any stale cooldown and local caches so user-initiated reset always executes cleanly
   coilQuotaExhaustedUntil = 0;
   clearLocalCoilStockOverrides();
   clearLocalCoilStagingOverrides();
   invalidateCoilMemoryCache();
 
-  const stockChunkRes = await deleteCoilCollectionInChunks(COIL_STOCK_CHUNKS_COLLECTION);
-  const stockLegacyRes = await deleteCoilCollectionInChunks(COIL_STOCK_COLLECTION);
-  const txBucketRes = await deleteCoilCollectionInChunks(COIL_TX_BUCKETS_COLLECTION);
-  const txLegacyRes = await deleteCoilCollectionInChunks(COIL_TRANSACTIONS_COLLECTION);
-  const stagingRes = await deleteCoilCollectionInChunks(COIL_STAGING_COLLECTION);
-  const sapRes = options?.includeSapChunks
-    ? await deleteCoilCollectionInChunks(COIL_SAP_CHUNKS_COLLECTION)
-    : { deleted: 0, errors: [] };
-
-  const deletedCounts = {
-    stock: stockChunkRes.deleted + stockLegacyRes.deleted,
-    transactions: txBucketRes.deleted + txLegacyRes.deleted,
-    staging: stagingRes.deleted,
-    sapChunks: sapRes.deleted,
-  };
-  const errors = [
-    ...stockChunkRes.errors,
-    ...stockLegacyRes.errors,
-    ...txBucketRes.errors,
-    ...txLegacyRes.errors,
-    ...stagingRes.errors,
-    ...sapRes.errors,
-  ];
-  const totalDeleted =
-    deletedCounts.stock +
-    deletedCounts.transactions +
-    deletedCounts.staging +
-    deletedCounts.sapChunks;
-
-  return { deletedCounts, totalDeleted, errors };
+  try {
+    return await d1CoilClearAll(options);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      deletedCounts: { stock: 0, transactions: 0, staging: 0, sapChunks: 0 },
+      totalDeleted: 0,
+      errors: [msg],
+    };
+  }
 }
 
 // ============================================================================
@@ -2671,172 +2322,103 @@ export function subscribeToCoilSapChunks(
   options?: { forceRefresh?: boolean }
 ): () => void {
   let isDisposed = false;
-  const colRef = collection(dbCoil, COIL_SAP_CHUNKS_COLLECTION);
 
-  const emitFromDocs = (docs: Array<{ chunkIndex?: number; items?: CoilSapMasterItem[] }>) => {
-    if (isDisposed) return;
-    const sorted = [...docs].sort((a, b) => (Number(a.chunkIndex) || 0) - (Number(b.chunkIndex) || 0));
-    const merged: CoilSapMasterItem[] = [];
-    for (const chunk of sorted) {
-      if (Array.isArray(chunk.items)) {
-        merged.push(...chunk.items);
-      }
-    }
-    setCoilCache(COIL_SAP_CHUNKS_COLLECTION, { items: merged, chunkCount: sorted.length });
-    onData(merged, sorted.length);
-  };
-
-  if (!coilCloudRealtimeEnabled) {
-    const cached = !options?.forceRefresh
-      ? getFreshCoilCache<{ items: CoilSapMasterItem[]; chunkCount: number }>(COIL_SAP_CHUNKS_COLLECTION)
-      : null;
-    if (cached) {
-      onData(cached.items, cached.chunkCount);
-      return () => {
-        isDisposed = true;
-      };
-    }
-
-    void (async () => {
-      if (!options?.forceRefresh) {
-        const idbEntry = await readIdbCacheEntry<{
-          items: CoilSapMasterItem[];
-          chunkCount: number;
-        }>(`${COIL_IDB_PREFIX}${COIL_SAP_CHUNKS_COLLECTION}`);
-        if (isDisposed) return;
-        if (idbEntry && idbEntry.data && Array.isArray(idbEntry.data.items)) {
-          coilMemoryCache.set(COIL_SAP_CHUNKS_COLLECTION, {
-            data: idbEntry.data,
-            fetchedAt: idbEntry.fetchedAt,
-          });
-          onData(idbEntry.data.items, idbEntry.data.chunkCount);
-          if (Date.now() - idbEntry.fetchedAt <= COIL_STATIC_CACHE_TTL_MS) {
-            return;
-          }
+  const loadSap = async (forceRefresh = false) => {
+    if (!forceRefresh) {
+      const idbEntry = await readIdbCacheEntry<{
+        items: CoilSapMasterItem[];
+        chunkCount: number;
+      }>(`${COIL_IDB_PREFIX}${COIL_SAP_CHUNKS_COLLECTION}`);
+      if (isDisposed) return;
+      if (idbEntry && idbEntry.data && Array.isArray(idbEntry.data.items)) {
+        coilMemoryCache.set(COIL_SAP_CHUNKS_COLLECTION, {
+          data: idbEntry.data,
+          fetchedAt: idbEntry.fetchedAt,
+        });
+        onData(idbEntry.data.items, idbEntry.data.chunkCount);
+        if (Date.now() - idbEntry.fetchedAt <= COIL_STATIC_CACHE_TTL_MS) {
+          return;
         }
       }
+    }
 
-      try {
-        const snapshot = await getDocs(colRef);
-        if (isDisposed) return;
-        const docs: Array<{ chunkIndex?: number; items?: CoilSapMasterItem[] }> = [];
-        snapshot.forEach((d) =>
-          docs.push(d.data() as { chunkIndex?: number; items?: CoilSapMasterItem[] })
-        );
-        emitFromDocs(docs);
-      } catch (error) {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, COIL_SAP_CHUNKS_COLLECTION);
-      }
-    })();
+    try {
+      const payload = await d1CoilFetchSap<CoilSapMasterItem>();
+      if (isDisposed) return;
+      setCoilCache(COIL_SAP_CHUNKS_COLLECTION, payload);
+      onData(payload.items, payload.chunkCount);
+    } catch (error) {
+      if (isDisposed) return;
+      onError?.(error);
+      handleCoilD1Error(error, COIL_SAP_CHUNKS_COLLECTION);
+    }
+  };
 
-    return () => {
-      isDisposed = true;
-    };
+  const cached = !options?.forceRefresh
+    ? getFreshCoilCache<{ items: CoilSapMasterItem[]; chunkCount: number }>(COIL_SAP_CHUNKS_COLLECTION)
+    : null;
+  if (cached) {
+    onData(cached.items, cached.chunkCount);
+  } else {
+    void loadSap(Boolean(options?.forceRefresh));
   }
 
-  const warmSap = getAnyCoilCache<{ items: CoilSapMasterItem[]; chunkCount: number }>(
-    COIL_SAP_CHUNKS_COLLECTION
-  );
-  if (warmSap) {
-    onData(warmSap.items, warmSap.chunkCount);
-  }
-
-  const unsub = registerCoilFirestoreListener(
-    COIL_SAP_CHUNKS_COLLECTION,
-    onSnapshot(
-      colRef,
-      (snapshot) => {
-        if (isDisposed) return;
-        const docs: Array<{ chunkIndex?: number; items?: CoilSapMasterItem[] }> = [];
-        snapshot.forEach((d) => docs.push(d.data() as { chunkIndex?: number; items?: CoilSapMasterItem[] }));
-        emitFromDocs(docs);
-      },
-      (error) => {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, COIL_SAP_CHUNKS_COLLECTION);
-      }
-    )
-  );
+  const unsubSse = subscribeD1AdminEvent("d1_coil_sap_updated", () => {
+    invalidateCoilMemoryCache(COIL_SAP_CHUNKS_COLLECTION);
+    void loadSap(true);
+  });
 
   return () => {
     isDisposed = true;
-    unsub();
+    unsubSse();
   };
 }
 
 export async function saveCoilSapChunksToCloud(items: CoilSapMasterItem[]): Promise<number> {
-  // Explicit user-initiated SAP upload clears any stale transient cooldown
   coilQuotaExhaustedUntil = 0;
 
   const totalItems = items.length;
   const totalChunks = totalItems === 0 ? 0 : Math.ceil(totalItems / COIL_SAP_CHUNK_SIZE);
-
-  let existingIds: string[] = [];
-  try {
-    const existingSnap = await getDocs(collection(dbCoil, COIL_SAP_CHUNKS_COLLECTION));
-    existingIds = existingSnap.docs.map((d) => d.id);
-  } catch (err) {
-    console.warn("Could not list existing coil_sap_chunks before overwrite:", err);
-  }
-
-  const keepIds = new Set<string>();
+  const keepIds: string[] = [];
+  const nowIso = new Date().toISOString();
   let failedChunks = 0;
 
   for (let i = 0; i < totalChunks; i++) {
     const chunkId = sanitizeDocId(`COIL_SAP_CHUNK_${i}`);
-    keepIds.add(chunkId);
+    keepIds.push(chunkId);
     const slice = items.slice(i * COIL_SAP_CHUNK_SIZE, (i + 1) * COIL_SAP_CHUNK_SIZE).map((item) =>
       stripUndefinedDeep({
         ...item,
         batch: String(item.batch || "").trim().toUpperCase().slice(0, 64),
       })
     );
-    const ok = await runCoilFirestoreWriteWithGuard(
+    const ok = await runCoilD1WriteWithGuard(
       async () => {
-        await setDoc(
-          doc(dbCoil, COIL_SAP_CHUNKS_COLLECTION, chunkId),
-          {
-            id: chunkId,
-            chunkIndex: i,
-            totalChunks,
-            totalItems,
-            itemCount: slice.length,
-            items: slice,
-            updatedAt: new Date().toISOString(),
-          },
-          { merge: false }
-        );
+        await d1CoilPutSapChunk({
+          chunkId,
+          chunkIndex: i,
+          totalChunks,
+          totalItems,
+          items: slice,
+          updatedAt: nowIso,
+        });
       },
-      OperationType.WRITE,
       COIL_SAP_CHUNKS_COLLECTION,
       30000
     );
-    if (!ok) {
-      failedChunks++;
-    }
+    if (!ok) failedChunks++;
   }
 
-  const staleIds = existingIds.filter((id) => !keepIds.has(id));
-  if (staleIds.length > 0 && failedChunks === 0) {
-    await runCoilFirestoreWriteWithGuard(
-      async () => {
-        const batch = writeBatch(dbCoil);
-        staleIds.forEach((id) => batch.delete(doc(dbCoil, COIL_SAP_CHUNKS_COLLECTION, id)));
-        await batch.commit();
-      },
-      OperationType.DELETE,
+  if (failedChunks === 0) {
+    await runCoilD1WriteWithGuard(
+      () => d1CoilFinalizeSapChunks({ keepIds, totalItems }),
       COIL_SAP_CHUNKS_COLLECTION,
       30000
     );
   }
 
   if (failedChunks > 0 && failedChunks === totalChunks) {
-    throw new Error(
-      "ไม่สามารถบันทึกข้อมูล SAP ลงฐานข้อมูลได้ (อาจติดโควตาการเขียนรายวันของ Firestore หรือการเชื่อมต่อขาดหาย)"
-    );
+    throw new Error("ไม่สามารถบันทึกข้อมูล SAP ลง Cloudflare D1 ได้ กรุณาลองใหม่อีกครั้ง");
   }
 
   setCoilCache(COIL_SAP_CHUNKS_COLLECTION, { items, chunkCount: totalChunks });
@@ -2845,10 +2427,7 @@ export async function saveCoilSapChunksToCloud(items: CoilSapMasterItem[]): Prom
 
 export async function clearCoilSapChunksFromCloud(): Promise<void> {
   coilQuotaExhaustedUntil = 0;
-  const res = await deleteCoilCollectionInChunks(COIL_SAP_CHUNKS_COLLECTION);
-  if (res.errors.length > 0) {
-    throw new Error(res.errors[0]);
-  }
+  await d1CoilClearSap();
   setCoilCache(COIL_SAP_CHUNKS_COLLECTION, { items: [], chunkCount: 0 });
 }
 
@@ -3104,26 +2683,16 @@ export async function importCoilSapStockToCloud(params: {
       timestamp,
     });
 
-    const ok = await runCoilFirestoreWriteWithGuard(
+    const ok = await runCoilD1WriteWithGuard(
       async () => {
-        await writeFullStockChunksToFirestore<CoilStockRecord>({
-          db: dbCoil,
-          collectionName: COIL_STOCK_CHUNKS_COLLECTION,
-          prefix: COIL_STOCK_CHUNK_PREFIX,
-          records: finalStockList,
-        });
-        await upsertDailyBucketRecordsInFirestore<CoilTransactionRecord>({
-          db: dbCoil,
-          collectionName: COIL_TX_BUCKETS_COLLECTION,
-          prefix: COIL_TX_BUCKET_PREFIX,
-          records: [summaryTx],
-          getDateYmd: (r) => r.dateYmd || r.timestamp,
-          shardsPerDay: COIL_TX_SHARDS_PER_DAY,
-        });
+        await d1CoilSyncStock({ upserts: finalStockList });
+        if (bogusDocIdsToDelete.length > 0) {
+          await d1CoilPruneStock({ keepIds: finalStockList.map((r) => r.id) });
+        }
+        await d1CoilSyncTransactions([summaryTx]);
       },
-      OperationType.WRITE,
-      COIL_STOCK_CHUNKS_COLLECTION,
-      30000
+      COIL_STOCK_COLLECTION,
+      60000
     );
 
     if (ok) {
@@ -3206,7 +2775,6 @@ export function subscribeToCoilInboundPlans(
   options?: { forceRefresh?: boolean }
 ): () => void {
   let isDisposed = false;
-  const colRef = collection(dbCoil, COIL_INBOUND_PLANS_COLLECTION);
 
   const subscriber = (items: CoilInboundPlanItem[]) => {
     if (!isDisposed) onData(items);
@@ -3225,73 +2793,50 @@ export function subscribeToCoilInboundPlans(
     onData(flattened);
   };
 
-  if (!coilCloudRealtimeEnabled) {
-    const freshMem = !options?.forceRefresh
-      ? getFreshCoilCache<CoilInboundPlanItem[]>(COIL_INBOUND_PLANS_COLLECTION)
-      : null;
-    if (freshMem) {
-      return () => {
-        isDisposed = true;
-        coilInboundPlanLocalSubscribers.delete(subscriber);
-      };
+  const loadInboundPlans = async (forceRefresh = false) => {
+    if (!forceRefresh) {
+      const idbFresh = await readFreshIdbCache<CoilInboundPlanItem[]>(
+        `${COIL_IDB_PREFIX}${COIL_INBOUND_PLANS_COLLECTION}`,
+        COIL_STATIC_CACHE_TTL_MS
+      );
+      if (isDisposed) return;
+      if (idbFresh) {
+        coilMemoryCache.set(COIL_INBOUND_PLANS_COLLECTION, {
+          data: idbFresh,
+          fetchedAt: Date.now(),
+        });
+        onData(idbFresh);
+        return;
+      }
     }
 
-    void (async () => {
-      if (!options?.forceRefresh) {
-        const idbFresh = await readFreshIdbCache<CoilInboundPlanItem[]>(
-          `${COIL_IDB_PREFIX}${COIL_INBOUND_PLANS_COLLECTION}`,
-          COIL_STATIC_CACHE_TTL_MS
-        );
-        if (isDisposed) return;
-        if (idbFresh) {
-          coilMemoryCache.set(COIL_INBOUND_PLANS_COLLECTION, {
-            data: idbFresh,
-            fetchedAt: Date.now(),
-          });
-          onData(idbFresh);
-          return;
-        }
-      }
+    try {
+      const docs = await d1CoilFetchInboundPlans<CoilInboundPlanDateDoc>();
+      if (isDisposed) return;
+      applySnap(docs);
+    } catch (error) {
+      if (isDisposed) return;
+      onError?.(error);
+      handleCoilD1Error(error, COIL_INBOUND_PLANS_COLLECTION);
+    }
+  };
 
-      try {
-        const snap = await getDocs(colRef);
-        if (isDisposed) return;
-        const docs = snap.docs.map((d) => d.data() as CoilInboundPlanDateDoc);
-        applySnap(docs);
-      } catch (error) {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, COIL_INBOUND_PLANS_COLLECTION);
-      }
-    })();
-
-    return () => {
-      isDisposed = true;
-      coilInboundPlanLocalSubscribers.delete(subscriber);
-    };
+  const freshMem = !options?.forceRefresh
+    ? getFreshCoilCache<CoilInboundPlanItem[]>(COIL_INBOUND_PLANS_COLLECTION)
+    : null;
+  if (!freshMem) {
+    void loadInboundPlans(Boolean(options?.forceRefresh));
   }
 
-  const unsub = registerCoilFirestoreListener(
-    COIL_INBOUND_PLANS_COLLECTION,
-    onSnapshot(
-      colRef,
-      (snap) => {
-        if (isDisposed) return;
-        const docs = snap.docs.map((d) => d.data() as CoilInboundPlanDateDoc);
-        applySnap(docs);
-      },
-      (error) => {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, COIL_INBOUND_PLANS_COLLECTION);
-      }
-    )
-  );
+  const unsubSse = subscribeD1AdminEvent("d1_coil_inbound_plans_updated", () => {
+    invalidateCoilMemoryCache(COIL_INBOUND_PLANS_COLLECTION);
+    void loadInboundPlans(true);
+  });
 
   return () => {
     isDisposed = true;
     coilInboundPlanLocalSubscribers.delete(subscriber);
-    unsub();
+    unsubSse();
   };
 }
 
@@ -3301,44 +2846,22 @@ export async function saveCoilInboundPlansToCloud(
   const nowIso = new Date().toISOString();
   const updatedBy = getActiveRecorderDisplay()?.label || "WMS";
   const nextDocs = buildDateShardedInboundDocs(allItems, nowIso, updatedBy);
-  const nextDocIds = new Set(nextDocs.map((d) => d.id));
 
-  // Optimistic local update immediately
   writeLocalCoilInboundPlans(allItems, true);
 
   let deletedDocs = 0;
-  const colRef = collection(dbCoil, COIL_INBOUND_PLANS_COLLECTION);
-
-  const syncedToCloud = await runCoilFirestoreWriteWithGuard(
+  const syncedToCloud = await runCoilD1WriteWithGuard(
     async () => {
-      // Find stale date-shard docs that no longer exist in nextDocs
-      const existingSnap = await getDocs(colRef);
-      const staleIds: string[] = [];
-      existingSnap.forEach((docSnap) => {
-        if (!nextDocIds.has(docSnap.id)) {
-          staleIds.push(docSnap.id);
-        }
+      const res = await d1CoilSyncInboundPlans({
+        docs: nextDocs as unknown as Record<string, unknown>[],
+        replaceAll: true,
       });
-
-      const batch = writeBatch(dbCoil);
-      for (const planDoc of nextDocs) {
-        const ref = doc(dbCoil, COIL_INBOUND_PLANS_COLLECTION, planDoc.id);
-        batch.set(ref, planDoc);
-      }
-      for (const staleId of staleIds) {
-        batch.delete(doc(dbCoil, COIL_INBOUND_PLANS_COLLECTION, staleId));
-      }
-      deletedDocs = staleIds.length;
-      if (nextDocs.length > 0 || staleIds.length > 0) {
-        await batch.commit();
-      }
+      deletedDocs = res.deletedDocs;
     },
-    OperationType.WRITE,
     COIL_INBOUND_PLANS_COLLECTION,
-    25000
+    30000
   );
 
-  // Re-warm cache after runCoilFirestoreWriteWithGuard invalidation
   setCoilCache(COIL_INBOUND_PLANS_COLLECTION, allItems);
   return { savedDocs: nextDocs.length, deletedDocs, syncedToCloud };
 }

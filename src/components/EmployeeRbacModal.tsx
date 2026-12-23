@@ -87,9 +87,8 @@ export function EmployeeRbacModal({
   );
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedGroupFilter, setSelectedGroupFilter] = useState<"all" | RbacGroupId>("all");
-  const [expandedGroups, setExpandedGroups] = useState<Record<RbacGroupId, boolean>>({
+  const [expandedGroups, setExpandedGroups] = useState<Partial<Record<RbacGroupId, boolean>>>({
     overview: true,
-    fleet_ops: false,
     slit_ops: false,
     rm_ops: false,
     coil_ops: false,
@@ -98,9 +97,8 @@ export function EmployeeRbacModal({
 
   // Auto-expand groups that already have permitted menus on mount
   useEffect(() => {
-    const nextExpanded: Record<RbacGroupId, boolean> = {
+    const nextExpanded: Partial<Record<RbacGroupId, boolean>> = {
       overview: false,
-      fleet_ops: false,
       slit_ops: false,
       rm_ops: false,
       coil_ops: false,
@@ -249,7 +247,6 @@ export function EmployeeRbacModal({
   const handleExpandAll = (expand: boolean) => {
     setExpandedGroups({
       overview: expand,
-      fleet_ops: expand,
       slit_ops: expand,
       rm_ops: expand,
       coil_ops: expand,

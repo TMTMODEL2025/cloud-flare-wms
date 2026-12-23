@@ -1,19 +1,17 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Slit/Film Workforce Assignments Service backed by Cloudflare D1 + SSE live updates.
+ * Zero Firebase Firestore imports or calls.
  */
 
+import { subscribeD1AdminEvent } from "./d1AdminClient";
 import {
-  collection,
-  doc,
-  setDoc,
-  deleteDoc,
-  onSnapshot,
-  query,
-  orderBy,
-  limit,
-} from "firebase/firestore";
-import { dbSlit as db, handleFirestoreError, OperationType } from "./firebase";
+  d1SlitDeleteWorkforce,
+  d1SlitFetchWorkforce,
+  d1SlitSyncWorkforce,
+} from "./d1SlitClient";
 import { normalizeDepartmentName } from "../data/officerData";
 import { scheduleLocalStorageJsonWrite } from "../utils/asyncStorageCache";
 
@@ -219,23 +217,20 @@ function sortAssignmentsDesc(items: SlitWorkforceAssignment[]): SlitWorkforceAss
 }
 
 /**
- * Subscribe in real-time to Slit/Film workforce duty assignments in Firestore.
+ * Subscribe in real-time (via Cloudflare D1 + SSE) to Slit/Film workforce duty assignments.
  */
 export function subscribeSlitWorkforceAssignments(
   onUpdate: (items: SlitWorkforceAssignment[]) => void,
   onError?: (error: unknown) => void
 ): () => void {
-  const assignmentsQuery = query(
-    collection(db, SLIT_WORKFORCE_COLLECTION),
-    orderBy("workingDate", "desc"),
-    limit(400)
-  );
+  let disposed = false;
 
-  return onSnapshot(
-    assignmentsQuery,
-    (snapshot) => {
-      const cloudItems: SlitWorkforceAssignment[] = snapshot.docs.map((d) => {
-        const raw = d.data() as SlitWorkforceAssignment;
+  const fetchItems = async () => {
+    try {
+      const rawItems = await d1SlitFetchWorkforce<SlitWorkforceAssignment>();
+      if (disposed) return;
+
+      const normalized: SlitWorkforceAssignment[] = rawItems.map((raw) => {
         const safeMachines = Array.isArray(raw.machines) ? raw.machines : [];
         const safeGroups = getAssignmentMachineGroups({
           machineGroup: normalizeMachineGroup(raw.machineGroup),
@@ -244,7 +239,7 @@ export function subscribeSlitWorkforceAssignments(
         });
         return {
           ...raw,
-          id: raw.id || d.id,
+          id: raw.id,
           department: raw.department ? normalizeDepartmentName(raw.department) : raw.department,
           shift: raw.shift === "night" ? "night" : "day",
           machineGroup: safeGroups[0] || normalizeMachineGroup(raw.machineGroup),
@@ -254,54 +249,44 @@ export function subscribeSlitWorkforceAssignments(
         };
       });
 
-      const sorted = sortAssignmentsDesc(cloudItems);
+      const sorted = sortAssignmentsDesc(normalized);
       saveCachedSlitWorkforceAssignments(sorted);
       onUpdate(sorted);
-    },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, SLIT_WORKFORCE_COLLECTION);
-      if (onError) onError(error);
+    } catch (error) {
+      if (disposed) return;
+      onError?.(error);
     }
-  );
+  };
+
+  void fetchItems();
+
+  const unsubSse = subscribeD1AdminEvent("d1_slit_workforce_updated", () => {
+    if (!disposed) {
+      void fetchItems();
+    }
+  });
+
+  return () => {
+    disposed = true;
+    unsubSse();
+  };
 }
 
 /**
- * Create or update a Slit/Film workforce assignment document in Firestore.
+ * Create or update a Slit/Film workforce assignment document in Cloudflare D1.
  */
 export async function saveSlitWorkforceAssignment(
   record: SlitWorkforceAssignment
 ): Promise<SlitWorkforceAssignment> {
   const payload = normalizeSlitWorkforcePayload(record);
-  try {
-    await setDoc(
-      doc(db, SLIT_WORKFORCE_COLLECTION, payload.id),
-      payload,
-      { merge: true }
-    );
-    return payload;
-  } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.WRITE,
-      `${SLIT_WORKFORCE_COLLECTION}/${payload.id}`
-    );
-    throw error;
-  }
+  await d1SlitSyncWorkforce([payload]);
+  return payload;
 }
 
 /**
- * Delete a Slit/Film workforce assignment document from Firestore.
+ * Delete a Slit/Film workforce assignment document from Cloudflare D1.
  */
 export async function deleteSlitWorkforceAssignment(id: string): Promise<void> {
   const docId = sanitizeDocId(id);
-  try {
-    await deleteDoc(doc(db, SLIT_WORKFORCE_COLLECTION, docId));
-  } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.DELETE,
-      `${SLIT_WORKFORCE_COLLECTION}/${docId}`
-    );
-    throw error;
-  }
+  await d1SlitDeleteWorkforce(docId);
 }

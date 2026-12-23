@@ -24,7 +24,7 @@ import { app, dbAdmin as db } from "./firebase";
 const ORIGINAL_SOURCE_DB_ID = "ai-studio-remixtmtwmswareh-7d0f7add-9811-478f-92f1-4628735ba81d";
 let cachedOriginalReadOnlyDb: Firestore | null = null;
 
-function getOriginalReadOnlyDb(): Firestore {
+export function getOriginalReadOnlyDb(): Firestore {
   if (cachedOriginalReadOnlyDb) return cachedOriginalReadOnlyDb;
   try {
     cachedOriginalReadOnlyDb = initializeFirestore(
@@ -156,6 +156,24 @@ const ADMIN_SSE_EVENTS = [
   "d1_admin_ot_updated",
   "d1_admin_settings_updated",
   "d1_admin_warnings_updated",
+  "d1_rm_stock_updated",
+  "d1_rm_tx_updated",
+  "d1_rm_staging_updated",
+  "d1_rm_layouts_updated",
+  "d1_rm_sap_updated",
+  "d1_coil_stock_updated",
+  "d1_coil_tx_updated",
+  "d1_coil_staging_updated",
+  "d1_coil_layouts_updated",
+  "d1_coil_sap_updated",
+  "d1_coil_inbound_plans_updated",
+  "d1_slit_inbound_updated",
+  "d1_slit_outbound_updated",
+  "d1_slit_picklists_updated",
+  "d1_slit_sap_updated",
+  "d1_slit_configs_updated",
+  "d1_slit_equipment_updated",
+  "d1_slit_workforce_updated",
 ];
 
 function ensureSharedEventSource(): void {

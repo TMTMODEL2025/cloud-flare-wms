@@ -1,41 +1,42 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Slit / Film Management data service backed by Cloudflare D1 + SSE live updates.
+ * Zero Firebase Firestore imports, reads, or writes.
+ */
+
+import { subscribeD1AdminEvent } from "./d1AdminClient";
 import {
-  collection,
-  doc,
-  setDoc,
-  deleteDoc,
-  onSnapshot,
-  writeBatch,
-  getDocs,
-  getDoc,
-  query,
-  where,
-} from "firebase/firestore";
-import { dbSlit as db, handleFirestoreError, OperationType } from "./firebase";
+  d1SlitClearAll,
+  d1SlitClearSap,
+  d1SlitDeletePickList,
+  d1SlitFetchConfig,
+  d1SlitFetchInbound,
+  d1SlitFetchOutbound,
+  d1SlitFetchPickLists,
+  d1SlitFetchSap,
+  d1SlitFinalizeSapChunks,
+  d1SlitLookupPickList,
+  d1SlitPutConfig,
+  d1SlitPutSapChunk,
+  d1SlitSyncInbound,
+  d1SlitSyncOutbound,
+  d1SlitSyncPickLists,
+} from "./d1SlitClient";
 import { readIdbCacheEntry, writeIdbCache, deleteIdbCache } from "../utils/idbCache";
 import type { SlitBarcodeRecord, PickListOrder, SapMasterItem } from "../components/SlitFilmManagement";
 import type { MasterBuildingLayout } from "../data/masterBasketStorage";
 import type { MachineStagingConfig } from "../data/machineStagingStorage";
-import {
-  deleteDailyBucketRecordsInFirestore,
-  fetchDailyBucketsFromFirestore,
-  subscribeDailyBucketsFromFirestore,
-  upsertDailyBucketRecordsInFirestore,
-} from "./warehouseChunkStore";
 
 const INBOUND_COLLECTION = "slit_inbound";
-const INBOUND_BUCKETS_COLLECTION = "slit_inbound_buckets";
 const OUTBOUND_COLLECTION = "slit_outbound";
-const OUTBOUND_BUCKETS_COLLECTION = "slit_outbound_buckets";
 const PICKLIST_COLLECTION = "slit_picklists";
 export const SAP_CHUNKS_COLLECTION = "slit_sap_chunks";
 export const SAP_CHUNK_SIZE = 800;
 export const SPACE_CONFIG_COLLECTION = "slit_space_config";
 export const SPACE_CONFIG_DOC_ID = "warehouse_space_state";
 export const MACHINE_STAGING_DOC_ID = "machine_staging_state";
-
-const SLIT_INBOUND_BUCKET_PREFIX = "slit_in";
-const SLIT_OUTBOUND_BUCKET_PREFIX = "slit_out";
-const SLIT_DAILY_SHARDS_PER_DAY = 16;
 
 function sanitizeDocId(id: string): string {
   return String(id || "").replace(/[^a-zA-Z0-9_\-]/g, "_").slice(0, 128);
@@ -60,21 +61,7 @@ function stripUndefinedDeep<T>(obj: T): T {
 }
 
 // ============================================================================
-// Firestore Write Circuit Breaker & Bundler (Hybrid Real-Time Architecture)
-// ============================================================================
-let firestoreQuotaExhaustedUntil = 0;
-const QUOTA_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes cooldown when quota is full
-
-function isFirestoreWritePaused(): boolean {
-  return Date.now() < firestoreQuotaExhaustedUntil;
-}
-
-function markFirestoreWriteExhausted(): void {
-  firestoreQuotaExhaustedUntil = Date.now() + QUOTA_COOLDOWN_MS;
-}
-
-// ============================================================================
-// Persistent Session + IndexedDB Cache to Prevent Redundant Firestore Reads
+// Persistent Session + IndexedDB Cache
 // Operational: 15-min TTL | SAP Chunks: 4-hour persistent IndexedDB TTL
 // ============================================================================
 const SLIT_MEMORY_CACHE_TTL_MS = 15 * 60 * 1000;
@@ -134,17 +121,13 @@ export function invalidateSlitMemoryCache(keyOrPrefix?: string): void {
   }
 }
 
-async function runFirestoreWriteWithQuotaGuard(
+async function runSlitD1WriteWithGuard(
   writeFn: () => Promise<void>,
-  opType: OperationType,
   path: string
 ): Promise<boolean> {
-  if (isFirestoreWritePaused()) {
-    return false;
-  }
   try {
     const timeoutPromise = new Promise<"timeout">((resolve) =>
-      setTimeout(() => resolve("timeout"), 10000)
+      setTimeout(() => resolve("timeout"), 25_000)
     );
     const result = await Promise.race([
       writeFn().then(() => "ok" as const),
@@ -156,54 +139,16 @@ async function runFirestoreWriteWithQuotaGuard(
     invalidateSlitMemoryCache(path);
     return true;
   } catch (error) {
-    const errMsg = error instanceof Error ? error.message : String(error);
-    if (
-      errMsg.includes("resource-exhausted") ||
-      errMsg.includes("RESOURCE_EXHAUSTED") ||
-      errMsg.includes("Quota limit exceeded")
-    ) {
-      markFirestoreWriteExhausted();
-    }
-    handleFirestoreError(error, opType, path);
+    console.warn(`D1 slit write failed (${path}):`, error);
     return false;
   }
 }
 
 // ============================================================================
-// Shared Single-Connection SSE & Real-Time State Multiplexer
-// ============================================================================
-type SseEventName =
-  | "warehouse_space_state"
-  | "machine_staging_state"
-  | "slit_inbound"
-  | "slit_outbound"
-  | "slit_picklists"
-  | "slit_sap_updated"
-  | "tmt_recheck_updated"
-  | "warehouse_space_reset";
-
-const sseListeners: Record<SseEventName, Set<(payload: any) => void>> = {
-  warehouse_space_state: new Set(),
-  machine_staging_state: new Set(),
-  slit_inbound: new Set(),
-  slit_outbound: new Set(),
-  slit_picklists: new Set(),
-  slit_sap_updated: new Set(),
-  tmt_recheck_updated: new Set(),
-  warehouse_space_reset: new Set(),
-};
-
-const latestSsePayloads: Partial<Record<SseEventName, any>> = {};
-let sharedEventSource: EventSource | null = null;
-let sharedPollInterval: ReturnType<typeof setInterval> | null = null;
-let initialStateFetchPromise: Promise<any> | null = null;
-
-// ============================================================================
-// Firestore Active Listener Registry & Cloud Real-Time Toggle Manager
-// Prevents duplicate onSnapshot listeners and supports switching to getDocs()
+// Shared Real-Time Mode & TMT Recheck Stream
 // ============================================================================
 const CLOUD_REALTIME_STORAGE_KEY = "tmt_wms_cloud_realtime_enabled_v1";
-const activeFirestoreListeners = new Map<string, () => void>();
+const activeSlitListeners = new Map<string, () => void>();
 const realtimeModeSubscribers = new Set<(enabled: boolean) => void>();
 
 let cloudRealtimeEnabled: boolean = (() => {
@@ -216,44 +161,15 @@ let cloudRealtimeEnabled: boolean = (() => {
   }
 })();
 
-/**
- * Unsubscribe and clear a specific Firestore listener channel before attaching a new one
- */
-function registerFirestoreListener(channelKey: string, unsubFn: () => void): () => void {
-  const existing = activeFirestoreListeners.get(channelKey);
-  if (existing) {
-    try {
-      existing();
-    } catch {
-      // ignore cleanup error
-    }
-    activeFirestoreListeners.delete(channelKey);
-  }
-  activeFirestoreListeners.set(channelKey, unsubFn);
-  return () => {
-    try {
-      unsubFn();
-    } catch {
-      // ignore cleanup error
-    }
-    if (activeFirestoreListeners.get(channelKey) === unsubFn) {
-      activeFirestoreListeners.delete(channelKey);
-    }
-  };
-}
-
-/**
- * Unsubscribe all active Firestore onSnapshot listeners immediately (used when switching menus or disabling Real-time)
- */
 export function unsubscribeAllFirestoreListeners(): void {
-  activeFirestoreListeners.forEach((unsub) => {
+  activeSlitListeners.forEach((unsub) => {
     try {
       unsub();
     } catch {
       // ignore cleanup error
     }
   });
-  activeFirestoreListeners.clear();
+  activeSlitListeners.clear();
 }
 
 export function getCloudRealtimeEnabled(): boolean {
@@ -271,19 +187,10 @@ export function setCloudRealtimeEnabled(enabled: boolean): void {
     }
   }
   if (!enabled) {
-    // Immediately unsubscribe all active onSnapshot listeners & stop background polling
     unsubscribeAllFirestoreListeners();
     if (sharedPollInterval) {
       clearInterval(sharedPollInterval);
       sharedPollInterval = null;
-    }
-    if (sharedEventSource) {
-      try {
-        sharedEventSource.close();
-      } catch {
-        // ignore
-      }
-      sharedEventSource = null;
     }
   } else {
     ensureSharedRealtimeStream();
@@ -305,13 +212,9 @@ export function subscribeCloudRealtimeMode(cb: (enabled: boolean) => void): () =
 }
 
 export interface SlitQueryOptions {
-  /** Query only records with remaining stock balance > 0 (weightKg > 0) */
   onlyPositiveStock?: boolean;
-  /** Query only records matching the selected date (YYYY-MM-DD) */
   dateFilter?: string;
-  /** Optional end date (YYYY-MM-DD) for shift spanning next morning */
   endDateFilter?: string;
-  /** Bypass in-memory TTL cache and force a fresh Firestore read */
   forceRefresh?: boolean;
 }
 
@@ -347,147 +250,21 @@ function normalizeScanTimestampYMD(rawTs?: string): string {
   return s;
 }
 
-function buildInboundFirestoreQuery(options?: SlitQueryOptions) {
-  const colRef = collection(db, INBOUND_COLLECTION);
-  if (options?.onlyPositiveStock) {
-    return query(colRef, where("weightKg", ">", 0));
-  }
-  if (options?.dateFilter && options.dateFilter.trim()) {
-    const startD = options.dateFilter.trim();
-    const endD = (options.endDateFilter || startD).trim();
-    return query(
-      colRef,
-      where("scanTimestamp", ">=", startD),
-      where("scanTimestamp", "<=", `${endD}\uf8ff`)
-    );
-  }
-  return colRef;
-}
-
-function buildOutboundFirestoreQuery(options?: SlitQueryOptions) {
-  const colRef = collection(db, OUTBOUND_COLLECTION);
-  if (options?.dateFilter && options.dateFilter.trim()) {
-    const startD = options.dateFilter.trim();
-    const endD = (options.endDateFilter || startD).trim();
-    return query(
-      colRef,
-      where("scanTimestamp", ">=", startD),
-      where("scanTimestamp", "<=", `${endD}\uf8ff`)
-    );
-  }
-  return colRef;
-}
-
-function buildPickListFirestoreQuery(options?: SlitQueryOptions) {
-  const colRef = collection(db, PICKLIST_COLLECTION);
-  if (options?.dateFilter && options.dateFilter.trim()) {
-    const startD = options.dateFilter.trim();
-    const endD = (options.endDateFilter || startD).trim();
-    return query(
-      colRef,
-      where("createdDate", ">=", startD),
-      where("createdDate", "<=", `${endD}\uf8ff`)
-    );
-  }
-  return colRef;
-}
-
-function emitSharedEvent(eventName: SseEventName, payload: any): void {
-  if (eventName !== "warehouse_space_reset") {
-    latestSsePayloads[eventName] = payload;
-  }
-  const listeners = sseListeners[eventName];
-  if (listeners) {
-    listeners.forEach((cb) => {
-      try {
-        cb(payload);
-      } catch {
-        // ignore listener error
-      }
-    });
-  }
-}
-
+// ============================================================================
+// TMT Recheck legacy local Express stream (unchanged behavior)
+// ============================================================================
+type TmtRecheckPayload = { activeVehicles: any[]; completedReports: any[]; updatedAt: string };
+const tmtRecheckListeners = new Set<(data: TmtRecheckPayload) => void>();
+let latestTmtRecheckPayload: TmtRecheckPayload | null = null;
+let sharedPollInterval: ReturnType<typeof setInterval> | null = null;
 let backendApiAvailable = true;
 
-function applySlitStatePayload(data: any, fallbackTime = ""): void {
-  if (!data || typeof data !== "object") return;
-  const updatedAtMap = data.updatedAtMap || {};
-  if (data.warehouseSpaceConfig) {
-    emitSharedEvent("warehouse_space_state", data.warehouseSpaceConfig);
-  }
-  if (data.machineStagingConfig) {
-    emitSharedEvent("machine_staging_state", data.machineStagingConfig);
-  }
-  if (Array.isArray(data.inboundRecords) && (updatedAtMap.inbound || data.inboundRecords.length > 0)) {
-    emitSharedEvent("slit_inbound", {
-      records: data.inboundRecords,
-      updatedAt: updatedAtMap.inbound || fallbackTime,
-    });
-  }
-  if (Array.isArray(data.outboundRecords) && (updatedAtMap.outbound || data.outboundRecords.length > 0)) {
-    emitSharedEvent("slit_outbound", {
-      records: data.outboundRecords,
-      updatedAt: updatedAtMap.outbound || fallbackTime,
-    });
-  }
-  if (Array.isArray(data.pickLists) && (updatedAtMap.pickLists || data.pickLists.length > 0)) {
-    emitSharedEvent("slit_picklists", {
-      orders: data.pickLists,
-      updatedAt: updatedAtMap.pickLists || fallbackTime,
-    });
-  }
-  if (typeof data.sapItemCount === "number" && (updatedAtMap.sap || data.sapItemCount > 0)) {
-    emitSharedEvent("slit_sap_updated", {
-      itemCount: data.sapItemCount,
-      updatedAt: updatedAtMap.sap || fallbackTime,
-    });
-  }
-  if (Array.isArray(data.tmtRecheckActiveVehicles) || Array.isArray(data.tmtRecheckCompletedReports)) {
-    emitSharedEvent("tmt_recheck_updated", {
-      activeVehicles: data.tmtRecheckActiveVehicles || [],
-      completedReports: data.tmtRecheckCompletedReports || [],
-      updatedAt: updatedAtMap.tmtRecheck || fallbackTime,
-    });
-  }
-}
-
-function fetchInitialSlitStateOnce(): Promise<any> {
-  if (typeof window === "undefined" || !backendApiAvailable) return Promise.resolve(null);
-  if (!initialStateFetchPromise) {
-    initialStateFetchPromise = fetch("/api/slit-state", { cache: "no-store" })
-      .then((res) => {
-        const contentType = res.headers.get("content-type") || "";
-        if (!res.ok || !contentType.includes("application/json")) {
-          backendApiAvailable = false;
-          if (sharedPollInterval) {
-            clearInterval(sharedPollInterval);
-            sharedPollInterval = null;
-          }
-          return null;
-        }
-        return res.json();
-      })
-      .then((data) => {
-        if (data && typeof data === "object") {
-          applySlitStatePayload(data, new Date().toISOString());
-        }
-        return data;
-      })
-      .catch(() => {
-        backendApiAvailable = false;
-        return null;
-      });
-  }
-  return initialStateFetchPromise;
-}
-
-function pollSlitStateNow(): void {
+function pollTmtRecheck(): void {
   if (typeof window === "undefined" || !backendApiAvailable) return;
-  fetch("/api/slit-state", { cache: "no-store" })
+  fetch("/api/tmt-recheck", { cache: "no-store" })
     .then((res) => {
-      const contentType = res.headers.get("content-type") || "";
-      if (!res.ok || !contentType.includes("application/json")) {
+      const ct = res.headers.get("content-type") || "";
+      if (!res.ok || !ct.includes("application/json")) {
         backendApiAvailable = false;
         if (sharedPollInterval) {
           clearInterval(sharedPollInterval);
@@ -498,55 +275,38 @@ function pollSlitStateNow(): void {
       return res.json();
     })
     .then((data) => {
-      applySlitStatePayload(data, "");
+      if (!data || typeof data !== "object") return;
+      const payload: TmtRecheckPayload = {
+        activeVehicles: Array.isArray(data.activeVehicles) ? data.activeVehicles : [],
+        completedReports: Array.isArray(data.completedReports) ? data.completedReports : [],
+        updatedAt: String(data.updatedAt || ""),
+      };
+      latestTmtRecheckPayload = payload;
+      tmtRecheckListeners.forEach((cb) => {
+        try {
+          cb(payload);
+        } catch {
+          // ignore
+        }
+      });
     })
-    .catch(() => {});
+    .catch(() => {
+      backendApiAvailable = false;
+    });
 }
 
 function ensureSharedRealtimeStream(): void {
   if (typeof window === "undefined" || !backendApiAvailable || !cloudRealtimeEnabled) return;
-
-  fetchInitialSlitStateOnce().then((initialData) => {
-    if (!backendApiAvailable || !initialData || !cloudRealtimeEnabled) return;
-
-    if (!sharedPollInterval) {
-      sharedPollInterval = setInterval(pollSlitStateNow, 3000);
-
-      if (typeof document !== "undefined") {
-        document.addEventListener("visibilitychange", () => {
-          if (document.visibilityState === "visible" && backendApiAvailable) {
-            pollSlitStateNow();
-          }
-        });
-        window.addEventListener("focus", () => {
-          if (backendApiAvailable) {
-            pollSlitStateNow();
-          }
-        });
-      }
-    }
-  });
-}
-
-function subscribeSharedSse(
-  eventName: SseEventName,
-  cb: (payload: any) => void
-): () => void {
-  ensureSharedRealtimeStream();
-  sseListeners[eventName].add(cb);
-  if (latestSsePayloads[eventName] !== undefined) {
-    try {
-      cb(latestSsePayloads[eventName]);
-    } catch {
-      // ignore
-    }
+  if (tmtRecheckListeners.size === 0) return;
+  pollTmtRecheck();
+  if (!sharedPollInterval) {
+    sharedPollInterval = setInterval(pollTmtRecheck, 5000);
   }
-  return () => {
-    sseListeners[eventName].delete(cb);
-  };
 }
 
-// Convert Firestore document or raw record to clean SlitBarcodeRecord
+// ============================================================================
+// Payload Sanitizers
+// ============================================================================
 function sanitizeRecordPayload(r: SlitBarcodeRecord): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     id: String(r.id || `REC-${Date.now()}`),
@@ -592,9 +352,6 @@ const LEGACY_SLIT_LOCAL_STORAGE_KEYS = [
   "tmt_wms_slit_deleted_return_batches",
 ];
 
-/**
- * Clear all legacy localStorage keys for Slit Film Management so only Hybrid Cloud/Server is used.
- */
 export function clearLegacySlitLocalStorage(): void {
   try {
     if (typeof window !== "undefined" && window.localStorage) {
@@ -607,17 +364,15 @@ export function clearLegacySlitLocalStorage(): void {
   }
 }
 
-/**
- * Real-time listener (or one-time getDocs when Cloud Real-time is OFF) for Slit Inbound records
- * Supports query filtering by positive stock (weightKg > 0) or selected date
- */
+// ============================================================================
+// Inbound (Cloudflare D1 + SSE)
+// ============================================================================
 export function subscribeToSlitInbound(
   onData: (records: SlitBarcodeRecord[]) => void,
   onError?: (err: unknown) => void,
   options?: SlitQueryOptions
 ): () => void {
   let isDisposed = false;
-  let hasServerState = false;
   let lastSerialized = "";
 
   const applyClientFilterSafety = (rawRecords: SlitBarcodeRecord[]): SlitBarcodeRecord[] => {
@@ -649,39 +404,15 @@ export function subscribeToSlitInbound(
     }
   };
 
-  const unsubSse = cloudRealtimeEnabled
-    ? subscribeSharedSse("slit_inbound", (payload) => {
-        if (payload && Array.isArray(payload.records)) {
-          hasServerState = true;
-          emitSorted(payload.records as SlitBarcodeRecord[]);
-        }
-      })
-    : () => {};
-
   const startDate = options?.dateFilter?.trim() || undefined;
   const endDate = startDate ? (options?.endDateFilter || startDate).trim() : undefined;
   const isFullQuery = !options?.onlyPositiveStock && !startDate;
 
-  if (!cloudRealtimeEnabled) {
-    // Cloud Real-time is OFF: serve fresh in-memory cache first to avoid wasting Firestore read quota
-    const cachedFull = !options?.forceRefresh
-      ? getFreshSlitCache<SlitBarcodeRecord[]>(INBOUND_COLLECTION)
-      : null;
-    if (cachedFull) {
-      emitSorted(cachedFull);
-      return () => {
-        isDisposed = true;
-        unsubSse();
-      };
-    }
-
-    fetchDailyBucketsFromFirestore<SlitBarcodeRecord>({
-      db,
-      collectionName: INBOUND_BUCKETS_COLLECTION,
+  const fetchFromD1 = () => {
+    d1SlitFetchInbound<SlitBarcodeRecord>({
+      onlyPositive: Boolean(options?.onlyPositiveStock),
       startDate,
       endDate,
-      getDateYmd: (r) => normalizeScanTimestampYMD(r.scanTimestamp).slice(0, 10),
-      forceServer: Boolean(options?.forceRefresh),
     })
       .then((records) => {
         if (isDisposed) return;
@@ -693,76 +424,49 @@ export function subscribeToSlitInbound(
       .catch((error) => {
         if (isDisposed) return;
         onError?.(error);
-        handleFirestoreError(error, OperationType.GET, INBOUND_BUCKETS_COLLECTION);
       });
+  };
 
-    return () => {
-      isDisposed = true;
-      unsubSse();
-    };
+  const cachedFull = !options?.forceRefresh
+    ? getFreshSlitCache<SlitBarcodeRecord[]>(INBOUND_COLLECTION)
+    : null;
+  if (cachedFull) {
+    emitSorted(cachedFull);
+    if (!cloudRealtimeEnabled) {
+      return () => {
+        isDisposed = true;
+      };
+    }
+  } else {
+    const warmInbound = getAnySlitCache<SlitBarcodeRecord[]>(INBOUND_COLLECTION);
+    if (warmInbound) {
+      emitSorted(warmInbound);
+    }
   }
 
-  // Paint immediately from memory cache while live onSnapshot attaches (eliminates loading flash)
-  const warmInbound = getAnySlitCache<SlitBarcodeRecord[]>(INBOUND_COLLECTION);
-  if (warmInbound) {
-    emitSorted(warmInbound);
-  }
+  fetchFromD1();
 
-  const unsubFirestore = registerFirestoreListener(
-    INBOUND_BUCKETS_COLLECTION,
-    subscribeDailyBucketsFromFirestore<SlitBarcodeRecord>({
-      db,
-      collectionName: INBOUND_BUCKETS_COLLECTION,
-      startDate,
-      endDate,
-      getDateYmd: (r) => normalizeScanTimestampYMD(r.scanTimestamp).slice(0, 10),
-      onData: (records) => {
-        if (isDisposed) return;
-        if (isFullQuery) {
-          setSlitCache(INBOUND_COLLECTION, records);
-        }
-        if (
-          records.length > 0 &&
-          !options?.onlyPositiveStock &&
-          !startDate &&
-          typeof window !== "undefined"
-        ) {
-          fetch("/api/slit-inbound", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ records, seedOnly: true }),
-          }).catch(() => {});
-        }
-        if (!hasServerState || options?.onlyPositiveStock || startDate) {
-          emitSorted(records);
-        }
-      },
-      onError: (error) => {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, INBOUND_BUCKETS_COLLECTION);
-      },
-    })
-  );
+  const unsubSse = cloudRealtimeEnabled
+    ? subscribeD1AdminEvent("d1_slit_inbound_updated", () => {
+        if (!isDisposed) fetchFromD1();
+      })
+    : () => {};
 
   return () => {
     isDisposed = true;
     unsubSse();
-    unsubFirestore();
   };
 }
 
-/**
- * Real-time listener (or one-time getDocs when Cloud Real-time is OFF) for Slit Outbound records
- * Supports query filtering by selected date (backed by hash-sharded Daily Buckets)
- */
+// ============================================================================
+// Outbound (Cloudflare D1 + SSE)
+// ============================================================================
 export function subscribeToSlitOutbound(
   onData: (records: SlitBarcodeRecord[]) => void,
   onError?: (err: unknown) => void,
   options?: SlitQueryOptions
 ): () => void {
   let isDisposed = false;
-  let hasServerState = false;
   let lastSerialized = "";
 
   const applyClientFilterSafety = (rawRecords: SlitBarcodeRecord[]): SlitBarcodeRecord[] => {
@@ -790,40 +494,12 @@ export function subscribeToSlitOutbound(
     }
   };
 
-  const unsubSse = cloudRealtimeEnabled
-    ? subscribeSharedSse("slit_outbound", (payload) => {
-        if (payload && Array.isArray(payload.records)) {
-          hasServerState = true;
-          emitSorted(payload.records as SlitBarcodeRecord[]);
-        }
-      })
-    : () => {};
-
   const startDate = options?.dateFilter?.trim() || undefined;
   const endDate = startDate ? (options?.endDateFilter || startDate).trim() : undefined;
   const isFullQuery = !startDate;
 
-  if (!cloudRealtimeEnabled) {
-    // Cloud Real-time is OFF: serve fresh in-memory cache first to save Firestore read quota
-    const cachedFull = !options?.forceRefresh
-      ? getFreshSlitCache<SlitBarcodeRecord[]>(OUTBOUND_COLLECTION)
-      : null;
-    if (cachedFull) {
-      emitSorted(cachedFull);
-      return () => {
-        isDisposed = true;
-        unsubSse();
-      };
-    }
-
-    fetchDailyBucketsFromFirestore<SlitBarcodeRecord>({
-      db,
-      collectionName: OUTBOUND_BUCKETS_COLLECTION,
-      startDate,
-      endDate,
-      getDateYmd: (r) => normalizeScanTimestampYMD(r.scanTimestamp).slice(0, 10),
-      forceServer: Boolean(options?.forceRefresh),
-    })
+  const fetchFromD1 = () => {
+    d1SlitFetchOutbound<SlitBarcodeRecord>({ startDate, endDate })
       .then((records) => {
         if (isDisposed) return;
         if (isFullQuery) {
@@ -834,59 +510,43 @@ export function subscribeToSlitOutbound(
       .catch((error) => {
         if (isDisposed) return;
         onError?.(error);
-        handleFirestoreError(error, OperationType.GET, OUTBOUND_BUCKETS_COLLECTION);
       });
+  };
 
-    return () => {
-      isDisposed = true;
-      unsubSse();
-    };
+  const cachedFull = !options?.forceRefresh
+    ? getFreshSlitCache<SlitBarcodeRecord[]>(OUTBOUND_COLLECTION)
+    : null;
+  if (cachedFull) {
+    emitSorted(cachedFull);
+    if (!cloudRealtimeEnabled) {
+      return () => {
+        isDisposed = true;
+      };
+    }
+  } else {
+    const warmOutbound = getAnySlitCache<SlitBarcodeRecord[]>(OUTBOUND_COLLECTION);
+    if (warmOutbound) {
+      emitSorted(warmOutbound);
+    }
   }
 
-  const warmOutbound = getAnySlitCache<SlitBarcodeRecord[]>(OUTBOUND_COLLECTION);
-  if (warmOutbound) {
-    emitSorted(warmOutbound);
-  }
+  fetchFromD1();
 
-  const unsubFirestore = registerFirestoreListener(
-    OUTBOUND_BUCKETS_COLLECTION,
-    subscribeDailyBucketsFromFirestore<SlitBarcodeRecord>({
-      db,
-      collectionName: OUTBOUND_BUCKETS_COLLECTION,
-      startDate,
-      endDate,
-      getDateYmd: (r) => normalizeScanTimestampYMD(r.scanTimestamp).slice(0, 10),
-      onData: (records) => {
-        if (isDisposed) return;
-        if (isFullQuery) {
-          setSlitCache(OUTBOUND_COLLECTION, records);
-        }
-        if (records.length > 0 && !startDate && typeof window !== "undefined") {
-          fetch("/api/slit-outbound", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ records, seedOnly: true }),
-          }).catch(() => {});
-        }
-        if (!hasServerState || startDate) {
-          emitSorted(records);
-        }
-      },
-      onError: (error) => {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, OUTBOUND_BUCKETS_COLLECTION);
-      },
-    })
-  );
+  const unsubSse = cloudRealtimeEnabled
+    ? subscribeD1AdminEvent("d1_slit_outbound_updated", () => {
+        if (!isDisposed) fetchFromD1();
+      })
+    : () => {};
 
   return () => {
     isDisposed = true;
     unsubSse();
-    unsubFirestore();
   };
 }
 
+// ============================================================================
+// Pick Lists (Cloudflare D1 + SSE)
+// ============================================================================
 function getPickListVerifiedScore(order: PickListOrder): number {
   const items = Array.isArray(order.items) ? order.items : [];
   let score = order.status === "completed" ? 10000 : order.status === "in_progress" ? 100 : 0;
@@ -932,49 +592,12 @@ function dedupeAndSortPickLists(rawOrders: PickListOrder[]): PickListOrder[] {
   });
 }
 
-function mergePickListOrdersPreferringFresher(
-  primaryOrders: PickListOrder[],
-  incomingOrders: PickListOrder[]
-): PickListOrder[] {
-  const mergedMap = new Map<string, PickListOrder>();
-  for (const ord of primaryOrders) {
-    const key = (ord.orderNo || ord.id || "").trim().toUpperCase();
-    if (key) mergedMap.set(key, ord);
-  }
-  for (const inc of incomingOrders) {
-    const key = (inc.orderNo || inc.id || "").trim().toUpperCase();
-    if (!key) continue;
-    const existing = mergedMap.get(key);
-    if (!existing) {
-      mergedMap.set(key, inc);
-      continue;
-    }
-    const existingUpdated = String((existing as PickListOrder & { updatedAt?: string }).updatedAt || "");
-    const incomingUpdated = String((inc as PickListOrder & { updatedAt?: string }).updatedAt || "");
-    if (incomingUpdated > existingUpdated) {
-      mergedMap.set(key, inc);
-    } else if (
-      incomingUpdated === existingUpdated &&
-      getPickListVerifiedScore(inc) > getPickListVerifiedScore(existing)
-    ) {
-      mergedMap.set(key, inc);
-    }
-  }
-  return dedupeAndSortPickLists(Array.from(mergedMap.values()));
-}
-
-/**
- * Real-time listener (or one-time getDocs when Cloud Real-time is OFF) for Slit Pick Lists
- * Supports query filtering by selected date
- */
 export function subscribeToSlitPickLists(
   onData: (orders: PickListOrder[]) => void,
   onError?: (err: unknown) => void,
   options?: SlitQueryOptions
 ): () => void {
   let isDisposed = false;
-  let hasFirestoreServerSnapshot = false;
-  let latestFirestoreOrders: PickListOrder[] = [];
   let lastSerialized = "";
 
   const applyClientFilterSafety = (rawOrders: PickListOrder[]): PickListOrder[] => {
@@ -1000,326 +623,124 @@ export function subscribeToSlitPickLists(
     }
   };
 
-  const unsubSse = cloudRealtimeEnabled
-    ? subscribeSharedSse("slit_picklists", (payload) => {
-        if (payload && Array.isArray(payload.orders)) {
-          const sseOrders = payload.orders as PickListOrder[];
-          if (hasFirestoreServerSnapshot) {
-            // Merge so stale 3s server-state polling never overwrites fresher Firestore prepared/issued status
-            emitSorted(mergePickListOrdersPreferringFresher(latestFirestoreOrders, sseOrders));
-          } else {
-            emitSorted(sseOrders);
-          }
-        }
-      })
-    : () => {};
+  const startDate = options?.dateFilter?.trim() || undefined;
+  const endDate = startDate ? (options?.endDateFilter || startDate).trim() : undefined;
+  const isFullQuery = !startDate;
 
-  const targetQuery = buildPickListFirestoreQuery(options);
-
-  const isFullQuery = !options?.dateFilter;
-
-  if (!cloudRealtimeEnabled) {
-    // Cloud Real-time is OFF: serve fresh in-memory cache first to save Firestore read quota
-    const cachedFull = !options?.forceRefresh
-      ? getFreshSlitCache<PickListOrder[]>(PICKLIST_COLLECTION)
-      : null;
-    if (cachedFull) {
-      latestFirestoreOrders = cachedFull;
-      hasFirestoreServerSnapshot = true;
-      emitSorted(cachedFull);
-      return () => {
-        isDisposed = true;
-        unsubSse();
-      };
-    }
-
-    getDocs(targetQuery)
-      .then((snapshot) => {
+  const fetchFromD1 = () => {
+    d1SlitFetchPickLists<PickListOrder>({ startDate, endDate })
+      .then((orders) => {
         if (isDisposed) return;
-        const orders: PickListOrder[] = [];
-        snapshot.forEach((d) => {
-          orders.push(d.data() as PickListOrder);
-        });
-        latestFirestoreOrders = dedupeAndSortPickLists(orders);
-        hasFirestoreServerSnapshot = true;
+        const deduped = dedupeAndSortPickLists(orders);
         if (isFullQuery) {
-          setSlitCache(PICKLIST_COLLECTION, latestFirestoreOrders);
+          setSlitCache(PICKLIST_COLLECTION, deduped);
         }
-        emitSorted(latestFirestoreOrders);
+        emitSorted(deduped);
       })
       .catch((error) => {
         if (isDisposed) return;
         onError?.(error);
-        handleFirestoreError(error, OperationType.GET, PICKLIST_COLLECTION);
       });
+  };
 
-    return () => {
-      isDisposed = true;
-      unsubSse();
-    };
+  const cachedFull = !options?.forceRefresh
+    ? getFreshSlitCache<PickListOrder[]>(PICKLIST_COLLECTION)
+    : null;
+  if (cachedFull) {
+    emitSorted(cachedFull);
+    if (!cloudRealtimeEnabled) {
+      return () => {
+        isDisposed = true;
+      };
+    }
+  } else {
+    const warmPickLists = getAnySlitCache<PickListOrder[]>(PICKLIST_COLLECTION);
+    if (warmPickLists) {
+      emitSorted(warmPickLists);
+    }
   }
 
-  const warmPickLists = getAnySlitCache<PickListOrder[]>(PICKLIST_COLLECTION);
-  if (warmPickLists) {
-    latestFirestoreOrders = warmPickLists;
-    emitSorted(warmPickLists);
-  }
+  fetchFromD1();
 
-  const unsubFirestore = registerFirestoreListener(
-    PICKLIST_COLLECTION,
-    onSnapshot(
-      targetQuery,
-      (snapshot) => {
-        if (isDisposed) return;
-        const orders: PickListOrder[] = [];
-        snapshot.forEach((d) => {
-          orders.push(d.data() as PickListOrder);
-        });
-        const deduped = dedupeAndSortPickLists(orders);
-        latestFirestoreOrders = deduped;
-        if (!snapshot.metadata.fromCache || deduped.length > 0) {
-          hasFirestoreServerSnapshot = true;
-        }
-        if (isFullQuery) {
-          setSlitCache(PICKLIST_COLLECTION, deduped);
-        }
-        if (deduped.length > 0 && !options?.dateFilter && typeof window !== "undefined") {
-          fetch("/api/slit-picklists", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ orders: deduped, seedOnly: true }),
-          }).catch(() => {});
-        }
-        // Always propagate live Firestore updates (never suppress with hasServerState)
-        emitSorted(deduped);
-      },
-      (error) => {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, PICKLIST_COLLECTION);
-      }
-    )
-  );
+  const unsubSse = cloudRealtimeEnabled
+    ? subscribeD1AdminEvent("d1_slit_picklists_updated", () => {
+        if (!isDisposed) fetchFromD1();
+      })
+    : () => {};
 
   return () => {
     isDisposed = true;
     unsubSse();
-    unsubFirestore();
   };
 }
 
-/**
- * Save single inbound record to Server API + Firestore
- */
+// ============================================================================
+// Inbound / Outbound / PickList Mutations (Cloudflare D1)
+// ============================================================================
 export async function saveInboundRecordToCloud(record: SlitBarcodeRecord): Promise<void> {
   const docId = sanitizeDocId(record.id || `IN-${record.batch}-${Date.now()}`);
   const payload = sanitizeRecordPayload({ ...record, id: docId });
-
-  if (typeof window !== "undefined") {
-    try {
-      const res = await fetch("/api/slit-inbound", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ records: [payload] }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.records) emitSharedEvent("slit_inbound", data);
-      }
-    } catch {
-      // ignore server API error
-    }
-  }
-
-  await runFirestoreWriteWithQuotaGuard(
+  await runSlitD1WriteWithGuard(
     async () => {
-      await upsertDailyBucketRecordsInFirestore<SlitBarcodeRecord>({
-        db,
-        collectionName: INBOUND_BUCKETS_COLLECTION,
-        prefix: SLIT_INBOUND_BUCKET_PREFIX,
-        records: [payload as unknown as SlitBarcodeRecord],
-        getDateYmd: (r) => normalizeScanTimestampYMD(r.scanTimestamp).slice(0, 10),
-        shardsPerDay: SLIT_DAILY_SHARDS_PER_DAY,
-      });
+      await d1SlitSyncInbound({ upserts: [payload] });
     },
-    OperationType.WRITE,
-    `${INBOUND_BUCKETS_COLLECTION}/${docId}`
+    `${INBOUND_COLLECTION}/${docId}`
   );
 }
 
-/**
- * Save single outbound record to Server API + Firestore Daily Bucket
- */
 export async function saveOutboundRecordToCloud(record: SlitBarcodeRecord): Promise<void> {
   const docId = sanitizeDocId(record.id || `OUT-${record.batch}-${Date.now()}`);
   const payload = sanitizeRecordPayload({ ...record, id: docId, mode: "outbound" });
-
-  if (typeof window !== "undefined") {
-    try {
-      const res = await fetch("/api/slit-outbound", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ records: [payload] }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.records) emitSharedEvent("slit_outbound", data);
-      }
-    } catch {
-      // ignore server API error
-    }
-  }
-
-  await runFirestoreWriteWithQuotaGuard(
+  await runSlitD1WriteWithGuard(
     async () => {
-      await upsertDailyBucketRecordsInFirestore<SlitBarcodeRecord>({
-        db,
-        collectionName: OUTBOUND_BUCKETS_COLLECTION,
-        prefix: SLIT_OUTBOUND_BUCKET_PREFIX,
-        records: [payload as unknown as SlitBarcodeRecord],
-        getDateYmd: (r) => normalizeScanTimestampYMD(r.scanTimestamp).slice(0, 10),
-        shardsPerDay: SLIT_DAILY_SHARDS_PER_DAY,
-      });
+      await d1SlitSyncOutbound({ upserts: [payload] });
     },
-    OperationType.WRITE,
-    `${OUTBOUND_BUCKETS_COLLECTION}/${docId}`
+    `${OUTBOUND_COLLECTION}/${docId}`
   );
 }
 
-/**
- * Batch save multiple inbound records to Server API + Firestore Daily Buckets
- * (3,500 rows on the same day pack into <= 16 Firestore writes!)
- */
 export async function batchSaveInboundToCloud(records: SlitBarcodeRecord[]): Promise<void> {
   if (records.length === 0) return;
   const payloads = records.map((r) => {
     const docId = sanitizeDocId(r.id || `IN-${r.batch}-${Date.now()}`);
     return sanitizeRecordPayload({ ...r, id: docId });
   });
-
-  if (typeof window !== "undefined") {
-    try {
-      const res = await fetch("/api/slit-inbound", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ records: payloads }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.records) emitSharedEvent("slit_inbound", data);
-      }
-    } catch {
-      // ignore server API error
-    }
-  }
-
-  await runFirestoreWriteWithQuotaGuard(
+  await runSlitD1WriteWithGuard(
     async () => {
-      await upsertDailyBucketRecordsInFirestore<SlitBarcodeRecord>({
-        db,
-        collectionName: INBOUND_BUCKETS_COLLECTION,
-        prefix: SLIT_INBOUND_BUCKET_PREFIX,
-        records: payloads as unknown as SlitBarcodeRecord[],
-        getDateYmd: (r) => normalizeScanTimestampYMD(r.scanTimestamp).slice(0, 10),
-        shardsPerDay: SLIT_DAILY_SHARDS_PER_DAY,
-      });
+      await d1SlitSyncInbound({ upserts: payloads });
     },
-    OperationType.WRITE,
-    INBOUND_BUCKETS_COLLECTION
+    INBOUND_COLLECTION
   );
 }
 
-/**
- * Batch save multiple outbound records to Server API + Firestore Daily Buckets
- */
 export async function batchSaveOutboundToCloud(records: SlitBarcodeRecord[]): Promise<void> {
   if (records.length === 0) return;
   const payloads = records.map((r) => {
     const docId = sanitizeDocId(r.id || `OUT-${r.batch}-${Date.now()}`);
     return sanitizeRecordPayload({ ...r, id: docId, mode: "outbound" });
   });
-
-  if (typeof window !== "undefined") {
-    try {
-      const res = await fetch("/api/slit-outbound", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ records: payloads }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.records) emitSharedEvent("slit_outbound", data);
-      }
-    } catch {
-      // ignore server API error
-    }
-  }
-
-  await runFirestoreWriteWithQuotaGuard(
+  await runSlitD1WriteWithGuard(
     async () => {
-      await upsertDailyBucketRecordsInFirestore<SlitBarcodeRecord>({
-        db,
-        collectionName: OUTBOUND_BUCKETS_COLLECTION,
-        prefix: SLIT_OUTBOUND_BUCKET_PREFIX,
-        records: payloads as unknown as SlitBarcodeRecord[],
-        getDateYmd: (r) => normalizeScanTimestampYMD(r.scanTimestamp).slice(0, 10),
-        shardsPerDay: SLIT_DAILY_SHARDS_PER_DAY,
-      });
+      await d1SlitSyncOutbound({ upserts: payloads });
     },
-    OperationType.WRITE,
-    OUTBOUND_BUCKETS_COLLECTION
+    OUTBOUND_COLLECTION
   );
 }
 
-/**
- * Delete a record from Server API + Firestore Daily Bucket
- */
 export async function deleteRecordFromCloud(
   collectionName: "slit_inbound" | "slit_outbound",
   id: string
 ): Promise<void> {
   const docId = sanitizeDocId(id);
-  const endpoint = collectionName === "slit_inbound" ? "/api/slit-inbound" : "/api/slit-outbound";
-  const eventName = collectionName === "slit_inbound" ? "slit_inbound" : "slit_outbound";
-  const bucketCollection =
-    collectionName === "slit_inbound" ? INBOUND_BUCKETS_COLLECTION : OUTBOUND_BUCKETS_COLLECTION;
-  const bucketPrefix =
-    collectionName === "slit_inbound" ? SLIT_INBOUND_BUCKET_PREFIX : SLIT_OUTBOUND_BUCKET_PREFIX;
-
-  if (typeof window !== "undefined") {
-    try {
-      const res = await fetch(endpoint, {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: docId }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.records) emitSharedEvent(eventName, data);
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  const cachedList = getAnySlitCache<SlitBarcodeRecord[]>(collectionName) || [];
-  const matchedRec = cachedList.find((r) => r.id === docId || r.id === id);
-  const knownDateYmd = matchedRec
-    ? normalizeScanTimestampYMD(matchedRec.scanTimestamp).slice(0, 10)
-    : undefined;
-
-  await runFirestoreWriteWithQuotaGuard(
+  await runSlitD1WriteWithGuard(
     async () => {
-      await deleteDailyBucketRecordsInFirestore<SlitBarcodeRecord>({
-        db,
-        collectionName: bucketCollection,
-        prefix: bucketPrefix,
-        targets: [{ id: docId, dateYmd: knownDateYmd }],
-        shardsPerDay: SLIT_DAILY_SHARDS_PER_DAY,
-      });
+      if (collectionName === "slit_inbound") {
+        await d1SlitSyncInbound({ deleteIds: [docId] });
+      } else {
+        await d1SlitSyncOutbound({ deleteIds: [docId] });
+      }
     },
-    OperationType.DELETE,
-    `${bucketCollection}/${docId}`
+    `${collectionName}/${docId}`
   );
 }
 
@@ -1343,27 +764,15 @@ function sanitizePickListOrderPayload(order: PickListOrder): Record<string, unkn
       status: item.status === "verified" ? "verified" : "pending",
       machineIssued: Boolean(item.machineIssued),
     };
-    if (item.scannedAt) {
-      cleanItem.scannedAt = String(item.scannedAt);
-    }
-    if (item.machineIssuedAt) {
-      cleanItem.machineIssuedAt = String(item.machineIssuedAt);
-    }
+    if (item.scannedAt) cleanItem.scannedAt = String(item.scannedAt);
+    if (item.machineIssuedAt) cleanItem.machineIssuedAt = String(item.machineIssuedAt);
     if (item.deliveryStatus === "in_transit" || item.deliveryStatus === "delivered") {
       cleanItem.deliveryStatus = item.deliveryStatus;
     }
-    if (item.mhTransferId) {
-      cleanItem.mhTransferId = String(item.mhTransferId).slice(0, 128);
-    }
-    if (item.deliveredAt) {
-      cleanItem.deliveredAt = String(item.deliveredAt).slice(0, 64);
-    }
-    if (item.deliveredBy) {
-      cleanItem.deliveredBy = String(item.deliveredBy).slice(0, 128);
-    }
-    if (item.deliveredVehicle) {
-      cleanItem.deliveredVehicle = String(item.deliveredVehicle).slice(0, 64);
-    }
+    if (item.mhTransferId) cleanItem.mhTransferId = String(item.mhTransferId).slice(0, 128);
+    if (item.deliveredAt) cleanItem.deliveredAt = String(item.deliveredAt).slice(0, 64);
+    if (item.deliveredBy) cleanItem.deliveredBy = String(item.deliveredBy).slice(0, 128);
+    if (item.deliveredVehicle) cleanItem.deliveredVehicle = String(item.deliveredVehicle).slice(0, 64);
     return stripUndefinedDeep(cleanItem);
   });
 
@@ -1400,39 +809,17 @@ function sanitizePickListOrderPayload(order: PickListOrder): Record<string, unkn
   return stripUndefinedDeep(payload);
 }
 
-/**
- * Save pick list order to Server API + Firestore
- */
 export async function savePickListToCloud(order: PickListOrder): Promise<void> {
   const docId = sanitizeDocId(order.id || `ORD-${order.orderNo}`);
   const payload = sanitizePickListOrderPayload(order);
-
-  if (typeof window !== "undefined") {
-    try {
-      const res = await fetch("/api/slit-picklists", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ orders: [payload] }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.orders) emitSharedEvent("slit_picklists", data);
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  await runFirestoreWriteWithQuotaGuard(
-    () => setDoc(doc(db, PICKLIST_COLLECTION, docId), payload, { merge: true }),
-    OperationType.WRITE,
+  await runSlitD1WriteWithGuard(
+    async () => {
+      await d1SlitSyncPickLists({ orders: [payload] });
+    },
     `${PICKLIST_COLLECTION}/${docId}`
   );
 }
 
-/**
- * Mark scanned Slit Pick List batches as delivered when Material Handling driver confirms delivery
- */
 export async function markSlitPickListBatchesDelivered(params: {
   orderDocId?: string;
   orderNo: string;
@@ -1449,27 +836,10 @@ export async function markSlitPickListBatchesDelivered(params: {
   );
 
   try {
-    let targetOrder: PickListOrder | null = null;
-    const directSnap = await getDoc(doc(db, PICKLIST_COLLECTION, docId));
-    if (directSnap.exists()) {
-      targetOrder = directSnap.data() as PickListOrder;
-    } else if (cleanOrderNo) {
-      const qSnap = await getDocs(
-        query(collection(db, PICKLIST_COLLECTION), where("orderNo", "==", params.orderNo.trim()))
-      );
-      if (!qSnap.empty) {
-        targetOrder = qSnap.docs[0].data() as PickListOrder;
-      } else {
-        const allSnap = await getDocs(collection(db, PICKLIST_COLLECTION));
-        allSnap.forEach((d) => {
-          const data = d.data() as PickListOrder;
-          if (!targetOrder && String(data?.orderNo || "").trim().toUpperCase() === cleanOrderNo) {
-            targetOrder = data;
-          }
-        });
-      }
-    }
-
+    const targetOrder = await d1SlitLookupPickList<PickListOrder>({
+      id: docId,
+      orderNo: cleanOrderNo,
+    });
     if (!targetOrder || !Array.isArray(targetOrder.items)) {
       return false;
     }
@@ -1501,219 +871,65 @@ export async function markSlitPickListBatchesDelivered(params: {
     });
     return true;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${PICKLIST_COLLECTION}/${docId}`);
+    console.warn("markSlitPickListBatchesDelivered failed:", error);
     return false;
   }
 }
 
-/**
- * Batch save multiple pick list orders to Server API + Firestore
- */
 export async function batchSavePickListsToCloud(orders: PickListOrder[]): Promise<void> {
   if (orders.length === 0) return;
   const payloads = orders.map((o) => sanitizePickListOrderPayload(o));
-
-  if (typeof window !== "undefined") {
-    try {
-      const res = await fetch("/api/slit-picklists", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ orders: payloads }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.orders) emitSharedEvent("slit_picklists", data);
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  await runFirestoreWriteWithQuotaGuard(
+  await runSlitD1WriteWithGuard(
     async () => {
-      const batch = writeBatch(db);
-      for (const payload of payloads) {
-        const docId = String(payload.id);
-        batch.set(doc(db, PICKLIST_COLLECTION, docId), payload, { merge: true });
-      }
-      await batch.commit();
+      await d1SlitSyncPickLists({ orders: payloads });
     },
-    OperationType.WRITE,
     PICKLIST_COLLECTION
   );
 }
 
-/**
- * Delete pick list order from Server API + Firestore (removes by docId and any matching orderNo document)
- */
 export async function deletePickListFromCloud(orderIdOrNo: string): Promise<void> {
   const trimmed = orderIdOrNo.trim();
-  const rawOrderNo = trimmed.startsWith("ORD-") ? trimmed.slice(4) : trimmed;
-  const primaryDocId = sanitizeDocId(trimmed.startsWith("ORD-") ? trimmed : `ORD-${trimmed}`);
-
-  if (typeof window !== "undefined") {
-    try {
-      const res = await fetch("/api/slit-picklists", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ orderIdOrNo: trimmed }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.orders) emitSharedEvent("slit_picklists", data);
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  await runFirestoreWriteWithQuotaGuard(
+  if (!trimmed) return;
+  await runSlitD1WriteWithGuard(
     async () => {
-      await deleteDoc(doc(db, PICKLIST_COLLECTION, primaryDocId));
-      const snap = await getDocs(collection(db, PICKLIST_COLLECTION));
-      const batch = writeBatch(db);
-      let hasExtra = false;
-      snap.forEach((d) => {
-        const data = d.data() as PickListOrder;
-        const docOrderNo = (data?.orderNo || "").trim().toUpperCase();
-        if (
-          d.id === sanitizeDocId(trimmed) ||
-          docOrderNo === rawOrderNo.toUpperCase()
-        ) {
-          batch.delete(d.ref);
-          hasExtra = true;
-        }
-      });
-      if (hasExtra) {
-        await batch.commit();
-      }
+      await d1SlitDeletePickList(trimmed);
     },
-    OperationType.DELETE,
-    `${PICKLIST_COLLECTION}/${primaryDocId}`
+    PICKLIST_COLLECTION
   );
 }
 
-/**
- * Delete outbound records linked to a deleted Pick List Order (by orderNo or batch list)
- */
 export async function deleteOutboundByOrderOrBatchesFromCloud(
   orderNo: string,
   batches: string[]
 ): Promise<void> {
   const cleanOrderNo = orderNo.trim().toUpperCase();
   const cleanBatches = batches.map((b) => b.trim().toUpperCase()).filter(Boolean);
-  const batchSet = new Set(cleanBatches);
-  if (!cleanOrderNo && batchSet.size === 0) return;
-
-  if (typeof window !== "undefined") {
-    try {
-      const res = await fetch("/api/slit-outbound", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ orderNo: cleanOrderNo, batches: cleanBatches }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.records) emitSharedEvent("slit_outbound", data);
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  await runFirestoreWriteWithQuotaGuard(
+  if (!cleanOrderNo && cleanBatches.length === 0) return;
+  await runSlitD1WriteWithGuard(
     async () => {
-      const records = await fetchDailyBucketsFromFirestore<SlitBarcodeRecord>({
-        db,
-        collectionName: OUTBOUND_BUCKETS_COLLECTION,
+      await d1SlitSyncOutbound({
+        deleteOrderNo: cleanOrderNo || undefined,
+        deleteBatches: cleanBatches,
       });
-      const targets: Array<{ id: string; dateYmd?: string }> = [];
-      for (const data of records) {
-        const recOrderNo = (data?.orderNo || "").trim().toUpperCase();
-        const recBatch = (data?.batch || "").trim().toUpperCase();
-        if (
-          (cleanOrderNo && recOrderNo === cleanOrderNo) ||
-          (recBatch && batchSet.has(recBatch))
-        ) {
-          targets.push({
-            id: data.id,
-            dateYmd: normalizeScanTimestampYMD(data.scanTimestamp).slice(0, 10),
-          });
-        }
-      }
-      if (targets.length > 0) {
-        await deleteDailyBucketRecordsInFirestore<SlitBarcodeRecord>({
-          db,
-          collectionName: OUTBOUND_BUCKETS_COLLECTION,
-          prefix: SLIT_OUTBOUND_BUCKET_PREFIX,
-          targets,
-          shardsPerDay: SLIT_DAILY_SHARDS_PER_DAY,
-        });
-      }
     },
-    OperationType.DELETE,
-    OUTBOUND_BUCKETS_COLLECTION
+    OUTBOUND_COLLECTION
   );
 }
 
-/**
- * Delete inbound records by batch list from Server API + Firestore Daily Buckets
- */
 export async function deleteInboundByBatchesFromCloud(batches: string[]): Promise<void> {
   const cleanBatches = batches.map((b) => b.trim().toUpperCase()).filter(Boolean);
-  const batchSet = new Set(cleanBatches);
-  if (batchSet.size === 0) return;
-
-  if (typeof window !== "undefined") {
-    try {
-      const res = await fetch("/api/slit-inbound", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ batches: cleanBatches }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.records) emitSharedEvent("slit_inbound", data);
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  await runFirestoreWriteWithQuotaGuard(
+  if (cleanBatches.length === 0) return;
+  await runSlitD1WriteWithGuard(
     async () => {
-      const records = await fetchDailyBucketsFromFirestore<SlitBarcodeRecord>({
-        db,
-        collectionName: INBOUND_BUCKETS_COLLECTION,
-      });
-      const targets: Array<{ id: string; dateYmd?: string }> = [];
-      for (const data of records) {
-        const recBatch = (data?.batch || "").trim().toUpperCase();
-        if (recBatch && batchSet.has(recBatch)) {
-          targets.push({
-            id: data.id,
-            dateYmd: normalizeScanTimestampYMD(data.scanTimestamp).slice(0, 10),
-          });
-        }
-      }
-      if (targets.length > 0) {
-        await deleteDailyBucketRecordsInFirestore<SlitBarcodeRecord>({
-          db,
-          collectionName: INBOUND_BUCKETS_COLLECTION,
-          prefix: SLIT_INBOUND_BUCKET_PREFIX,
-          targets,
-          shardsPerDay: SLIT_DAILY_SHARDS_PER_DAY,
-        });
-      }
+      await d1SlitSyncInbound({ deleteBatches: cleanBatches });
     },
-    OperationType.DELETE,
-    INBOUND_BUCKETS_COLLECTION
+    INBOUND_COLLECTION
   );
 }
 
-/**
- * Sanitize a single SAP Master Item so it is compact and safe for Firestore storage
- */
+// ============================================================================
+// SAP Master Chunks (Cloudflare D1 + SSE)
+// ============================================================================
 function sanitizeSapMasterItem(item: SapMasterItem): SapMasterItem {
   const safeWeight =
     typeof item.weightKg === "number" && !isNaN(item.weightKg) && item.weightKg >= 0 && item.weightKg <= 100000
@@ -1748,102 +964,47 @@ export interface SlitSapChunkDoc {
   updatedAt: string;
 }
 
-/**
- * Real-time listener for bundled SAP Master Data chunks (800 items per document)
- * Uses Hybrid Real-Time SSE (/api/slit-sap) + Cloud Firestore
- */
 export function subscribeToSlitSapMaster(
   onData: (items: SapMasterItem[], chunkCount: number) => void,
   onError?: (err: unknown) => void,
   options?: { forceRefresh?: boolean }
 ): () => void {
   let isDisposed = false;
-  let hasServerSap = false;
-  let lastSapUpdatedAt = "";
 
-  const fetchServerSap = () => {
-    if (typeof window === "undefined" || isDisposed || !backendApiAvailable) return;
-    fetch("/api/slit-sap", { cache: "no-store" })
-      .then((res) => {
-        const ct = res.headers.get("content-type") || "";
-        return res.ok && ct.includes("application/json") ? res.json() : null;
-      })
-      .then((data) => {
-        if (isDisposed || !data || !Array.isArray(data.items)) return;
-        if (data.updatedAt || data.items.length > 0) {
-          hasServerSap = true;
-          lastSapUpdatedAt = data.updatedAt || lastSapUpdatedAt;
-          const count =
-            typeof data.chunkCount === "number"
-              ? data.chunkCount
-              : data.items.length === 0
-              ? 0
-              : Math.ceil(data.items.length / SAP_CHUNK_SIZE);
-          setSlitCache(SAP_CHUNKS_COLLECTION, { items: data.items as SapMasterItem[], chunkCount: count });
-          onData(data.items as SapMasterItem[], count);
+  const fetchFromD1 = async () => {
+    try {
+      const chunks = await d1SlitFetchSap();
+      if (isDisposed) return;
+      const allItems: SapMasterItem[] = [];
+      for (const ch of chunks) {
+        if (Array.isArray(ch.items)) {
+          for (const itm of ch.items as SapMasterItem[]) {
+            if (itm && itm.batch) {
+              allItems.push(itm);
+            }
+          }
         }
-      })
-      .catch(() => {});
+      }
+      setSlitCache(SAP_CHUNKS_COLLECTION, { items: allItems, chunkCount: chunks.length });
+      onData(allItems, chunks.length);
+    } catch (error) {
+      if (isDisposed) return;
+      onError?.(error);
+    }
   };
 
   const cachedSap = !options?.forceRefresh
     ? getFreshSlitCache<{ items: SapMasterItem[]; chunkCount: number }>(SAP_CHUNKS_COLLECTION)
     : null;
 
-  if (cloudRealtimeEnabled || !cachedSap) {
-    fetchServerSap();
-  }
-
-  const unsubSse = cloudRealtimeEnabled
-    ? subscribeSharedSse("slit_sap_updated", (payload) => {
-        if (!payload) return;
-        if (payload.updatedAt && payload.updatedAt !== lastSapUpdatedAt) {
-          fetchServerSap();
-        }
-      })
-    : () => {};
-
-  const colRef = collection(db, SAP_CHUNKS_COLLECTION);
-  const processSapChunksSnapshot = (snapshot: { forEach: (cb: (d: any) => void) => void }) => {
-    if (isDisposed) return;
-    const chunks: SlitSapChunkDoc[] = [];
-    snapshot.forEach((d) => {
-      const data = d.data() as SlitSapChunkDoc;
-      if (data && Array.isArray(data.items)) {
-        chunks.push(data);
-      }
-    });
-    chunks.sort((a, b) => (a.chunkIndex ?? 0) - (b.chunkIndex ?? 0));
-    const allItems: SapMasterItem[] = [];
-    for (const ch of chunks) {
-      for (const itm of ch.items) {
-        if (itm && itm.batch) {
-          allItems.push(itm);
-        }
-      }
-    }
-    setSlitCache(SAP_CHUNKS_COLLECTION, { items: allItems, chunkCount: chunks.length });
-    if (allItems.length > 0 && typeof window !== "undefined") {
-      fetch("/api/slit-sap", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ items: allItems, seedOnly: true }),
-      }).catch(() => {});
-    }
-    if (!hasServerSap) {
-      onData(allItems, chunks.length);
-    }
-  };
-
-  if (!cloudRealtimeEnabled) {
-    if (cachedSap) {
-      onData(cachedSap.items, cachedSap.chunkCount);
+  if (cachedSap) {
+    onData(cachedSap.items, cachedSap.chunkCount);
+    if (!cloudRealtimeEnabled) {
       return () => {
         isDisposed = true;
-        unsubSse();
       };
     }
-
+  } else {
     void (async () => {
       const idbEntry = await readIdbCacheEntry<{ items: SapMasterItem[]; chunkCount: number }>(
         `${SLIT_IDB_PREFIX}${SAP_CHUNKS_COLLECTION}`
@@ -1854,58 +1015,27 @@ export function subscribeToSlitSapMaster(
           data: idbEntry.data,
           fetchedAt: idbEntry.fetchedAt,
         });
-        if (!hasServerSap) {
-          onData(idbEntry.data.items, idbEntry.data.chunkCount);
-        }
-        if (Date.now() - idbEntry.fetchedAt <= SLIT_STATIC_CACHE_TTL_MS) {
+        onData(idbEntry.data.items, idbEntry.data.chunkCount);
+        if (!options?.forceRefresh && Date.now() - idbEntry.fetchedAt <= SLIT_STATIC_CACHE_TTL_MS) {
           return;
         }
       }
-
-      try {
-        const snapshot = await getDocs(colRef);
-        processSapChunksSnapshot(snapshot);
-      } catch (error) {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, SAP_CHUNKS_COLLECTION);
-      }
+      await fetchFromD1();
     })();
-
-    return () => {
-      isDisposed = true;
-      unsubSse();
-    };
   }
 
-  const warmSap = getAnySlitCache<{ items: SapMasterItem[]; chunkCount: number }>(SAP_CHUNKS_COLLECTION);
-  if (warmSap) {
-    onData(warmSap.items, warmSap.chunkCount);
-  }
-
-  const unsubFirestore = registerFirestoreListener(
-    SAP_CHUNKS_COLLECTION,
-    onSnapshot(
-      colRef,
-      processSapChunksSnapshot,
-      (error) => {
-        if (isDisposed) return;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, SAP_CHUNKS_COLLECTION);
-      }
-    )
-  );
+  const unsubSse = cloudRealtimeEnabled
+    ? subscribeD1AdminEvent("d1_slit_sap_updated", () => {
+        if (!isDisposed) void fetchFromD1();
+      })
+    : () => {};
 
   return () => {
     isDisposed = true;
     unsubSse();
-    unsubFirestore();
   };
 }
 
-/**
- * Bundle SAP Master Data into chunks of 800 items per document and commit to Server API + Firestore.
- */
 export async function saveSapMasterChunksToCloud(
   items: SapMasterItem[]
 ): Promise<{ chunkCount: number; itemCount: number }> {
@@ -1922,81 +1052,36 @@ export async function saveSapMasterChunksToCloud(
   const totalChunks = totalItems === 0 ? 0 : Math.ceil(totalItems / SAP_CHUNK_SIZE);
   const nowIso = new Date().toISOString();
 
-  if (typeof window !== "undefined") {
-    try {
-      await fetch("/api/slit-sap", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ items: cleanItems }),
+  await runSlitD1WriteWithGuard(async () => {
+    const keepIds: string[] = [];
+    for (let idx = 0; idx < totalChunks; idx++) {
+      const slice = cleanItems.slice(idx * SAP_CHUNK_SIZE, (idx + 1) * SAP_CHUNK_SIZE);
+      const docId = `SAP_CHUNK_${String(idx + 1).padStart(4, "0")}`;
+      keepIds.push(docId);
+      await d1SlitPutSapChunk({
+        chunkId: docId,
+        chunkIndex: idx,
+        totalChunks,
+        totalItems,
+        items: slice,
+        updatedAt: nowIso,
       });
-    } catch {
-      // ignore
     }
-  }
-
-  await runFirestoreWriteWithQuotaGuard(
-    async () => {
-      const existingSnap = await getDocs(collection(db, SAP_CHUNKS_COLLECTION));
-      const newChunkIds = new Set<string>();
-      const batch = writeBatch(db);
-
-      for (let idx = 0; idx < totalChunks; idx++) {
-        const slice = cleanItems.slice(idx * SAP_CHUNK_SIZE, (idx + 1) * SAP_CHUNK_SIZE);
-        const docId = `SAP_CHUNK_${String(idx + 1).padStart(4, "0")}`;
-        newChunkIds.add(docId);
-
-        const chunkPayload: SlitSapChunkDoc = {
-          id: docId,
-          chunkIndex: idx,
-          totalChunks,
-          totalItems,
-          itemCount: slice.length,
-          items: slice,
-          updatedAt: nowIso,
-        };
-        batch.set(doc(db, SAP_CHUNKS_COLLECTION, docId), stripUndefinedDeep(chunkPayload));
-      }
-
-      existingSnap.forEach((d) => {
-        if (!newChunkIds.has(d.id)) {
-          batch.delete(d.ref);
-        }
-      });
-
-      await batch.commit();
-    },
-    OperationType.WRITE,
-    SAP_CHUNKS_COLLECTION
-  );
+    await d1SlitFinalizeSapChunks({ keepIds, totalItems });
+  }, SAP_CHUNKS_COLLECTION);
 
   return { chunkCount: totalChunks, itemCount: totalItems };
 }
 
-/**
- * Clear all SAP Master Data chunks from Server API + Cloud Firestore
- */
 export async function clearSapMasterChunksFromCloud(): Promise<void> {
-  if (typeof window !== "undefined") {
-    try {
-      await fetch("/api/slit-sap", { method: "DELETE" });
-    } catch {
-      // ignore
-    }
-  }
-
-  await runFirestoreWriteWithQuotaGuard(
-    async () => {
-      const snap = await getDocs(collection(db, SAP_CHUNKS_COLLECTION));
-      if (snap.empty) return;
-      const batch = writeBatch(db);
-      snap.forEach((d) => batch.delete(d.ref));
-      await batch.commit();
-    },
-    OperationType.DELETE,
-    SAP_CHUNKS_COLLECTION
-  );
+  await runSlitD1WriteWithGuard(async () => {
+    await d1SlitClearSap();
+  }, SAP_CHUNKS_COLLECTION);
 }
 
+// ============================================================================
+// Warehouse Space Config (Cloudflare D1 + SSE)
+// ============================================================================
 export interface SlitWarehouseSpaceSummaryBuilding {
   buildingId: "H" | "F" | "E9" | "E10" | "I";
   buildingNameTh: string;
@@ -2034,167 +1119,54 @@ export interface SlitWarehouseSpaceCloudDoc {
 const LOCAL_CAP_STORAGE_KEY = "tmt_wms_building_max_capacity_tons_v1";
 const LOCAL_CAP_UPDATED_AT_KEY = "tmt_wms_building_max_capacity_updated_at_v1";
 
-/**
- * Real-time listener for Slit Warehouse Space Configuration & Summary Metrics
- * (buildingMaxCapacityTons, masterLayout, statusOverrides, summarySnapshot)
- * Combines Express real-time API/SSE (/api/space-config) + Cloud Firestore with timestamp conflict resolution
- */
 export function subscribeToSlitSpaceConfig(
   onData: (config: SlitWarehouseSpaceCloudDoc | null) => void,
   onError?: (err: unknown) => void
 ): () => void {
   let isDisposed = false;
-  let latestUpdatedAt = "";
-  let latestDoc: SlitWarehouseSpaceCloudDoc | null = null;
-  let apiResponded = false;
 
-  const handleIncomingDoc = (
-    rawDoc: SlitWarehouseSpaceCloudDoc | null,
-    source: "api" | "firestore"
-  ) => {
-    if (isDisposed) return;
-
-    if (source === "api") apiResponded = true;
-
-    if (!rawDoc) {
-      if (latestDoc === null && apiResponded) {
-        onData(null);
-      }
-      return;
-    }
-
-    const incomingTs = rawDoc.updatedAt || "";
-
-    // The Server API and SSE are authoritative across all devices.
-    // If we already received live server state, ignore stale or cached Firestore snapshots.
-    if (source === "firestore") {
-      if (apiResponded && latestDoc) {
-        return;
-      }
-      if (latestUpdatedAt && incomingTs && incomingTs <= latestUpdatedAt) {
-        return;
-      }
-    }
-
-    const mergedCapacities: Record<"H" | "F" | "E9" | "E10" | "I", number> | undefined =
-      latestDoc?.buildingMaxCapacityTons || rawDoc.buildingMaxCapacityTons
-        ? ({
-            ...(latestDoc?.buildingMaxCapacityTons || {}),
-            ...(rawDoc.buildingMaxCapacityTons || {}),
-          } as Record<"H" | "F" | "E9" | "E10" | "I", number>)
-        : undefined;
-
-    const nextDoc: SlitWarehouseSpaceCloudDoc = {
-      ...(latestDoc || {}),
-      ...rawDoc,
-      ...(mergedCapacities ? { buildingMaxCapacityTons: mergedCapacities } : {}),
-    };
-    latestDoc = nextDoc;
-
-    if (source === "api" || incomingTs > latestUpdatedAt) {
-      latestUpdatedAt = incomingTs || new Date().toISOString();
-    }
-
-    // Sync authoritative capacities to localStorage for offline cache
-    if (nextDoc.buildingMaxCapacityTons && typeof window !== "undefined" && window.localStorage) {
-      try {
-        window.localStorage.setItem(
-          LOCAL_CAP_STORAGE_KEY,
-          JSON.stringify(nextDoc.buildingMaxCapacityTons)
-        );
-        window.localStorage.setItem(LOCAL_CAP_UPDATED_AT_KEY, latestUpdatedAt);
-      } catch {
-        // ignore
-      }
-    }
-
-    onData(nextDoc);
-  };
-
-  const unsubSse = cloudRealtimeEnabled
-    ? subscribeSharedSse("warehouse_space_state", (payload) => {
-        handleIncomingDoc(payload as SlitWarehouseSpaceCloudDoc, "api");
-      })
-    : () => {};
-
-  if (typeof window !== "undefined" && backendApiAvailable) {
-    fetch("/api/space-config", { cache: "no-store" })
-      .then((res) => {
-        const ct = res.headers.get("content-type") || "";
-        return res.ok && ct.includes("application/json") ? res.json() : null;
-      })
-      .then((json) => {
-        if (json?.warehouseSpaceConfig) {
-          handleIncomingDoc(json.warehouseSpaceConfig as SlitWarehouseSpaceCloudDoc, "api");
-        } else {
-          handleIncomingDoc(null, "api");
-        }
-      })
-      .catch(() => {
-        apiResponded = true;
-      });
-  } else {
-    apiResponded = true;
-  }
-
-  const docRef = doc(db, SPACE_CONFIG_COLLECTION, SPACE_CONFIG_DOC_ID);
-
-  if (!cloudRealtimeEnabled) {
-    getDoc(docRef)
-      .then((snapshot) => {
+  const fetchConfig = () => {
+    d1SlitFetchConfig<SlitWarehouseSpaceCloudDoc>(SPACE_CONFIG_DOC_ID)
+      .then((doc) => {
         if (isDisposed) return;
-        if (!snapshot.exists()) {
-          handleIncomingDoc(null, "firestore");
-          return;
+        if (doc?.buildingMaxCapacityTons && typeof window !== "undefined" && window.localStorage) {
+          try {
+            window.localStorage.setItem(
+              LOCAL_CAP_STORAGE_KEY,
+              JSON.stringify(doc.buildingMaxCapacityTons)
+            );
+            window.localStorage.setItem(LOCAL_CAP_UPDATED_AT_KEY, doc.updatedAt || new Date().toISOString());
+          } catch {
+            // ignore
+          }
         }
-        handleIncomingDoc(snapshot.data() as SlitWarehouseSpaceCloudDoc, "firestore");
+        onData(doc);
       })
       .catch((error) => {
         if (isDisposed) return;
         onError?.(error);
-        handleFirestoreError(error, OperationType.GET, `${SPACE_CONFIG_COLLECTION}/${SPACE_CONFIG_DOC_ID}`);
       });
+  };
 
-    return () => {
-      isDisposed = true;
-      unsubSse();
-    };
-  }
+  fetchConfig();
 
-  const unsubFirestore = registerFirestoreListener(
-    `${SPACE_CONFIG_COLLECTION}/${SPACE_CONFIG_DOC_ID}`,
-    onSnapshot(
-      docRef,
-      (snapshot) => {
-        if (!snapshot.exists()) {
-          if (snapshot.metadata.fromCache) {
-            return;
-          }
-          handleIncomingDoc(null, "firestore");
-          return;
+  const unsubSse = cloudRealtimeEnabled
+    ? subscribeD1AdminEvent("d1_slit_configs_updated", (payload) => {
+        if (!isDisposed && (!payload?.id || payload.id === SPACE_CONFIG_DOC_ID)) {
+          fetchConfig();
         }
-        handleIncomingDoc(snapshot.data() as SlitWarehouseSpaceCloudDoc, "firestore");
-      },
-      (error) => {
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, `${SPACE_CONFIG_COLLECTION}/${SPACE_CONFIG_DOC_ID}`);
-      }
-    )
-  );
+      })
+    : () => {};
 
   return () => {
     isDisposed = true;
     unsubSse();
-    unsubFirestore();
   };
 }
 
-let pendingSpaceFirestorePayload: Record<string, unknown> | null = null;
-let spaceFirestoreDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingSpacePayload: Record<string, unknown> | null = null;
+let spaceDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-/**
- * Save or merge Slit Warehouse Space Configuration & Summary Metrics to Server API + Cloud Firestore (Bundled)
- */
 export async function saveSlitSpaceConfigToCloud(
   partial: Partial<Omit<SlitWarehouseSpaceCloudDoc, "id" | "updatedAt">>
 ): Promise<void> {
@@ -2213,38 +1185,13 @@ export async function saveSlitSpaceConfigToCloud(
     }
   }
 
-  // 1. Always persist immediately to backend /api/space-config (if backend API is available)
-  if (typeof window !== "undefined" && backendApiAvailable) {
-    try {
-      const res = await fetch("/api/space-config", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const ct = res.headers.get("content-type") || "";
-      if (res.ok && ct.includes("application/json")) {
-        const data = await res.json();
-        if (data?.warehouseSpaceConfig) {
-          emitSharedEvent("warehouse_space_state", data.warehouseSpaceConfig);
-        }
-      }
-    } catch {
-      // ignore when backend API is unavailable
-    }
-  }
-
-  // 2. Bundle / debounce Firestore writes to save daily write quota
-  if (isFirestoreWritePaused()) {
-    return;
-  }
-
-  pendingSpaceFirestorePayload = {
-    ...(pendingSpaceFirestorePayload || {}),
+  pendingSpacePayload = {
+    ...(pendingSpacePayload || {}),
     ...payload,
     ...(partial.buildingMaxCapacityTons
       ? {
           buildingMaxCapacityTons: {
-            ...((pendingSpaceFirestorePayload?.buildingMaxCapacityTons as Record<string, unknown>) || {}),
+            ...((pendingSpacePayload?.buildingMaxCapacityTons as Record<string, unknown>) || {}),
             ...partial.buildingMaxCapacityTons,
           },
         }
@@ -2252,27 +1199,25 @@ export async function saveSlitSpaceConfigToCloud(
     updatedAt: nowIso,
   };
 
-  if (spaceFirestoreDebounceTimer) {
-    clearTimeout(spaceFirestoreDebounceTimer);
+  if (spaceDebounceTimer) {
+    clearTimeout(spaceDebounceTimer);
   }
 
-  spaceFirestoreDebounceTimer = setTimeout(() => {
-    spaceFirestoreDebounceTimer = null;
-    const toWrite = pendingSpaceFirestorePayload;
-    pendingSpaceFirestorePayload = null;
+  spaceDebounceTimer = setTimeout(() => {
+    spaceDebounceTimer = null;
+    const toWrite = pendingSpacePayload;
+    pendingSpacePayload = null;
     if (!toWrite) return;
 
-    runFirestoreWriteWithQuotaGuard(
-      () =>
-        setDoc(doc(db, SPACE_CONFIG_COLLECTION, SPACE_CONFIG_DOC_ID), toWrite, {
-          merge: true,
-        }),
-      OperationType.WRITE,
-      `${SPACE_CONFIG_COLLECTION}/${SPACE_CONFIG_DOC_ID}`
-    ).catch(() => {});
-  }, 1200);
+    void runSlitD1WriteWithGuard(async () => {
+      await d1SlitPutConfig(SPACE_CONFIG_DOC_ID, toWrite, { merge: true });
+    }, `${SPACE_CONFIG_COLLECTION}/${SPACE_CONFIG_DOC_ID}`);
+  }, 600);
 }
 
+// ============================================================================
+// Machine Staging Config (Cloudflare D1 + SSE)
+// ============================================================================
 export interface SlitMachineStagingGroupSummary {
   totalMachines: number;
   totalRacks: number;
@@ -2314,140 +1259,43 @@ export interface SlitMachineStagingCloudDoc {
   updatedAt: string;
 }
 
-/**
- * Real-time listener for Machine Staging Area (TM 1-14 / CF 1, 2, 4, 5) in Server API + Cloud Firestore
- */
 export function subscribeToSlitMachineStaging(
   onData: (docData: SlitMachineStagingCloudDoc | null) => void,
   onError?: (err: unknown) => void
 ): () => void {
   let isDisposed = false;
-  let latestUpdatedAt = "";
-  let latestDoc: SlitMachineStagingCloudDoc | null = null;
-  let apiResponded = false;
-  let firestoreResponded = false;
 
-  const handleIncomingDoc = (
-    rawDoc: SlitMachineStagingCloudDoc | null,
-    source: "api" | "firestore"
-  ) => {
-    if (isDisposed) return;
-    if (source === "api") apiResponded = true;
-    if (source === "firestore") firestoreResponded = true;
-
-    if (!rawDoc) {
-      if (latestDoc === null && apiResponded && firestoreResponded) {
-        onData(null);
-      }
-      return;
-    }
-
-    const incomingTs = rawDoc.updatedAt || "";
-    if (source === "firestore") {
-      fetch("/api/machine-staging", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...rawDoc, seedOnly: true }),
-      }).catch(() => {});
-    }
-
-    if (latestDoc && latestUpdatedAt && incomingTs && incomingTs < latestUpdatedAt) {
-      return;
-    }
-
-    latestDoc = { ...(latestDoc || {}), ...rawDoc };
-    if (incomingTs > latestUpdatedAt) {
-      latestUpdatedAt = incomingTs;
-    }
-    onData(latestDoc);
-  };
-
-  const unsubSse = cloudRealtimeEnabled
-    ? subscribeSharedSse("machine_staging_state", (payload) => {
-        handleIncomingDoc(payload as SlitMachineStagingCloudDoc, "api");
-      })
-    : () => {};
-
-  if (typeof window !== "undefined" && backendApiAvailable) {
-    fetch("/api/space-config", { cache: "no-store" })
-      .then((res) => {
-        const ct = res.headers.get("content-type") || "";
-        return res.ok && ct.includes("application/json") ? res.json() : null;
-      })
-      .then((json) => {
-        if (json?.machineStagingConfig) {
-          handleIncomingDoc(json.machineStagingConfig as SlitMachineStagingCloudDoc, "api");
-        } else {
-          handleIncomingDoc(null, "api");
-        }
-      })
-      .catch(() => {
-        apiResponded = true;
-      });
-  } else {
-    apiResponded = true;
-  }
-
-  const docRef = doc(db, SPACE_CONFIG_COLLECTION, MACHINE_STAGING_DOC_ID);
-
-  if (!cloudRealtimeEnabled) {
-    getDoc(docRef)
-      .then((snapshot) => {
+  const fetchConfig = () => {
+    d1SlitFetchConfig<SlitMachineStagingCloudDoc>(MACHINE_STAGING_DOC_ID)
+      .then((doc) => {
         if (isDisposed) return;
-        if (!snapshot.exists()) {
-          handleIncomingDoc(null, "firestore");
-          return;
-        }
-        handleIncomingDoc(snapshot.data() as SlitMachineStagingCloudDoc, "firestore");
+        onData(doc);
       })
       .catch((error) => {
         if (isDisposed) return;
-        firestoreResponded = true;
         onError?.(error);
-        handleFirestoreError(error, OperationType.GET, `${SPACE_CONFIG_COLLECTION}/${MACHINE_STAGING_DOC_ID}`);
       });
+  };
 
-    return () => {
-      isDisposed = true;
-      unsubSse();
-    };
-  }
+  fetchConfig();
 
-  const unsubFirestore = registerFirestoreListener(
-    `${SPACE_CONFIG_COLLECTION}/${MACHINE_STAGING_DOC_ID}`,
-    onSnapshot(
-      docRef,
-      (snapshot) => {
-        if (!snapshot.exists()) {
-          if (snapshot.metadata.fromCache) {
-            return;
-          }
-          handleIncomingDoc(null, "firestore");
-          return;
+  const unsubSse = cloudRealtimeEnabled
+    ? subscribeD1AdminEvent("d1_slit_configs_updated", (payload) => {
+        if (!isDisposed && (!payload?.id || payload.id === MACHINE_STAGING_DOC_ID)) {
+          fetchConfig();
         }
-        handleIncomingDoc(snapshot.data() as SlitMachineStagingCloudDoc, "firestore");
-      },
-      (error) => {
-        firestoreResponded = true;
-        onError?.(error);
-        handleFirestoreError(error, OperationType.GET, `${SPACE_CONFIG_COLLECTION}/${MACHINE_STAGING_DOC_ID}`);
-      }
-    )
-  );
+      })
+    : () => {};
 
   return () => {
     isDisposed = true;
     unsubSse();
-    unsubFirestore();
   };
 }
 
-let pendingMachineFirestorePayload: Record<string, unknown> | null = null;
-let machineFirestoreDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingMachinePayload: Record<string, unknown> | null = null;
+let machineDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-/**
- * Save or merge Machine Staging Area (TM 1-14 / CF 1, 2, 4, 5) state and summary snapshot to Server API + Cloud Firestore (Bundled)
- */
 export async function saveSlitMachineStagingToCloud(
   partial: Partial<Omit<SlitMachineStagingCloudDoc, "id" | "updatedAt">>
 ): Promise<void> {
@@ -2458,108 +1306,38 @@ export async function saveSlitMachineStagingToCloud(
     updatedAt: nowIso,
   });
 
-  if (typeof window !== "undefined" && backendApiAvailable) {
-    try {
-      const res = await fetch("/api/machine-staging", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const ct = res.headers.get("content-type") || "";
-      if (res.ok && ct.includes("application/json")) {
-        const data = await res.json();
-        if (data?.machineStagingConfig) {
-          emitSharedEvent("machine_staging_state", data.machineStagingConfig);
-        }
-      }
-    } catch {
-      // ignore when backend API is unavailable
-    }
-  }
-
-  if (isFirestoreWritePaused()) {
-    return;
-  }
-
-  pendingMachineFirestorePayload = {
-    ...(pendingMachineFirestorePayload || {}),
+  pendingMachinePayload = {
+    ...(pendingMachinePayload || {}),
     ...payload,
     updatedAt: nowIso,
   };
 
-  if (machineFirestoreDebounceTimer) {
-    clearTimeout(machineFirestoreDebounceTimer);
+  if (machineDebounceTimer) {
+    clearTimeout(machineDebounceTimer);
   }
 
-  machineFirestoreDebounceTimer = setTimeout(() => {
-    machineFirestoreDebounceTimer = null;
-    const toWrite = pendingMachineFirestorePayload;
-    pendingMachineFirestorePayload = null;
+  machineDebounceTimer = setTimeout(() => {
+    machineDebounceTimer = null;
+    const toWrite = pendingMachinePayload;
+    pendingMachinePayload = null;
     if (!toWrite) return;
 
-    runFirestoreWriteWithQuotaGuard(
-      () =>
-        setDoc(doc(db, SPACE_CONFIG_COLLECTION, MACHINE_STAGING_DOC_ID), toWrite, {
-          merge: true,
-        }),
-      OperationType.WRITE,
-      `${SPACE_CONFIG_COLLECTION}/${MACHINE_STAGING_DOC_ID}`
-    ).catch(() => {});
-  }, 1200);
+    void runSlitD1WriteWithGuard(async () => {
+      await d1SlitPutConfig(MACHINE_STAGING_DOC_ID, toWrite, { merge: true });
+    }, `${SPACE_CONFIG_COLLECTION}/${MACHINE_STAGING_DOC_ID}`);
+  }, 600);
 }
 
-/**
- * Clear all documents in Server API and slit_picklists, slit_outbound, slit_inbound, slit_sap_chunks, and slit_space_config on full reset
- */
+// ============================================================================
+// Full Reset & Legacy Compatibility Helpers
+// ============================================================================
 export async function clearAllSlitDataFromCloud(): Promise<void> {
   clearLegacySlitLocalStorage();
-
-  if (typeof window !== "undefined") {
-    try {
-      await fetch("/api/space-config", { method: "DELETE" });
-    } catch {
-      // ignore
-    }
-  }
-
-  await runFirestoreWriteWithQuotaGuard(
-    async () => {
-      const [pickSnap, outBucketSnap, inBucketSnap, outSnap, inSnap, sapSnap, spaceSnap] =
-        await Promise.all([
-          getDocs(collection(db, PICKLIST_COLLECTION)),
-          getDocs(collection(db, OUTBOUND_BUCKETS_COLLECTION)),
-          getDocs(collection(db, INBOUND_BUCKETS_COLLECTION)),
-          getDocs(collection(db, OUTBOUND_COLLECTION)),
-          getDocs(collection(db, INBOUND_COLLECTION)),
-          getDocs(collection(db, SAP_CHUNKS_COLLECTION)),
-          getDocs(collection(db, SPACE_CONFIG_COLLECTION)),
-        ]);
-
-      const allRefs = [
-        ...pickSnap.docs.map((d) => d.ref),
-        ...outBucketSnap.docs.map((d) => d.ref),
-        ...inBucketSnap.docs.map((d) => d.ref),
-        ...outSnap.docs.map((d) => d.ref),
-        ...inSnap.docs.map((d) => d.ref),
-        ...sapSnap.docs.map((d) => d.ref),
-        ...spaceSnap.docs.map((d) => d.ref),
-      ];
-
-      for (let i = 0; i < allRefs.length; i += 400) {
-        const chunk = allRefs.slice(i, i + 400);
-        const batch = writeBatch(db);
-        chunk.forEach((ref) => batch.delete(ref));
-        await batch.commit();
-      }
-    },
-    OperationType.DELETE,
-    PICKLIST_COLLECTION
-  );
+  invalidateSlitMemoryCache();
+  await deleteIdbCache(`${SLIT_IDB_PREFIX}${SAP_CHUNKS_COLLECTION}`);
+  await d1SlitClearAll();
 }
 
-/**
- * Legacy auto-migration is disabled: clears legacy localStorage keys and relies 100% on Hybrid Cloud/Server.
- */
 export async function syncLocalDataToFirestoreIfEmpty(
   _localInbound?: SlitBarcodeRecord[],
   _localOutbound?: SlitBarcodeRecord[],
@@ -2571,18 +1349,17 @@ export async function syncLocalDataToFirestoreIfEmpty(
 export function subscribeToTmtRecheck(
   callback: (data: { activeVehicles: any[]; completedReports: any[]; updatedAt: string }) => void
 ): () => void {
+  tmtRecheckListeners.add(callback);
   ensureSharedRealtimeStream();
-  const set = sseListeners.tmt_recheck_updated;
-  set.add(callback);
-  if (latestSsePayloads.tmt_recheck_updated) {
+  if (latestTmtRecheckPayload) {
     try {
-      callback(latestSsePayloads.tmt_recheck_updated);
+      callback(latestTmtRecheckPayload);
     } catch {
       // ignore
     }
   }
   return () => {
-    set.delete(callback);
+    tmtRecheckListeners.delete(callback);
   };
 }
 
@@ -2598,13 +1375,13 @@ export async function syncTmtRecheckState(
         body: JSON.stringify({ activeVehicles, completedReports }),
       });
     } catch {
-      // ignore server sync error fallback
+      // ignore
     }
   }
 }
 
 // ============================================================================
-// Weight Ticket Running Sequence Persistence (LocalStorage + Firestore)
+// Weight Ticket Running Sequence Persistence (localStorage + Cloudflare D1)
 // ============================================================================
 export const WEIGHT_TICKET_SEQ_DOC_ID = "weight_ticket_sequence";
 const WEIGHT_TICKET_SEQ_LOCAL_KEY = "tmt_weight_ticket_sequence_v1";
@@ -2650,9 +1427,10 @@ export function getLocalWeightTicketSequence(dateKey = getTodayDdMmKey()): Weigh
     if (parsed.dateKey !== dateKey) {
       return emptyState;
     }
-    const seq = typeof parsed.lastSeq === "number" && Number.isFinite(parsed.lastSeq) && parsed.lastSeq > 0
-      ? Math.floor(parsed.lastSeq)
-      : 0;
+    const seq =
+      typeof parsed.lastSeq === "number" && Number.isFinite(parsed.lastSeq) && parsed.lastSeq > 0
+        ? Math.floor(parsed.lastSeq)
+        : 0;
     return {
       id: WEIGHT_TICKET_SEQ_DOC_ID,
       dateKey,
@@ -2670,34 +1448,35 @@ function writeLocalWeightTicketSequence(state: WeightTicketSequenceState): void 
   try {
     localStorage.setItem(WEIGHT_TICKET_SEQ_LOCAL_KEY, JSON.stringify(state));
   } catch {
-    // ignore storage quota errors
+    // ignore
   }
 }
 
 export async function loadWeightTicketSequence(dateKey = getTodayDdMmKey()): Promise<WeightTicketSequenceState> {
   const local = getLocalWeightTicketSequence(dateKey);
   try {
-    const snap = await getDoc(doc(db, SPACE_CONFIG_COLLECTION, WEIGHT_TICKET_SEQ_DOC_ID));
-    if (snap.exists()) {
-      const data = snap.data() as Partial<WeightTicketSequenceState>;
-      if (data.dateKey === dateKey) {
-        const cloudSeq = typeof data.lastSeq === "number" && Number.isFinite(data.lastSeq) && data.lastSeq > 0
+    const data = await d1SlitFetchConfig<Partial<WeightTicketSequenceState>>(WEIGHT_TICKET_SEQ_DOC_ID);
+    if (data && data.dateKey === dateKey) {
+      const cloudSeq =
+        typeof data.lastSeq === "number" && Number.isFinite(data.lastSeq) && data.lastSeq > 0
           ? Math.floor(data.lastSeq)
           : 0;
-        const mergedSeq = Math.max(local.lastSeq, cloudSeq);
-        const mergedState: WeightTicketSequenceState = {
-          id: WEIGHT_TICKET_SEQ_DOC_ID,
-          dateKey,
-          lastSeq: mergedSeq,
-          lastTicketNo: cloudSeq >= local.lastSeq ? String(data.lastTicketNo || local.lastTicketNo) : local.lastTicketNo,
-          updatedAt: String(data.updatedAt || local.updatedAt || ""),
-        };
-        writeLocalWeightTicketSequence(mergedState);
-        return mergedState;
-      }
+      const mergedSeq = Math.max(local.lastSeq, cloudSeq);
+      const mergedState: WeightTicketSequenceState = {
+        id: WEIGHT_TICKET_SEQ_DOC_ID,
+        dateKey,
+        lastSeq: mergedSeq,
+        lastTicketNo:
+          cloudSeq >= local.lastSeq
+            ? String(data.lastTicketNo || local.lastTicketNo)
+            : local.lastTicketNo,
+        updatedAt: String(data.updatedAt || local.updatedAt || ""),
+      };
+      writeLocalWeightTicketSequence(mergedState);
+      return mergedState;
     }
   } catch {
-    // fallback silently to local state if offline or quota-limited
+    // fallback silently to local state if offline
   }
   return local;
 }
@@ -2720,16 +1499,13 @@ export async function saveWeightTicketSequence(
 
   writeLocalWeightTicketSequence(state);
 
-  if (!isFirestoreWritePaused()) {
-    await runFirestoreWriteWithQuotaGuard(
-      () =>
-        setDoc(doc(db, SPACE_CONFIG_COLLECTION, WEIGHT_TICKET_SEQ_DOC_ID), state, {
-          merge: true,
-        }),
-      OperationType.WRITE,
-      `${SPACE_CONFIG_COLLECTION}/${WEIGHT_TICKET_SEQ_DOC_ID}`
+  await runSlitD1WriteWithGuard(async () => {
+    await d1SlitPutConfig(
+      WEIGHT_TICKET_SEQ_DOC_ID,
+      state as unknown as Record<string, unknown>,
+      { merge: true }
     );
-  }
+  }, `${SPACE_CONFIG_COLLECTION}/${WEIGHT_TICKET_SEQ_DOC_ID}`);
 
   return state;
 }

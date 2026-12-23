@@ -4,6 +4,9 @@ import fs from "fs";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import { createD1AdminRouter } from "./server/d1AdminRoutes.ts";
+import { createD1RmRouter } from "./server/d1RmRoutes.ts";
+import { createD1CoilRouter } from "./server/d1CoilRoutes.ts";
+import { createD1SlitRouter } from "./server/d1SlitRoutes.ts";
 
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = path.join(process.cwd(), ".data");
@@ -156,7 +159,10 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: "25mb" }));
 
-  // Cloudflare D1 API routes for Admin & Workforce (never touches Firebase Firestore)
+  // Cloudflare D1 API routes (never touches Firebase Firestore)
+  app.use("/api/d1/rm", createD1RmRouter({ broadcastSse: broadcastSseEvent }));
+  app.use("/api/d1/coil", createD1CoilRouter({ broadcastSse: broadcastSseEvent }));
+  app.use("/api/d1/slit", createD1SlitRouter({ broadcastSse: broadcastSseEvent }));
   app.use("/api/d1", createD1AdminRouter({ broadcastSse: broadcastSseEvent }));
 
   // Get current warehouse space & machine staging state

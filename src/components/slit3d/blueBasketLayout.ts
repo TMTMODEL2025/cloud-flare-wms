@@ -1,9 +1,6 @@
-import { doc, getDoc, onSnapshot, setDoc } from "firebase/firestore";
-import { dbSlit as db } from "../../services/firebase";
-import {
-  SPACE_CONFIG_COLLECTION,
-  getCloudRealtimeEnabled,
-} from "../../services/slitDataService";
+import { subscribeD1AdminEvent } from "../../services/d1AdminClient";
+import { d1SlitFetchConfig, d1SlitPutConfig } from "../../services/d1SlitClient";
+import { getCloudRealtimeEnabled } from "../../services/slitDataService";
 import type { SapMasterItem, SlitBarcodeRecord } from "../SlitFilmManagement";
 import {
   OVERFLOW_DEFAULT_FRONT_CLEARANCE_X,
@@ -1106,7 +1103,6 @@ export function loadCachedBlueBasketConfig(): BlueBasketWarehouseConfig {
 export function subscribeBlueBasketConfig(
   onData: (config: BlueBasketWarehouseConfig) => void
 ): () => void {
-  const docRef = doc(db, SPACE_CONFIG_COLLECTION, BLUE_BASKET_3D_DOC_ID);
   let disposed = false;
 
   const applyConfig = (raw: unknown) => {
@@ -1122,40 +1118,31 @@ export function subscribeBlueBasketConfig(
     onData(normalized);
   };
 
-  if (!getCloudRealtimeEnabled()) {
-    getDoc(docRef)
-      .then((snap) => {
-        if (snap.exists()) {
-          applyConfig(snap.data());
+  const fetchConfig = () => {
+    d1SlitFetchConfig<BlueBasketWarehouseConfig>(BLUE_BASKET_3D_DOC_ID)
+      .then((data) => {
+        if (data) {
+          applyConfig(data);
         }
       })
       .catch(() => {
         // fallback to cached config
       });
-    return () => {
-      disposed = true;
-    };
-  }
+  };
 
-  const unsub = onSnapshot(
-    docRef,
-    (snap) => {
-      if (snap.exists()) {
-        applyConfig(snap.data());
-      }
-    },
-    () => {
-      // ignore network error; local cache remains active
-    }
-  );
+  fetchConfig();
+
+  const unsubSse = getCloudRealtimeEnabled()
+    ? subscribeD1AdminEvent("d1_slit_configs_updated", (payload) => {
+        if (!payload?.id || payload.id === BLUE_BASKET_3D_DOC_ID) {
+          fetchConfig();
+        }
+      })
+    : () => {};
 
   return () => {
     disposed = true;
-    try {
-      unsub();
-    } catch {
-      // ignore
-    }
+    unsubSse();
   };
 }
 
@@ -1177,12 +1164,12 @@ export async function saveBlueBasketConfigToCloud(
   }
 
   try {
-    await setDoc(
-      doc(db, SPACE_CONFIG_COLLECTION, BLUE_BASKET_3D_DOC_ID),
-      payload,
+    await d1SlitPutConfig(
+      BLUE_BASKET_3D_DOC_ID,
+      payload as unknown as Record<string, unknown>,
       { merge: true }
     );
   } catch (err) {
-    console.warn("Could not save blue basket 3D layout to Firestore:", err);
+    console.warn("Could not save blue basket 3D layout to Cloudflare D1:", err);
   }
 }

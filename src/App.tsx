@@ -56,11 +56,6 @@ import { LoginGateModal } from "./components/LoginGateModal";
 import { AccessDeniedView } from "./components/AccessDeniedView";
 import { RbacActionScope } from "./components/RbacActionScope";
 import {
-  MaterialHandlingLockGate,
-  loadMaterialHandlingUnlockedState,
-  saveMaterialHandlingUnlockedState,
-} from "./components/MaterialHandlingLockGate";
-import {
   getPermittedSubTabsForModule,
   getRbacMenuMeta,
   resolveSubMenuIdFromNavigation,
@@ -69,50 +64,8 @@ import {
 import { lazyWithRetry } from "./utils/lazyWithRetry";
 
 // Lazy-loaded feature modules (loaded on demand per menu with automatic retry on transient network/chunk errors)
-const VehicleManagement = lazyWithRetry(() =>
-  import("./components/VehicleManagement").then((m) => ({ default: m.VehicleManagement }))
-);
-const EmployeeManagement = lazyWithRetry(() =>
-  import("./components/EmployeeManagement").then((m) => ({ default: m.EmployeeManagement }))
-);
 const AdminWorkforcePortal = lazyWithRetry(() =>
   import("./components/AdminWorkforcePortal").then((m) => ({ default: m.AdminWorkforcePortal }))
-);
-const TransportOperations = lazyWithRetry(() =>
-  import("./components/TransportOperations").then((m) => ({ default: m.TransportOperations }))
-);
-const TransportStatisticsView = lazyWithRetry(() =>
-  import("./components/TransportStatisticsView").then((m) => ({ default: m.TransportStatisticsView }))
-);
-const MaterialHandlingReportView = lazyWithRetry(() =>
-  import("./components/MaterialHandlingReportView").then((m) => ({ default: m.MaterialHandlingReportView }))
-);
-const VehiclePerformanceView = lazyWithRetry(() =>
-  import("./components/VehiclePerformanceView").then((m) => ({ default: m.VehiclePerformanceView }))
-);
-const DeliveryPointsManagement = lazyWithRetry(() =>
-  import("./components/DeliveryPointsManagement").then((m) => ({ default: m.DeliveryPointsManagement }))
-);
-const FixFlushManagement = lazyWithRetry(() =>
-  import("./components/FixFlushManagement").then((m) => ({ default: m.FixFlushManagement }))
-);
-const PmScheduleManagement = lazyWithRetry(() =>
-  import("./components/PmScheduleManagement").then((m) => ({ default: m.PmScheduleManagement }))
-);
-const TireStockManagement = lazyWithRetry(() =>
-  import("./components/TireStockManagement").then((m) => ({ default: m.TireStockManagement }))
-);
-const FuelManagement = lazyWithRetry(() =>
-  import("./components/FuelManagement").then((m) => ({ default: m.FuelManagement }))
-);
-const EvChargingManagement = lazyWithRetry(() =>
-  import("./components/EvChargingManagement").then((m) => ({ default: m.EvChargingManagement }))
-);
-const PreStartInspection = lazyWithRetry(() =>
-  import("./components/PreStartInspection").then((m) => ({ default: m.PreStartInspection }))
-);
-const DailyDutyAssignmentPanel = lazyWithRetry(() =>
-  import("./components/DailyDutyAssignmentPanel").then((m) => ({ default: m.DailyDutyAssignmentPanel }))
 );
 const SlitFilmManagement = lazyWithRetry(() =>
   import("./components/SlitFilmManagement").then((m) => ({ default: m.SlitFilmManagement }))
@@ -133,16 +86,11 @@ import {
   RmModeTab,
   RmStockRecord,
 } from "./services/rmDataService";
-import { unsubscribeAllForkliftFirestoreListeners } from "./services/forkliftDataService";
 import { unsubscribeAllFirestoreListeners as unsubscribeAllSlitFirestoreListeners } from "./services/slitDataService";
 import {
   fetchWmsEmployeesOnce,
   subscribeToWmsEmployees,
   syncEmployeeRosterDiffToCloud,
-  subscribeToWmsVehicles,
-  syncVehicleFleetDiffToCloud,
-  subscribeToWmsVehicleAssignments,
-  syncVehicleAssignmentsDiffToCloud,
   loadCachedWmsActivityLogs,
   subscribeToWmsActivityLogs,
   WmsEmployeeSyncStatus,
@@ -153,13 +101,11 @@ import {
   loadStoredAssignments,
   saveStoredAssignments,
   loadStoredVehicles,
-  saveStoredVehicles,
   loadStoredEmployees,
   saveStoredEmployees,
   isDriverRole,
 } from "./data/officerData";
 import { Employee, Vehicle, VehicleAssignment, WmsActivityLogRecord } from "./types/officer";
-import { isForkliftVehicle } from "./utils/vehicleHelpers";
 import { LanguageProvider, useLanguage, Translations } from "./contexts/LanguageContext";
 import { APP_VERSION, APP_BUILD_LABEL, APP_UPDATED_DATE } from "./config/version";
 
@@ -197,43 +143,6 @@ interface TransactionItem {
   recordedBy?: string;
 }
 
-const MATERIAL_HANDLING_MENU_IDS = new Set([
-  "transport",
-  "transport-stats",
-  "mh-report",
-  "vehicle-performance",
-  "manpower-planning",
-  "delivery-points",
-  "fix-flush",
-  "pm-schedule",
-  "tire-stock",
-  "pre-start",
-  "vehicles",
-  "employees",
-  "fuel",
-  "ev-charging",
-]);
-
-const isMaterialHandlingMenuId = (menuId: string): boolean =>
-  MATERIAL_HANDLING_MENU_IDS.has(menuId);
-
-const getMaterialHandlingSubmenu = (t: (key: keyof Translations) => string) => [
-  { id: "transport", label: t("transportOperation"), icon: Activity },
-  { id: "transport-stats", label: t("transportStats"), icon: BarChart3 },
-  { id: "mh-report", label: t("mhReport"), icon: FileSpreadsheet },
-  { id: "vehicle-performance", label: t("vehiclePerformance"), icon: Gauge },
-  { id: "manpower-planning", label: t("manpowerPlanning"), icon: Users },
-  { id: "delivery-points", label: t("deliveryPoints"), icon: MapPin },
-  { id: "fix-flush", label: t("fixFlushStatus"), icon: Wrench },
-  { id: "pm-schedule", label: t("pmSchedule"), icon: CalendarClock },
-  { id: "tire-stock", label: t("tireStockManagement"), icon: Disc },
-  { id: "pre-start", label: t("preStartInspection"), icon: ShieldCheck },
-  { id: "vehicles", label: t("vehicleManagement"), icon: Truck },
-  { id: "employees", label: t("employeeManagement"), icon: UserCheck },
-  { id: "fuel", label: t("fuelManagement"), icon: Fuel },
-  { id: "ev-charging", label: t("evCharging"), icon: BatteryCharging },
-];
-
 const getWarehouseInventoryItems = (t: (key: keyof Translations) => string) => [
   { id: "slit", label: t("slitFilm"), icon: Layers },
   { id: "rm", label: t("rmSteelSheet"), icon: Sheet },
@@ -266,90 +175,6 @@ const STATUS_LABELS: Record<string, { th: string; en: string }> = {
 
 function getModuleInfo(t: (key: keyof Translations) => string): Record<string, ModuleConfig> {
   return {
-    transport: {
-      title: t("transportOperation"),
-      subtitle: "",
-      columns: [],
-    },
-    "transport-stats": {
-      title: t("transportStats"),
-      subtitle: t("transportStatsSubtitle"),
-      columns: [],
-    },
-    "mh-report": {
-      title: t("mhReport"),
-      subtitle: t("mhReportSubtitle"),
-      columns: [],
-    },
-    "vehicle-performance": {
-      title: t("vehiclePerformance"),
-      subtitle: t("vehiclePerformanceSubtitle"),
-      columns: [],
-    },
-    "manpower-planning": {
-      title: t("manpowerPlanning"),
-      subtitle: t("manpowerPlanningSubtitle"),
-      columns: [],
-    },
-    "delivery-points": {
-      title: t("deliveryPoints"),
-      subtitle: t("deliveryPointsSubtitle"),
-      columns: [],
-    },
-    "fix-flush": {
-      title: t("fixFlushStatus"),
-      subtitle: t("fixFlushSubtitle"),
-      columns: [
-        { key: "code", label: t("colFleetId") },
-        { key: "name", label: t("colMaintenanceAction") },
-        { key: "location", label: t("colWorkshopBay") },
-        { key: "qty", label: t("colOperatingHours") },
-        { key: "unit", label: t("colUnit") },
-        { key: "status", label: t("colStatus") },
-      ],
-    },
-    "pm-schedule": {
-      title: t("pmSchedule"),
-      subtitle: t("pmScheduleSubtitle"),
-      columns: [],
-    },
-    "tire-stock": {
-      title: t("tireStockManagement"),
-      subtitle: t("tireStockSubtitle"),
-      columns: [],
-    },
-    "pre-start": {
-      title: t("preStartInspection"),
-      subtitle: t("preStartSubtitle"),
-      columns: [],
-    },
-    vehicles: {
-      title: t("vehicleManagement"),
-      subtitle: t("vehiclesSubtitle"),
-      columns: [],
-    },
-    employees: {
-      title: t("employeeManagement"),
-      subtitle: t("employeesSubtitle"),
-      columns: [],
-    },
-    fuel: {
-      title: t("fuelManagement"),
-      subtitle: t("fuelSubtitle"),
-      columns: [
-        { key: "code", label: t("colVehicleId") },
-        { key: "name", label: t("colVehicleDesc") },
-        { key: "location", label: t("colDispenserStation") },
-        { key: "qty", label: t("colFuelStockUsage") },
-        { key: "unit", label: t("colUnit") },
-        { key: "status", label: t("colStatus") },
-      ],
-    },
-    "ev-charging": {
-      title: t("evCharging"),
-      subtitle: t("evChargingSubtitle"),
-      columns: [],
-    },
     slit: {
       title: t("slitFilm"),
       subtitle: t("slitSubtitle"),
@@ -403,7 +228,6 @@ function getModuleInfo(t: (key: keyof Translations) => string): Record<string, M
 
 const SIDEBAR_IMAGES: Record<string, string> = {
   dashboard: "/assets/sidebar/bg_overview.png",
-  materialHandling: "/assets/sidebar/bg_forklift.png",
   slit: "/assets/aistudio/header_banner_clean.png",
   rm: "/assets/sidebar/bg_sheet.png",
   coil: "/assets/sidebar/bg_coil.png",
@@ -647,7 +471,7 @@ function DataTable({
 function DashboardView({
   inventory,
   transactions,
-  vehicles = [],
+  vehicles: _vehicles = [],
   employeeRoster = [],
   officerAssignments: _officerAssignments = [],
   canNavigate,
@@ -808,42 +632,7 @@ function DashboardView({
     };
   }, [inventory]);
 
-  // 4. Material Handling (Fleet Status) Calculations
-  const {
-    totalFleetCount,
-    readyFleetCount,
-    maintenanceVehicles,
-    fleetReadyPercent,
-    displayForklifts,
-  } = useMemo(() => {
-    const totalCount = vehicles.length;
-    let readyCount = 0;
-    const maintList: Vehicle[] = [];
-    const forkliftList: Vehicle[] = [];
-
-    for (let i = 0; i < vehicles.length; i++) {
-      const v = vehicles[i];
-      if (v.operationalStatus === "Available" || v.status === "Available") {
-        readyCount++;
-      }
-      if (v.operationalStatus === "Maintenance" || v.status === "Maintenance") {
-        maintList.push(v);
-      }
-      if (isForkliftVehicle(v)) {
-        forkliftList.push(v);
-      }
-    }
-
-    return {
-      totalFleetCount: totalCount,
-      readyFleetCount: readyCount,
-      maintenanceVehicles: maintList,
-      fleetReadyPercent: totalCount > 0 ? Math.round((readyCount / totalCount) * 100) : 0,
-      displayForklifts: forkliftList.length > 0 ? forkliftList : vehicles.slice(0, 3),
-    };
-  }, [vehicles]);
-
-  // 5. Admin & Workforce Calculations
+  // 4. Admin & Workforce Calculations
   const {
     totalStaff,
     activeStaffCount,
@@ -1155,115 +944,16 @@ function DashboardView({
         </div>
       </div>
 
-      {/* 2. หมวดยานพาหนะและกำลังพล (Fleet & Workforce Operations) - 2 คอลัมน์/การ์ด */}
+      {/* 2. หมวดงานบริหารและกำลังพล (Workforce Operations) */}
       <div className="overview-category-header">
         <div className="overview-category-title">
-          <Truck size={15} style={{ color: "#0d9488" }} />
-          <span>{translations.categoryFleetWorkforce}</span>
+          <Users size={15} style={{ color: "#7c3aed" }} />
+          <span>{translations.cardAdminWorkforceTitle}</span>
         </div>
       </div>
 
-      <div className="overview-2col-grid">
-        {/* Card 4: Material Handling (สถานะและความพร้อมของรถ) */}
-        <div className="overview-card" style={{ borderTop: "3px solid #2563eb" }}>
-          <div className="overview-card-header">
-            <div className="overview-card-title">
-              <Truck size={15} style={{ color: "#2563eb" }} />
-              <span>{translations.cardMaterialHandlingTitle}</span>
-            </div>
-            <span className="overview-card-badge" style={{ background: "#dbeafe", color: "#1d4ed8" }}>
-              Fleet Hub
-            </span>
-          </div>
-
-          <div className="overview-card-body">
-            {totalFleetCount === 0 ? (
-              <div className="empty" style={{ padding: "16px 0" }}>{translations.noMatchingRecords}</div>
-            ) : (
-              <>
-                <div className="overview-metrics-row">
-                  <div className="overview-metric-item">
-                    <span className="overview-metric-label">{translations.fleetReadyRateLabel}</span>
-                    <span className="overview-metric-val" style={{ color: "#2563eb" }}>
-                      {fleetReadyPercent}%
-                    </span>
-                  </div>
-                  <div className="overview-metric-item">
-                    <span className="overview-metric-label">ความพร้อมใช้งาน (Ready / Total)</span>
-                    <span className="overview-metric-val">
-                      {readyFleetCount} / {totalFleetCount}
-                      <span style={{ fontSize: 11, fontWeight: 600, color: "#64748b", marginLeft: 4 }}>คัน</span>
-                    </span>
-                  </div>
-                </div>
-
-                <div className="overview-status-row overview-prestart-box">
-                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <ShieldCheck size={14} style={{ color: "#16a34a" }} />
-                    <strong>{translations.dailyPrestartResultLabel}:</strong>
-                  </span>
-                  <span style={{ fontWeight: 700 }}>
-                    พร้อมใช้งาน {readyFleetCount} คัน {maintenanceVehicles.length > 0 && `(ซ่อมบำรุง ${maintenanceVehicles.length} คัน)`}
-                  </span>
-                </div>
-
-                <div>
-                  <div className="overview-section-label">
-                    {translations.individualForkliftStatusLabel}
-                  </div>
-                  <div className="overview-status-chips-list">
-                    {displayForklifts.map((veh) => {
-                      const isAvail = veh.operationalStatus === "Available" || veh.status === "Available";
-                      const isMaint = veh.operationalStatus === "Maintenance" || veh.status === "Maintenance";
-                      const isInUse = veh.operationalStatus === "In Use";
-                      return (
-                        <div key={veh.id || veh.vehicleId} className="overview-vehicle-chip">
-                          <span className="overview-vehicle-name">
-                            {veh.vehicleId || veh.number} · <span className="overview-vehicle-desc">{veh.description || veh.type}</span>
-                          </span>
-                          {isAvail && (
-                            <span className="overview-chip-badge avail">
-                              <span style={{ width: 6, height: 6, borderRadius: "50%", background: "currentColor" }} />
-                              พร้อมใช้งาน
-                            </span>
-                          )}
-                          {isMaint && (
-                            <span className="overview-chip-badge maint">
-                              <span style={{ width: 6, height: 6, borderRadius: "50%", background: "currentColor" }} />
-                              แจ้งซ่อม/ไฮดรอลิก
-                            </span>
-                          )}
-                          {isInUse && (
-                            <span className="overview-chip-badge inuse">
-                              <span style={{ width: 6, height: 6, borderRadius: "50%", background: "currentColor" }} />
-                              อยู่ระหว่างใช้งาน
-                            </span>
-                          )}
-                          {!isAvail && !isMaint && !isInUse && (
-                            <span className="overview-chip-badge" style={{ color: "#64748b" }}>
-                              {veh.operationalStatus || veh.status}
-                            </span>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
-
-          {(!canNavigate || canNavigate("vehicles")) && (
-            <div className="overview-card-footer">
-              <button className="overview-jump-btn" onClick={() => onNavigate("vehicles")}>
-                <span>{translations.viewModuleDetail}</span>
-                <ArrowRight size={13} />
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Card 5: Admin & Workforce (สถิติการมาทำงาน) */}
+      <div className="overview-1col-grid">
+        {/* Admin & Workforce (สถิติการมาทำงาน) */}
         <div className="overview-card" style={{ borderTop: "3px solid #7c3aed" }}>
           <div className="overview-card-header">
             <div className="overview-card-title">
@@ -1335,11 +1025,11 @@ function DashboardView({
             )}
           </div>
 
-          {(!canNavigate || canNavigate("employees") || canNavigate("admin")) && (
+          {(!canNavigate || canNavigate("admin")) && (
             <div className="overview-card-footer">
               <button
                 className="overview-jump-btn"
-                onClick={() => onNavigate(canNavigate?.("admin") ? "admin" : "employees")}
+                onClick={() => onNavigate("admin")}
               >
                 <span>{translations.viewModuleDetail}</span>
                 <ArrowRight size={13} />
@@ -1422,61 +1112,6 @@ function ModulePage({
 
   return (
     <>
-      {(module === "material" || module === "fuel") && onNavigate && (
-        <div
-          className="panel"
-          style={{
-            padding: "12px 18px",
-            marginBottom: 16,
-            background: "#edf7fb",
-            borderColor: "#c2e2f0",
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 10,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <ClipboardCheck size={20} color="#087eaf" />
-            <div>
-              <div style={{ fontSize: 13, fontWeight: 700, color: "#1e3648" }}>
-                {translations.dailyAssignmentTitle}
-              </div>
-              <div style={{ fontSize: 11, color: "#526875" }}>
-                {translations.dailyAssignmentDesc}
-              </div>
-            </div>
-          </div>
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <button
-              className="button secondary"
-              onClick={() => onNavigate("employees")}
-              style={{ padding: "7px 12px", fontSize: 11, background: "#ffffff" }}
-            >
-              <UserCheck size={13} color="#087eaf" />
-              {translations.employeeRosterBtn}
-            </button>
-            <button
-              className="button secondary"
-              onClick={() => onNavigate("vehicles")}
-              style={{ padding: "7px 12px", fontSize: 11, background: "#ffffff" }}
-            >
-              <Truck size={13} color="#087eaf" />
-              {translations.fleetVehiclesBtn}
-            </button>
-            <button
-              className="button"
-              onClick={() => onNavigate("assignment")}
-              style={{ padding: "7px 14px", fontSize: 11 }}
-            >
-              <ClipboardCheck size={13} />
-              {translations.dailyAssignmentBtn}
-            </button>
-          </div>
-        </div>
-      )}
-
       <div className="kpi-grid">
         <KpiCard
           label={translations.kpiTotalRecords}
@@ -1900,15 +1535,6 @@ function WmsApp({
   const toggleTheme = () => {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   };
-  const [materialHandlingExpanded, setMaterialHandlingExpanded] = useState<boolean>(false);
-  const [isMhUnlocked, setIsMhUnlocked] = useState<boolean>(() =>
-    loadMaterialHandlingUnlockedState()
-  );
-  const [mhLockPromptTarget, setMhLockPromptTarget] = useState<{
-    menuId: string;
-    label?: string;
-    expandSidebarGroup?: boolean;
-  } | null>(null);
   const [warehouseInventoryExpanded, setWarehouseInventoryExpanded] = useState<boolean>(false);
   const [slitMenuExpanded, setSlitMenuExpanded] = useState<boolean>(false);
   const [coilMenuExpanded, setCoilMenuExpanded] = useState<boolean>(false);
@@ -2001,17 +1627,9 @@ function WmsApp({
 
   const navigateToMenuSafely = (
     targetMenuId: string,
-    options?: { label?: string; expandSidebarGroup?: boolean; closeMobileSidebar?: boolean }
+    options?: { label?: string; closeMobileSidebar?: boolean }
   ) => {
     setExplicitRouteAttempt(false);
-    if (isMaterialHandlingMenuId(targetMenuId) && !isMhUnlocked) {
-      setMhLockPromptTarget({
-        menuId: targetMenuId,
-        label: options?.label,
-        expandSidebarGroup: options?.expandSidebarGroup,
-      });
-      return;
-    }
     if (
       targetMenuId === "slit" ||
       targetMenuId === "coil" ||
@@ -2022,9 +1640,6 @@ function WmsApp({
     } else {
       setActive(targetMenuId);
       setSelectedRecord(null);
-    }
-    if (options?.expandSidebarGroup) {
-      setMaterialHandlingExpanded(true);
     }
     if (
       options?.closeMobileSidebar &&
@@ -2117,7 +1732,7 @@ function WmsApp({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentUser, isCurrentViewPermitted, explicitRouteAttempt, firstPermittedDest]);
 
-  // Strict Read-Quota Guard: immediately unsubscribe all Slit, Coil, RM & Forklift Firestore listeners when leaving or unauthorized
+  // Strict Read-Quota Guard: immediately unsubscribe all Slit, Coil & RM Firestore listeners when leaving or unauthorized
   useEffect(() => {
     if (!currentUser || !isCurrentViewPermitted || active !== "slit") {
       unsubscribeAllSlitFirestoreListeners();
@@ -2128,10 +1743,7 @@ function WmsApp({
     if (!currentUser || !isCurrentViewPermitted || active !== "rm") {
       unsubscribeAllRmFirestoreListeners();
     }
-    if (!currentUser || !isCurrentViewPermitted || !isMaterialHandlingMenuId(active) || !isMhUnlocked) {
-      unsubscribeAllForkliftFirestoreListeners();
-    }
-  }, [currentUser, isCurrentViewPermitted, active, isMhUnlocked]);
+  }, [currentUser, isCurrentViewPermitted, active]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -2146,7 +1758,7 @@ function WmsApp({
       return () => mql.removeEventListener("change", handleMediaChange);
     }
   }, []);
-  const [vehicles, setVehicles] = useState<Vehicle[]>(() => loadStoredVehicles());
+  const [vehicles] = useState<Vehicle[]>(() => loadStoredVehicles());
   const [officerAssignments, setOfficerAssignments] = useState<VehicleAssignment[]>(() =>
     loadStoredAssignments()
   );
@@ -2168,44 +1780,6 @@ function WmsApp({
     });
   }, [canLoadOverviewLogs]);
 
-  // Quota-Gated Fleet Data: ONLY subscribe when user has permission & is on Dashboard, Admin Workforce, or unlocked MH page
-  const needsFleetCloudData =
-    Boolean(currentUser) &&
-    isCurrentViewPermitted &&
-    ((active === "dashboard" && canAccessSubMenu("overview.dashboard")) ||
-      (active === "admin" && adminTab === "workforce" && canAccessSubMenu("admin.workforce")) ||
-      (isMaterialHandlingMenuId(active) && isMhUnlocked));
-
-  useEffect(() => {
-    if (!needsFleetCloudData) return;
-    const unsubVehicles = subscribeToWmsVehicles((cloudVehicles) => {
-      setVehicles(cloudVehicles);
-    });
-    const unsubAssignments = subscribeToWmsVehicleAssignments((cloudAssignments) => {
-      setOfficerAssignments(cloudAssignments);
-    });
-    return () => {
-      unsubVehicles();
-      unsubAssignments();
-    };
-  }, [needsFleetCloudData]);
-
-  const isMaterialHandlingActive = [
-    "transport",
-    "transport-stats",
-    "mh-report",
-    "vehicle-performance",
-    "manpower-planning",
-    "delivery-points",
-    "fix-flush",
-    "pm-schedule",
-    "tire-stock",
-    "pre-start",
-    "vehicles",
-    "employees",
-    "fuel",
-    "ev-charging",
-  ].includes(active);
   const isWarehouseInventoryActive = ["slit", "rm", "coil"].includes(active);
   const [inventory, setInventory] = useState<RecordItem[]>(INITIAL_INVENTORY);
   const [fleet, setFleet] = useState<RecordItem[]>(INITIAL_FLEET);
@@ -2215,18 +1789,9 @@ function WmsApp({
   const [selectedRecord, setSelectedRecord] = useState<RecordItem | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
-  const handleUpdateVehicles = (updated: Vehicle[]) => {
-    setVehicles((prev) => {
-      saveStoredVehicles(updated);
-      void syncVehicleFleetDiffToCloud(prev, updated);
-      return updated;
-    });
-  };
-
   const handleUpdateOfficerAssignments = (updated: VehicleAssignment[]) => {
-    setOfficerAssignments((prev) => {
+    setOfficerAssignments(() => {
       saveStoredAssignments(updated);
-      void syncVehicleAssignmentsDiffToCloud(prev, updated);
       return updated;
     });
   };
@@ -2307,10 +1872,6 @@ function WmsApp({
 
   const moduleInfoMap = useMemo(() => getModuleInfo(t), [t]);
   const activeInfo = moduleInfoMap[active];
-  const materialHandlingSubmenu = useMemo(
-    () => getMaterialHandlingSubmenu(t).filter((item) => canAccessMenu(item.id)),
-    [t, canAccessMenu]
-  );
   const warehouseInventoryItems = useMemo(
     () => getWarehouseInventoryItems(t).filter((item) => canAccessMenu(item.id)),
     [t, canAccessMenu]
@@ -2483,41 +2044,6 @@ function WmsApp({
       }));
     }
 
-    if (isMaterialHandlingActive && isMhUnlocked && materialHandlingSubmenu.length > 0) {
-      const mhShortLabels: Record<string, { th: string; en: string; activeClass: string }> = {
-        transport: { th: "ขนย้าย", en: "Ops", activeClass: C_SKY },
-        "transport-stats": { th: "สถิติ", en: "Stats", activeClass: C_BLUE },
-        "mh-report": { th: "รายงาน", en: "Report", activeClass: C_INDIGO },
-        "vehicle-performance": { th: "สมรรถนะ", en: "Perf.", activeClass: C_EMERALD },
-        "manpower-planning": { th: "กำลังพล", en: "Manpower", activeClass: C_PURPLE },
-        "delivery-points": { th: "จุดส่ง", en: "Points", activeClass: C_ORANGE },
-        "fix-flush": { th: "แจ้งซ่อม", en: "Fix/Flush", activeClass: C_AMBER },
-        "pm-schedule": { th: "แผน PM", en: "PM", activeClass: C_TEAL },
-        "tire-stock": { th: "สต๊อกยาง", en: "Tires", activeClass: C_CYAN },
-        "pre-start": { th: "ตรวจก่อนใช้", en: "Pre-Start", activeClass: C_EMERALD },
-        vehicles: { th: "รถยก/รถ", en: "Vehicles", activeClass: C_BLUE },
-        employees: { th: "พนักงาน", en: "Staff", activeClass: C_INDIGO },
-        fuel: { th: "เชื้อเพลิง", en: "Fuel", activeClass: C_AMBER },
-        "ev-charging": { th: "ชาร์จ EV", en: "EV", activeClass: C_EMERALD },
-      };
-      return materialHandlingSubmenu.map((item) => {
-        const meta = mhShortLabels[item.id];
-        return {
-          key: `mh-${item.id}`,
-          label: meta ? (isTh ? meta.th : meta.en) : item.label,
-          icon: item.icon,
-          activeClass: meta?.activeClass || C_SKY,
-          isActive: active === item.id,
-          onSelect: () => {
-            navigateToMenuSafely(item.id, {
-              label: item.label,
-              closeMobileSidebar: true,
-            });
-          },
-        };
-      });
-    }
-
     return [];
   }, [
     active,
@@ -2525,10 +2051,7 @@ function WmsApp({
     canAccessMenu,
     canAccessSubMenu,
     coilMode,
-    isMaterialHandlingActive,
-    isMhUnlocked,
     language,
-    materialHandlingSubmenu,
     rmMode,
     slitMode,
   ]);
@@ -2744,36 +2267,7 @@ function WmsApp({
                       </>
                     )}
 
-                    {/* 2. Material Handling Items (Icons only) */}
-                    {materialHandlingSubmenu.map((item) => {
-                      const Icon = item.icon;
-                      const isActive = active === item.id;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          className={`nav-card-btn ${isActive ? "active" : ""}`}
-                          onClick={() => {
-                            navigateToMenuSafely(item.id, { label: item.label });
-                          }}
-                          title={
-                            isMhUnlocked
-                              ? item.label
-                              : `${item.label} (${language === "en" ? "Locked" : "ต้องใส่รหัสผ่าน"})`
-                          }
-                        >
-                          <span className="nav-icon">
-                            {isMhUnlocked ? <Icon size={15} /> : <Lock size={14} />}
-                          </span>
-                        </button>
-                      );
-                    })}
-
-                    {materialHandlingSubmenu.length > 0 && warehouseInventoryItems.length > 0 && (
-                      <div className="sidebar-divider" />
-                    )}
-
-                    {/* 3. Warehouse Inventory Items (Icons only) */}
+                    {/* 2. Warehouse Inventory Items (Icons only) */}
                     {warehouseInventoryItems.map((item) => {
                       const Icon = item.icon;
                       const isActive = active === item.id;
@@ -2807,7 +2301,7 @@ function WmsApp({
                       );
                     })}
 
-                    {(warehouseInventoryItems.length > 0 || materialHandlingSubmenu.length > 0) &&
+                    {warehouseInventoryItems.length > 0 &&
                       administrationItems.length > 0 && <div className="sidebar-divider" />}
 
                     {/* 4. Administration Items (Icons only) */}
@@ -2866,102 +2360,7 @@ function WmsApp({
                       </button>
                     )}
 
-                    {/* 2. Material Handling Parent Menu */}
-                    {materialHandlingSubmenu.length > 0 && (
-                    <div style={{ marginTop: 4, marginBottom: 2 }}>
-                      <button
-                        type="button"
-                        className={`nav-card-btn ${
-                          isMaterialHandlingActive ? "active-parent" : ""
-                        }`}
-                        onClick={() => {
-                          if (!isMhUnlocked) {
-                            navigateToMenuSafely(
-                              materialHandlingSubmenu[0]?.id || "transport",
-                              {
-                                label: translations.materialHandling,
-                                expandSidebarGroup: true,
-                              }
-                            );
-                            return;
-                          }
-                          setMaterialHandlingExpanded(!materialHandlingExpanded);
-                          if (!isMaterialHandlingActive && !materialHandlingExpanded && materialHandlingSubmenu[0]) {
-                            setActive(materialHandlingSubmenu[0].id);
-                            setSelectedRecord(null);
-                          }
-                        }}
-                        title={
-                          isMhUnlocked
-                            ? translations.materialHandling
-                            : `${translations.materialHandling} (${language === "en" ? "Locked" : "ต้องใส่รหัสผ่าน"})`
-                        }
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, justifyContent: "flex-start", width: "100%" }}>
-                          <span className="nav-icon">
-                            <Truck size={14} />
-                          </span>
-                          <span>{translations.materialHandling}</span>
-                        </div>
-                        {!isMhUnlocked ? (
-                          <span
-                            className="nav-arrow-icon"
-                            style={{ color: "#f59e0b" }}
-                            aria-label="Locked"
-                          >
-                            <Lock size={12} />
-                          </span>
-                        ) : (
-                          <span
-                            className="nav-arrow-icon"
-                            style={{
-                              transform: materialHandlingExpanded ? "rotate(0deg)" : "rotate(-90deg)",
-                            }}
-                          >
-                            <ChevronDown size={12} />
-                          </span>
-                        )}
-                      </button>
-
-                      {/* Submenu under Material Handling */}
-                      <div
-                        className={`nav-submenu-collapse ${isMhUnlocked && materialHandlingExpanded ? "open" : ""}`}
-                        aria-hidden={!(isMhUnlocked && materialHandlingExpanded)}
-                      >
-                        <div className="nav-submenu-inner">
-                          <div className="nav-submenu">
-                            {materialHandlingSubmenu.map((item) => {
-                              const Icon = item.icon;
-                              const isItemActive = active === item.id;
-
-                              return (
-                                <button
-                                  key={item.id}
-                                  type="button"
-                                  tabIndex={isMhUnlocked && materialHandlingExpanded ? 0 : -1}
-                                  className={`nav-sub-btn ${isItemActive ? "active" : ""}`}
-                                  onClick={() => {
-                                    navigateToMenuSafely(item.id, {
-                                      label: item.label,
-                                      closeMobileSidebar: true,
-                                    });
-                                  }}
-                                  title={item.label}
-                                >
-                                  <span className="nav-icon" style={{ width: 16, height: 16 }}>
-                                    <Icon size={14} />
-                                  </span>
-                                  <span>{item.label}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                    )}
-
-                    {/* 3. Warehouse Inventory items promoted directly to top-level menu buttons */}
+                    {/* 2. Warehouse Inventory items promoted directly to top-level menu buttons */}
                     {warehouseInventoryItems.length > 0 && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 2, marginTop: 4, marginBottom: 2 }}>
                       {warehouseInventoryItems.map((item) => {
@@ -3800,19 +3199,14 @@ function WmsApp({
                 : ""
             }`}
           >
-            {!(active === "slit" && (slitMode === "tmt_recheck" || slitMode === "tmt_recheck_report")) && active !== "manpower-planning" && (
-              <div className={`page-heading ${active === "slit" || active === "coil" || active === "rm" ? "relative min-h-[32px] !mb-2 !flex-row !items-center shrink-0" : active === "transport" || active === "transport-stats" ? "!items-center" : ""}`}>
+            {!(active === "slit" && (slitMode === "tmt_recheck" || slitMode === "tmt_recheck_report")) && (
+              <div className={`page-heading ${active === "slit" || active === "coil" || active === "rm" ? "relative min-h-[32px] !mb-2 !flex-row !items-center shrink-0" : ""}`}>
                 <div>
                   <h1>{pageTitle}</h1>
                   {active !== "slit" &&
                     active !== "coil" &&
                     active !== "rm" &&
                     active !== "dashboard" &&
-                    active !== "pre-start" &&
-                    active !== "vehicles" &&
-                    active !== "employees" &&
-                    active !== "fuel" &&
-                    active !== "ev-charging" &&
                     activeInfo?.subtitle && (
                       <div className="page-subtitle">
                         {activeInfo.subtitle}
@@ -3820,7 +3214,7 @@ function WmsApp({
                     )}
                 </div>
 
-                {active !== "dashboard" && active !== "pre-start" && active !== "vehicles" && active !== "employees" && active !== "coil" && active !== "rm" && active !== "admin" && active !== "ev-charging" && (
+                {active !== "dashboard" && active !== "coil" && active !== "rm" && active !== "admin" && (
                   <div
                     id="page-heading-actions"
                     className={
@@ -3829,23 +3223,7 @@ function WmsApp({
                         : "heading-actions"
                     }
                   >
-                    {(active === "transport-stats" || active === "mh-report") &&
-                    (!currentSubMenuId || canPerformAction(currentSubMenuId, "export")) ? (
-                      <button
-                        type="button"
-                        className="print-export-btn hidden sm:inline-flex h-[34px] items-center justify-center gap-1.5 rounded-[6px] border border-transparent bg-transparent px-3 text-[12.5px] font-semibold leading-none text-[#0A6ED1] whitespace-nowrap shrink-0 transition-colors cursor-pointer hover:bg-[#EBF5FE] hover:border-[#0A6ED1]/25 active:bg-[#DDEEFD] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0A6ED1] dark:text-[#4DB1FF] dark:hover:bg-[#152646] dark:hover:border-[#1E3A5F] dark:active:bg-[#1A2F52] dark:focus-visible:outline-[#4DB1FF]"
-                        onClick={() => window.print()}
-                      >
-                        <Printer size={14} className="shrink-0" />
-                        <span>{translations.printExport}</span>
-                      </button>
-                    ) : active !== "transport" &&
-                      active !== "transport-stats" &&
-                      active !== "mh-report" &&
-                      active !== "vehicle-performance" &&
-                      active !== "slit" &&
-                      active !== "fuel" &&
-                      active !== "pm-schedule" &&
+                    {active !== "slit" &&
                       (!currentSubMenuId || canPerformAction(currentSubMenuId, "export")) ? (
                       <button className="button secondary print-export-btn hidden sm:inline-flex" onClick={() => window.print()}>
                         <Printer size={13} />
@@ -3853,18 +3231,8 @@ function WmsApp({
                       </button>
                     ) : null}
 
-                    {active !== "vehicles" &&
-                    active !== "employees" &&
-                    active !== "transport" &&
-                    active !== "transport-stats" &&
-                    active !== "mh-report" &&
-                    active !== "vehicle-performance" &&
-                    active !== "fuel" &&
-                    active !== "slit" &&
+                    {active !== "slit" &&
                     active !== "admin" &&
-                    active !== "fix-flush" &&
-                    active !== "pm-schedule" &&
-                    active !== "tire-stock" &&
                     (!currentSubMenuId || canPerformAction(currentSubMenuId, "operate")) ? (
                       <button className="button" onClick={() => setShowModal(true)}>
                         <Plus size={14} />
@@ -3904,21 +3272,6 @@ function WmsApp({
                 permittedHomeLabel={firstPermittedDest.labelTh}
                 onGoToPermittedHome={() => navigateToDestination(firstPermittedDest)}
               />
-            ) : isMaterialHandlingActive && !isMhUnlocked ? (
-              <MaterialHandlingLockGate
-                mode="inline"
-                language={language}
-                targetLabel={activeInfo?.title || translations.materialHandling}
-                onUnlockSuccess={() => {
-                  setIsMhUnlocked(true);
-                  setMaterialHandlingExpanded(true);
-                  showNotification(
-                    language === "en"
-                      ? "Material Handling unlocked"
-                      : "ปลดล็อกเมนูการจัดการขนย้ายวัสดุแล้ว"
-                  );
-                }}
-              />
             ) : (
               <RbacActionScope
                 subMenuId={currentSubMenuId}
@@ -3953,128 +3306,11 @@ function WmsApp({
                 activityLogs={activityLogs}
                 onUpdateEmployees={onUpdateEmployeeRoster}
                 onUpdateAssignments={handleUpdateOfficerAssignments}
-                onNavigateToAssignment={() => {
-                  if (canAccessMenu("vehicles")) {
-                    navigateToMenuSafely("vehicles", {
-                      label: moduleInfoMap["vehicles"]?.title,
-                    });
-                  }
-                }}
-                onNavigateToVehicles={() => {
-                  if (canAccessMenu("vehicles")) {
-                    navigateToMenuSafely("vehicles", {
-                      label: moduleInfoMap["vehicles"]?.title,
-                    });
-                  }
-                }}
                 onLogTransaction={(activity, reference, status) => {
                   logModuleActivity("Admin & Workforce", activity, reference, status, "admin");
                 }}
                 activeTab={adminTab}
                 onTabChange={setAdminTab}
-              />
-            ) : active === "vehicles" ? (
-              <VehicleManagement
-                vehicles={vehicles}
-                assignments={officerAssignments}
-                onUpdateVehicles={handleUpdateVehicles}
-                onNavigateToAssignment={() => {
-                  setActive("employees");
-                  setSelectedRecord(null);
-                }}
-                onNavigateToFixFlush={() => {
-                  if (canAccessMenu("fix-flush")) {
-                    setActive("fix-flush");
-                    setSelectedRecord(null);
-                  }
-                }}
-                onLogTransaction={(activity, reference, status) => {
-                  logModuleActivity("Vehicle Management", activity, reference, status, "vehicles");
-                }}
-              />
-            ) : active === "employees" ? (
-              <EmployeeManagement
-                employees={employeeRoster}
-                vehicles={vehicles}
-                assignments={officerAssignments}
-                onUpdateEmployees={onUpdateEmployeeRoster}
-                onUpdateAssignments={handleUpdateOfficerAssignments}
-                onNavigateToAssignment={() => {
-                  setActive("vehicles");
-                  setSelectedRecord(null);
-                }}
-                onNavigateToVehicles={() => {
-                  setActive("vehicles");
-                  setSelectedRecord(null);
-                }}
-                onLogTransaction={(activity, reference, status) => {
-                  logModuleActivity("Employee Management", activity, reference, status, "employees");
-                }}
-                lockedDepartment="MH"
-                groupBy="position"
-              />
-            ) : active === "fix-flush" ? (
-              <FixFlushManagement vehicles={vehicles} employees={employeeRoster} />
-            ) : active === "pm-schedule" ? (
-              <PmScheduleManagement vehicles={vehicles} employees={employeeRoster} />
-            ) : active === "tire-stock" ? (
-              <TireStockManagement vehicles={vehicles} />
-            ) : active === "pre-start" ? (
-              <PreStartInspection
-                vehicles={vehicles}
-                onNavigateToFixFlush={() => {
-                  setActive("fix-flush");
-                  setSelectedRecord(null);
-                }}
-              />
-            ) : active === "fuel" ? (
-              <FuelManagement vehicles={vehicles} />
-            ) : active === "ev-charging" ? (
-              <EvChargingManagement vehicles={vehicles} employees={employeeRoster} />
-            ) : active === "delivery-points" ? (
-              <DeliveryPointsManagement
-                onNavigateToTransport={() => {
-                  setActive("transport");
-                  setSelectedRecord(null);
-                }}
-              />
-            ) : active === "manpower-planning" ? (
-              <DailyDutyAssignmentPanel
-                employees={employeeRoster}
-                vehicles={vehicles}
-              />
-            ) : active === "transport-stats" ? (
-              <TransportStatisticsView
-                vehicles={vehicles}
-                employees={employeeRoster}
-              />
-            ) : active === "mh-report" ? (
-              <MaterialHandlingReportView
-                vehicles={vehicles}
-                employees={employeeRoster}
-              />
-            ) : active === "vehicle-performance" ? (
-              <VehiclePerformanceView
-                vehicles={vehicles}
-                currentUserName={
-                  currentUser
-                    ? `${currentUser.employeeName} (${currentUser.employeeId})`
-                    : "WMS User"
-                }
-              />
-            ) : active === "transport" ? (
-              <TransportOperations
-                vehicles={vehicles}
-                assignments={officerAssignments}
-                employees={employeeRoster}
-                onNavigateToAssignments={() => {
-                  setActive("employees");
-                  setSelectedRecord(null);
-                }}
-                onNavigateToVehicles={() => {
-                  setActive("vehicles");
-                  setSelectedRecord(null);
-                }}
               />
             ) : active === "slit" ? (
               <SlitFilmManagement
@@ -4313,43 +3549,12 @@ function WmsApp({
         syncStatus={employeeSyncStatus}
         onRetrySync={onRetrySyncEmployees}
         onLoginSuccess={(landingMenu, landingSubTab) => {
-          saveMaterialHandlingUnlockedState(false);
-          setIsMhUnlocked(false);
-          setMaterialHandlingExpanded(false);
-          setMhLockPromptTarget(null);
           navigateToDestination({
             activeMenu: landingMenu,
             subTab: landingSubTab,
           });
         }}
       />
-
-      {mhLockPromptTarget && !isMhUnlocked && (
-        <MaterialHandlingLockGate
-          mode="modal"
-          language={language}
-          targetLabel={mhLockPromptTarget.label || translations.materialHandling}
-          onCancel={() => setMhLockPromptTarget(null)}
-          onUnlockSuccess={() => {
-            const target = mhLockPromptTarget;
-            setIsMhUnlocked(true);
-            setMhLockPromptTarget(null);
-            if (target.expandSidebarGroup) {
-              setMaterialHandlingExpanded(true);
-            }
-            setActive(target.menuId);
-            setSelectedRecord(null);
-            if (typeof window !== "undefined" && window.innerWidth <= 768) {
-              setSidebarCollapsed(true);
-            }
-            showNotification(
-              language === "en"
-                ? "Material Handling unlocked"
-                : "ปลดล็อกเมนูการจัดการขนย้ายวัสดุแล้ว"
-            );
-          }}
-        />
-      )}
 
       {toast && (
         <div className="toast">

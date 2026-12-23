@@ -8,6 +8,9 @@
 
 import express from "express";
 import { createD1AdminRouter } from "../server/d1AdminRoutes.ts";
+import { createD1RmRouter } from "../server/d1RmRoutes.ts";
+import { createD1CoilRouter } from "../server/d1CoilRoutes.ts";
+import { createD1SlitRouter } from "../server/d1SlitRoutes.ts";
 
 const app = express();
 const jsonParser = express.json({ limit: "25mb" });
@@ -23,9 +26,18 @@ app.use((req, res, next) => {
   jsonParser(req, res, next);
 });
 
+const rmRouter = createD1RmRouter();
+const coilRouter = createD1CoilRouter();
+const slitRouter = createD1SlitRouter();
 const d1Router = createD1AdminRouter();
 
 // Support both preserved (/api/d1/*) and rewritten (/*) paths on Vercel
+app.use("/api/d1/rm", rmRouter);
+app.use("/rm", rmRouter);
+app.use("/api/d1/coil", coilRouter);
+app.use("/coil", coilRouter);
+app.use("/api/d1/slit", slitRouter);
+app.use("/slit", slitRouter);
 app.use("/api/d1", d1Router);
 app.use("/", d1Router);
 

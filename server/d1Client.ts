@@ -332,3 +332,338 @@ export async function ensureAdminD1Schema(force = false): Promise<void> {
 export function isAdminD1SchemaReady(): boolean {
   return schemaInitialized;
 }
+
+const RM_SCHEMA_STATEMENTS: string[] = [
+  `CREATE TABLE IF NOT EXISTS wms_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS rm_stock (
+    id TEXT PRIMARY KEY,
+    batch TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    scan_timestamp TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_rm_stock_status ON rm_stock(status)`,
+  `CREATE INDEX IF NOT EXISTS idx_rm_stock_batch ON rm_stock(batch)`,
+  `CREATE INDEX IF NOT EXISTS idx_rm_stock_updated ON rm_stock(updated_at)`,
+  `CREATE TABLE IF NOT EXISTS rm_transactions (
+    id TEXT PRIMARY KEY,
+    tx_date TEXT NOT NULL DEFAULT '',
+    tx_type TEXT NOT NULL DEFAULT '',
+    batch TEXT NOT NULL DEFAULT '',
+    order_no TEXT NOT NULL DEFAULT '',
+    tx_timestamp TEXT NOT NULL DEFAULT '',
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_rm_tx_date ON rm_transactions(tx_date)`,
+  `CREATE INDEX IF NOT EXISTS idx_rm_tx_timestamp ON rm_transactions(tx_timestamp)`,
+  `CREATE TABLE IF NOT EXISTS rm_staging (
+    id TEXT PRIMARY KEY,
+    order_no TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_rm_staging_order_no ON rm_staging(order_no)`,
+  `CREATE INDEX IF NOT EXISTS idx_rm_staging_updated ON rm_staging(updated_at)`,
+  `CREATE TABLE IF NOT EXISTS rm_layouts (
+    id TEXT PRIMARY KEY,
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS rm_sap_chunks (
+    id TEXT PRIMARY KEY,
+    chunk_index INTEGER NOT NULL,
+    total_chunks INTEGER NOT NULL DEFAULT 1,
+    total_items INTEGER NOT NULL DEFAULT 0,
+    item_count INTEGER NOT NULL DEFAULT 0,
+    items_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_rm_sap_chunks_idx ON rm_sap_chunks(chunk_index)`,
+];
+
+let rmSchemaReadyPromise: Promise<void> | null = null;
+let rmSchemaInitialized = false;
+
+/**
+ * Lazily ensures all RM Steel Sheet tables and indexes exist in Cloudflare D1.
+ * Safe and idempotent (`CREATE TABLE IF NOT EXISTS`). Never runs on startup before a request arrives.
+ */
+export async function ensureRmD1Schema(force = false): Promise<void> {
+  if (!isD1Configured()) {
+    throw new D1NotConfiguredError();
+  }
+  if (rmSchemaInitialized && !force) {
+    return;
+  }
+  if (rmSchemaReadyPromise && !force) {
+    return rmSchemaReadyPromise;
+  }
+
+  rmSchemaReadyPromise = (async () => {
+    try {
+      for (const sql of RM_SCHEMA_STATEMENTS) {
+        await d1Query(sql);
+      }
+      await d1Query(
+        `INSERT INTO wms_meta (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ["rm_schema_version", "1", new Date().toISOString()]
+      );
+      rmSchemaInitialized = true;
+    } finally {
+      rmSchemaReadyPromise = null;
+    }
+  })();
+
+  return rmSchemaReadyPromise;
+}
+
+export function isRmD1SchemaReady(): boolean {
+  return rmSchemaInitialized;
+}
+
+const COIL_SCHEMA_STATEMENTS: string[] = [
+  `CREATE TABLE IF NOT EXISTS wms_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS coil_stock (
+    id TEXT PRIMARY KEY,
+    batch TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    scan_timestamp TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_coil_stock_status ON coil_stock(status)`,
+  `CREATE INDEX IF NOT EXISTS idx_coil_stock_batch ON coil_stock(batch)`,
+  `CREATE INDEX IF NOT EXISTS idx_coil_stock_updated ON coil_stock(updated_at)`,
+  `CREATE TABLE IF NOT EXISTS coil_transactions (
+    id TEXT PRIMARY KEY,
+    tx_date TEXT NOT NULL DEFAULT '',
+    tx_type TEXT NOT NULL DEFAULT '',
+    batch TEXT NOT NULL DEFAULT '',
+    order_no TEXT NOT NULL DEFAULT '',
+    tx_timestamp TEXT NOT NULL DEFAULT '',
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_coil_tx_date ON coil_transactions(tx_date)`,
+  `CREATE INDEX IF NOT EXISTS idx_coil_tx_timestamp ON coil_transactions(tx_timestamp)`,
+  `CREATE TABLE IF NOT EXISTS coil_staging (
+    id TEXT PRIMARY KEY,
+    order_no TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_coil_staging_order_no ON coil_staging(order_no)`,
+  `CREATE INDEX IF NOT EXISTS idx_coil_staging_updated ON coil_staging(updated_at)`,
+  `CREATE TABLE IF NOT EXISTS coil_layouts (
+    id TEXT PRIMARY KEY,
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS coil_sap_chunks (
+    id TEXT PRIMARY KEY,
+    chunk_index INTEGER NOT NULL,
+    total_chunks INTEGER NOT NULL DEFAULT 1,
+    total_items INTEGER NOT NULL DEFAULT 0,
+    item_count INTEGER NOT NULL DEFAULT 0,
+    items_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_coil_sap_chunks_idx ON coil_sap_chunks(chunk_index)`,
+  `CREATE TABLE IF NOT EXISTS coil_inbound_plans (
+    id TEXT PRIMARY KEY,
+    deliv_date_ymd TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_coil_inbound_date ON coil_inbound_plans(deliv_date_ymd)`,
+];
+
+let coilSchemaReadyPromise: Promise<void> | null = null;
+let coilSchemaInitialized = false;
+
+/**
+ * Lazily ensures all Steel Coil tables and indexes exist in Cloudflare D1.
+ * Safe and idempotent (`CREATE TABLE IF NOT EXISTS`). Never runs on startup before a request arrives.
+ */
+export async function ensureCoilD1Schema(force = false): Promise<void> {
+  if (!isD1Configured()) {
+    throw new D1NotConfiguredError();
+  }
+  if (coilSchemaInitialized && !force) {
+    return;
+  }
+  if (coilSchemaReadyPromise && !force) {
+    return coilSchemaReadyPromise;
+  }
+
+  coilSchemaReadyPromise = (async () => {
+    try {
+      for (const sql of COIL_SCHEMA_STATEMENTS) {
+        await d1Query(sql);
+      }
+      await d1Query(
+        `INSERT INTO wms_meta (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ["coil_schema_version", "1", new Date().toISOString()]
+      );
+      coilSchemaInitialized = true;
+    } finally {
+      coilSchemaReadyPromise = null;
+    }
+  })();
+
+  return coilSchemaReadyPromise;
+}
+
+export function isCoilD1SchemaReady(): boolean {
+  return coilSchemaInitialized;
+}
+
+const SLIT_SCHEMA_STATEMENTS: string[] = [
+  `CREATE TABLE IF NOT EXISTS wms_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS slit_inbound (
+    id TEXT PRIMARY KEY,
+    batch TEXT NOT NULL DEFAULT '',
+    scan_date TEXT NOT NULL DEFAULT '',
+    scan_timestamp TEXT NOT NULL DEFAULT '',
+    weight_kg REAL NOT NULL DEFAULT 0,
+    location TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_inbound_date ON slit_inbound(scan_date)`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_inbound_ts ON slit_inbound(scan_timestamp)`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_inbound_batch ON slit_inbound(batch)`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_inbound_weight ON slit_inbound(weight_kg)`,
+  `CREATE TABLE IF NOT EXISTS slit_outbound (
+    id TEXT PRIMARY KEY,
+    batch TEXT NOT NULL DEFAULT '',
+    order_no TEXT NOT NULL DEFAULT '',
+    scan_date TEXT NOT NULL DEFAULT '',
+    scan_timestamp TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_outbound_date ON slit_outbound(scan_date)`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_outbound_ts ON slit_outbound(scan_timestamp)`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_outbound_batch ON slit_outbound(batch)`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_outbound_order ON slit_outbound(order_no)`,
+  `CREATE TABLE IF NOT EXISTS slit_picklists (
+    id TEXT PRIMARY KEY,
+    order_no TEXT NOT NULL DEFAULT '',
+    created_date TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_picklists_order ON slit_picklists(order_no)`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_picklists_date ON slit_picklists(created_date)`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_picklists_updated ON slit_picklists(updated_at)`,
+  `CREATE TABLE IF NOT EXISTS slit_sap_chunks (
+    id TEXT PRIMARY KEY,
+    chunk_index INTEGER NOT NULL,
+    total_chunks INTEGER NOT NULL DEFAULT 1,
+    total_items INTEGER NOT NULL DEFAULT 0,
+    item_count INTEGER NOT NULL DEFAULT 0,
+    items_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_sap_chunks_idx ON slit_sap_chunks(chunk_index)`,
+  `CREATE TABLE IF NOT EXISTS slit_configs (
+    id TEXT PRIMARY KEY,
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS slit_equipment_items (
+    id TEXT PRIMARY KEY,
+    code TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ready',
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_eq_items_status ON slit_equipment_items(status)`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_eq_items_created ON slit_equipment_items(created_at)`,
+  `CREATE TABLE IF NOT EXISTS slit_equipment_logs (
+    id TEXT PRIMARY KEY,
+    equipment_id TEXT NOT NULL DEFAULT '',
+    inspection_date TEXT NOT NULL DEFAULT '',
+    timestamp TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_eq_logs_ts ON slit_equipment_logs(timestamp)`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_eq_logs_eq ON slit_equipment_logs(equipment_id)`,
+  `CREATE TABLE IF NOT EXISTS slit_workforce_assignments (
+    id TEXT PRIMARY KEY,
+    working_date TEXT NOT NULL DEFAULT '',
+    shift TEXT NOT NULL DEFAULT 'day',
+    status TEXT NOT NULL DEFAULT 'active',
+    updated_at TEXT NOT NULL,
+    data_json TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_wf_date ON slit_workforce_assignments(working_date)`,
+  `CREATE INDEX IF NOT EXISTS idx_slit_wf_updated ON slit_workforce_assignments(updated_at)`,
+];
+
+let slitSchemaReadyPromise: Promise<void> | null = null;
+let slitSchemaInitialized = false;
+
+/**
+ * Lazily ensures all Slit/Film tables and indexes exist in Cloudflare D1.
+ * Safe and idempotent (`CREATE TABLE IF NOT EXISTS`). Never runs on startup before a request arrives.
+ */
+export async function ensureSlitD1Schema(force = false): Promise<void> {
+  if (!isD1Configured()) {
+    throw new D1NotConfiguredError();
+  }
+  if (slitSchemaInitialized && !force) {
+    return;
+  }
+  if (slitSchemaReadyPromise && !force) {
+    return slitSchemaReadyPromise;
+  }
+
+  slitSchemaReadyPromise = (async () => {
+    try {
+      for (const sql of SLIT_SCHEMA_STATEMENTS) {
+        await d1Query(sql);
+      }
+      await d1Query(
+        `INSERT INTO wms_meta (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        ["slit_schema_version", "1", new Date().toISOString()]
+      );
+      slitSchemaInitialized = true;
+    } finally {
+      slitSchemaReadyPromise = null;
+    }
+  })();
+
+  return slitSchemaReadyPromise;
+}
+
+export function isSlitD1SchemaReady(): boolean {
+  return slitSchemaInitialized;
+}
+
+
+

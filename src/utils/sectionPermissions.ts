@@ -4,7 +4,6 @@
  */
 
 import { Employee, EmployeeRole, WmsSectionId } from "../types/officer";
-import { isDriverRole } from "../data/officerData";
 
 export interface WmsSectionMeta {
   id: WmsSectionId;
@@ -25,15 +24,6 @@ export const WMS_SECTIONS: WmsSectionMeta[] = [
     defaultMenuId: "dashboard",
     menuIds: ["dashboard"],
     descriptionTh: "แดชบอร์ดภาพรวมคลังสินค้าและกิจกรรมล่าสุด",
-  },
-  {
-    id: "fleet_ops",
-    labelTh: "ปฏิบัติการขนย้ายและรถยก (Fleet & MH)",
-    shortLabelTh: "ขนย้าย/รถยก",
-    labelEn: "Material Handling & Fleet",
-    defaultMenuId: "transport",
-    menuIds: ["transport", "transport-stats", "mh-report", "vehicle-performance", "manpower-planning", "delivery-points", "fix-flush", "pm-schedule", "tire-stock", "pre-start", "vehicles", "employees", "fuel", "ev-charging"],
-    descriptionTh: "ขนย้ายสินค้า, สถิติการย้ายงาน, รายงานการขนย้ายวัสดุ, ประสิทธิภาพการทำงานรถ, วางแผนกำลังคน, จุดส่งสินค้า, ซ่อมบำรุง, กำหนดการPM, ตรวจเช็ครถ, น้ำมัน, ชาร์จไฟรถไฟฟ้า และตารางงาน",
   },
   {
     id: "slit_ops",
@@ -77,20 +67,6 @@ export const ALL_WMS_SECTION_IDS: WmsSectionId[] = WMS_SECTIONS.map((s) => s.id)
 
 export const MENU_TO_SECTION_MAP: Record<string, WmsSectionId> = {
   dashboard: "overview",
-  transport: "fleet_ops",
-  "transport-stats": "fleet_ops",
-  "mh-report": "fleet_ops",
-  "vehicle-performance": "fleet_ops",
-  "manpower-planning": "fleet_ops",
-  "delivery-points": "fleet_ops",
-  "fix-flush": "fleet_ops",
-  "pm-schedule": "fleet_ops",
-  "tire-stock": "fleet_ops",
-  "pre-start": "fleet_ops",
-  vehicles: "fleet_ops",
-  employees: "fleet_ops",
-  fuel: "fleet_ops",
-  "ev-charging": "fleet_ops",
   slit: "slit_ops",
   coil: "coil_ops",
   rm: "rm_ops",
@@ -100,12 +76,12 @@ export const MENU_TO_SECTION_MAP: Record<string, WmsSectionId> = {
 export function getSectionMeta(sectionId: WmsSectionId): WmsSectionMeta {
   return (
     WMS_SECTIONS.find((s) => s.id === sectionId) || {
-      id: "fleet_ops",
-      labelTh: "ปฏิบัติการขนย้ายและรถยก (Fleet & MH)",
-      shortLabelTh: "ขนย้าย/รถยก",
-      labelEn: "Material Handling & Fleet",
-      defaultMenuId: "transport",
-      menuIds: ["transport"],
+      id: "overview",
+      labelTh: "ภาพรวมผู้บริหาร (Overview)",
+      shortLabelTh: "ภาพรวม",
+      labelEn: "Executive Overview",
+      defaultMenuId: "dashboard",
+      menuIds: ["dashboard"],
       descriptionTh: "",
     }
   );
@@ -153,9 +129,6 @@ export function getDefaultSectionsForRoleAndDept(
     if (!sections.includes("overview")) sections.push("overview");
     if (!sections.includes("admin_hr")) sections.push("admin_hr");
   }
-  if (dept === "mh" || dept.includes("material handling") || dept.includes("fleet") || isDriverRole(role)) {
-    if (!sections.includes("fleet_ops")) sections.push("fleet_ops");
-  }
   if (
     dept === "film" ||
     dept.includes("film") ||
@@ -174,7 +147,7 @@ export function getDefaultSectionsForRoleAndDept(
   }
 
   if (sections.length === 0) {
-    sections.push("fleet_ops");
+    sections.push("overview");
   }
 
   return sections;

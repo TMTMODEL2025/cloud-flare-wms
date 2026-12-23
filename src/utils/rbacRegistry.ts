@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Master RBAC Registry (Single Source of Truth)
- * Covers all 6 WMS module groups, 50 granular sub-menus, 4 action levels
+ * Covers all 5 active WMS module groups, 36 granular sub-menus, 4 action levels
  * (view / operate / approve / export), Department Default Matrix, Role Overlays,
  * Custom Per-Employee Overrides, and Self-Lockout Protection.
  */
@@ -17,7 +17,6 @@ import {
   RbacPermissionMap,
   WmsSectionId,
 } from "../types/officer";
-import { isDriverRole } from "../data/officerData";
 import { normalizeAllowedSections } from "./sectionPermissions";
 
 export type RbacGroupId = WmsSectionId;
@@ -86,12 +85,6 @@ export const RBAC_GROUPS: readonly RbacGroupMeta[] = [
     shortLabelTh: "ภาพรวม",
   },
   {
-    id: "fleet_ops",
-    labelTh: "การจัดการขนย้ายวัสดุ",
-    labelEn: "Material Handling & Fleet",
-    shortLabelTh: "ขนย้ายวัสดุ",
-  },
-  {
     id: "slit_ops",
     labelTh: "เหล็กสลิต / ฟิล์ม",
     labelEn: "Slit / Film & Recheck",
@@ -120,7 +113,7 @@ export const RBAC_GROUPS: readonly RbacGroupMeta[] = [
 const FULL_ACTIONS: readonly RbacAction[] = ["view", "operate", "approve", "export"];
 
 /**
- * Single Source of Truth: 50 granular sub-menus across 6 WMS groups.
+ * Single Source of Truth: 36 granular sub-menus across 5 active WMS groups.
  */
 export const RBAC_MENU_REGISTRY: readonly RbacMenuItem[] = [
   // 1. ภาพรวม (1)
@@ -134,135 +127,7 @@ export const RBAC_MENU_REGISTRY: readonly RbacMenuItem[] = [
     actions: ["view", "export"],
   },
 
-  // 2. การจัดการขนย้ายวัสดุ (14)
-  {
-    id: "mh.transport",
-    group: "fleet_ops",
-    labelTh: "การปฏิบัติการขนย้าย",
-    labelEn: "Transport Operations",
-    activeMenu: "transport",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.transport_stats",
-    group: "fleet_ops",
-    labelTh: "สถิติการย้ายงาน",
-    labelEn: "Transport Statistics",
-    activeMenu: "transport-stats",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.mh_report",
-    group: "fleet_ops",
-    labelTh: "รายงานการขนย้ายวัสดุ",
-    labelEn: "Material Handling Report",
-    activeMenu: "mh-report",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.vehicle_performance",
-    group: "fleet_ops",
-    labelTh: "ประสิทธิภาพการทำงานรถ",
-    labelEn: "Vehicle Performance",
-    activeMenu: "vehicle-performance",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.manpower_planning",
-    group: "fleet_ops",
-    labelTh: "วางแผนกำลังคน",
-    labelEn: "Manpower Planning",
-    activeMenu: "manpower-planning",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.delivery_points",
-    group: "fleet_ops",
-    labelTh: "จุดส่งสินค้า",
-    labelEn: "Delivery Points",
-    activeMenu: "delivery-points",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.fix_flush",
-    group: "fleet_ops",
-    labelTh: "ระบบแจ้งซ่อม",
-    labelEn: "Maintenance & Repair",
-    activeMenu: "fix-flush",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.pm_schedule",
-    group: "fleet_ops",
-    labelTh: "กำหนดการPM",
-    labelEn: "PM Schedule",
-    activeMenu: "pm-schedule",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.tire_stock",
-    group: "fleet_ops",
-    labelTh: "สต๊อกยางโฟล์คลิฟท์",
-    labelEn: "Forklift Tire Stock",
-    activeMenu: "tire-stock",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.pre_start",
-    group: "fleet_ops",
-    labelTh: "ตรวจเช็ครถประจำวัน",
-    labelEn: "Daily Pre-Start Inspection",
-    activeMenu: "pre-start",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.vehicles",
-    group: "fleet_ops",
-    labelTh: "การจัดการยานพาหนะ",
-    labelEn: "Vehicle Management",
-    activeMenu: "vehicles",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.employees",
-    group: "fleet_ops",
-    labelTh: "การจัดการพนักงาน",
-    labelEn: "Fleet Staff Management",
-    activeMenu: "employees",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.fuel",
-    group: "fleet_ops",
-    labelTh: "การจัดการน้ำมันเชื้อเพลิง",
-    labelEn: "Fuel Management",
-    activeMenu: "fuel",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-  {
-    id: "mh.ev_charging",
-    group: "fleet_ops",
-    labelTh: "ชาร์จไฟรถไฟฟ้า",
-    labelEn: "EV Charging",
-    activeMenu: "ev-charging",
-    defaultDepartments: ["MH", "Admin & Workforce", "Executive"],
-    actions: FULL_ACTIONS,
-  },
-
-  // 3. เหล็กสลิต / ฟิล์ม (13)
+  // 2. เหล็กสลิต / ฟิล์ม (13)
   {
     id: "slit.inbound_outbound",
     group: "slit_ops",
@@ -628,7 +493,7 @@ export const RBAC_MENU_BY_ID: ReadonlyMap<string, RbacMenuItem> = new Map(
 
 export const RBAC_MENUS_BY_GROUP: Readonly<Record<RbacGroupId, RbacMenuItem[]>> = {
   overview: RBAC_MENU_REGISTRY.filter((m) => m.group === "overview"),
-  fleet_ops: RBAC_MENU_REGISTRY.filter((m) => m.group === "fleet_ops"),
+  fleet_ops: [],
   slit_ops: RBAC_MENU_REGISTRY.filter((m) => m.group === "slit_ops"),
   rm_ops: RBAC_MENU_REGISTRY.filter((m) => m.group === "rm_ops"),
   coil_ops: RBAC_MENU_REGISTRY.filter((m) => m.group === "coil_ops"),
@@ -726,10 +591,9 @@ function addGroupPermissions(
  * Computes Default Department Matrix + Role Overlay (ignoring Custom Override).
  * - Coil: all Coil sub-menus (view+operate) + Overview (view)
  * - Film: all Slit/Film sub-menus (view+operate) + Overview (view)
- * - MH: all MH sub-menus (view+operate)
  * - SSRM: all RM sub-menus (view+operate)
  * - A&I: all Admin & Workforce sub-menus (view+export; +operate for Officer/Sr.Warehouse Officer) + Overview (view)
- * - Admin & Workforce / Executive / Manager / Assistant Manager / Supervisor: ALL 50 menus, ALL actions
+ * - Admin & Workforce / Executive / Manager / Assistant Manager / Supervisor: ALL 36 active menus, ALL actions
  */
 export function buildDefaultPermissionsForEmployee(
   employee: Pick<Employee, "role" | "department">
@@ -771,17 +635,6 @@ export function buildDefaultPermissionsForEmployee(
     addGroupPermissions(perms, "overview", ["view"]);
   }
 
-  // MH (Material Handling)
-  if (
-    dept === "mh" ||
-    dept.includes("material handling") ||
-    dept.includes("fleet") ||
-    isDriverRole(role)
-  ) {
-    matchedDept = true;
-    addGroupPermissions(perms, "fleet_ops", opsActions);
-  }
-
   // SSRM (Steel Sheet RM)
   if (
     dept.includes("ssrm") ||
@@ -808,9 +661,9 @@ export function buildDefaultPermissionsForEmployee(
     addGroupPermissions(perms, "overview", ["view"]);
   }
 
-  // Fallback for unmapped departments -> MH operations
+  // Fallback for unmapped departments -> Overview read-only
   if (!matchedDept && Object.keys(perms).length === 0) {
-    addGroupPermissions(perms, "fleet_ops", opsActions);
+    addGroupPermissions(perms, "overview", ["view"]);
   }
 
   return perms;
@@ -1079,7 +932,7 @@ export interface PermittedDestination {
  * Returns the first permitted sub-menu destination for login / Access Denied redirect.
  * Prioritizes:
  * 1. Preferred loginSection (if specified and not "all")
- * 2. Operational department sub-menus first (fleet_ops, slit_ops, rm_ops, coil_ops, admin_hr)
+ * 2. Operational department sub-menus first (coil_ops, slit_ops, rm_ops, admin_hr)
  *    before overview.dashboard so operators land directly on their work screen (saving Dashboard reads!).
  */
 export function getFirstPermittedDestination(
@@ -1090,11 +943,11 @@ export function getFirstPermittedDestination(
     preferredSection && preferredSection !== "all"
       ? [
           preferredSection,
-          ...(["fleet_ops", "slit_ops", "rm_ops", "coil_ops", "admin_hr", "overview"] as RbacGroupId[]).filter(
+          ...(["coil_ops", "slit_ops", "rm_ops", "admin_hr", "overview"] as RbacGroupId[]).filter(
             (g) => g !== preferredSection
           ),
         ]
-      : ["coil_ops", "slit_ops", "rm_ops", "fleet_ops", "admin_hr", "overview"];
+      : ["coil_ops", "slit_ops", "rm_ops", "admin_hr", "overview"];
 
   for (const group of orderedGroups) {
     for (const item of RBAC_MENUS_BY_GROUP[group]) {

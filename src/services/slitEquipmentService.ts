@@ -1,20 +1,20 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Slit/Film Equipment Inspection Service backed by Cloudflare D1 + SSE live updates.
+ * Zero Firebase Firestore imports or calls.
  */
 
+import { subscribeD1AdminEvent } from "./d1AdminClient";
 import {
-  collection,
-  doc,
-  setDoc,
-  deleteDoc,
-  onSnapshot,
-  writeBatch,
-  query,
-  orderBy,
-  limit,
-} from "firebase/firestore";
-import { dbSlit as db, handleFirestoreError, OperationType } from "./firebase";
+  d1SlitDeleteEquipmentItem,
+  d1SlitFetchEquipmentItems,
+  d1SlitFetchEquipmentLogs,
+  d1SlitRecordEquipmentInspection,
+  d1SlitSyncEquipmentItems,
+  d1SlitSyncEquipmentLogs,
+} from "./d1SlitClient";
 import { scheduleLocalStorageJsonWrite } from "../utils/asyncStorageCache";
 import type {
   EquipmentItem,
@@ -189,202 +189,137 @@ function sortLogsDesc(logs: InspectionLog[]): InspectionLog[] {
 let hasMigratedLocalEquipment = false;
 let hasMigratedLocalLogs = false;
 
-async function migrateLocalEquipmentToCloud(items: EquipmentItem[]): Promise<void> {
-  if (items.length === 0) return;
-  try {
-    const CHUNK_SIZE = 400;
-    for (let i = 0; i < items.length; i += CHUNK_SIZE) {
-      const slice = items.slice(i, i + CHUNK_SIZE);
-      const batch = writeBatch(db);
-      slice.forEach((item) => {
-        const payload = normalizeEquipmentItemPayload(item);
-        batch.set(
-          doc(db, SLIT_EQUIPMENT_ITEMS_COLLECTION, payload.id),
-          payload,
-          { merge: true }
-        );
-      });
-      await batch.commit();
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, SLIT_EQUIPMENT_ITEMS_COLLECTION);
-  }
-}
-
-async function migrateLocalLogsToCloud(logs: InspectionLog[]): Promise<void> {
-  if (logs.length === 0) return;
-  try {
-    const CHUNK_SIZE = 400;
-    for (let i = 0; i < logs.length; i += CHUNK_SIZE) {
-      const slice = logs.slice(i, i + CHUNK_SIZE);
-      const batch = writeBatch(db);
-      slice.forEach((log) => {
-        const payload = normalizeInspectionLogPayload(log);
-        batch.set(
-          doc(db, SLIT_EQUIPMENT_LOGS_COLLECTION, payload.id),
-          payload,
-          { merge: true }
-        );
-      });
-      await batch.commit();
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, SLIT_EQUIPMENT_LOGS_COLLECTION);
-  }
-}
-
 /**
- * Subscribe in real-time to the central shared Equipment Inspection master list
- * across all devices and URLs (not scoped to any User ID).
+ * Subscribe in real-time (via Cloudflare D1 + SSE) to the shared Equipment Inspection master list.
  */
 export function subscribeSlitEquipmentItems(
   onUpdate: (items: EquipmentItem[]) => void,
   onError?: (error: unknown) => void
 ): () => void {
-  const itemsQuery = query(collection(db, SLIT_EQUIPMENT_ITEMS_COLLECTION), limit(500));
+  let disposed = false;
 
-  return onSnapshot(
-    itemsQuery,
-    (snapshot) => {
-      const cloudItems: EquipmentItem[] = snapshot.docs.map((d) => {
-        const raw = d.data() as EquipmentItem;
-        return {
-          ...raw,
-          id: raw.id || d.id,
-          status: normalizeStatus(raw.status),
-          quantity: Number.isFinite(Number(raw.quantity)) ? Number(raw.quantity) : 1,
-        };
-      });
+  const fetchItems = async () => {
+    try {
+      const rawItems = await d1SlitFetchEquipmentItems<EquipmentItem>();
+      if (disposed) return;
 
-      // One-time safe migration: if server collection is empty and this browser
-      // has legacy localStorage-only items, push them to the central collection.
-      if (
-        !snapshot.metadata.fromCache &&
-        cloudItems.length === 0 &&
-        !hasMigratedLocalEquipment
-      ) {
+      const normalized: EquipmentItem[] = rawItems.map((raw) => ({
+        ...raw,
+        id: raw.id,
+        status: normalizeStatus(raw.status),
+        quantity: Number.isFinite(Number(raw.quantity)) ? Number(raw.quantity) : 1,
+      }));
+
+      if (normalized.length === 0 && !hasMigratedLocalEquipment) {
         hasMigratedLocalEquipment = true;
         const localLegacy = loadCachedEquipmentList();
         if (localLegacy.length > 0) {
-          void migrateLocalEquipmentToCloud(localLegacy);
+          const payloads = localLegacy.map(normalizeEquipmentItemPayload);
+          void d1SlitSyncEquipmentItems(payloads).catch(() => {});
           onUpdate(sortEquipmentDesc(localLegacy));
           return;
         }
       }
+      hasMigratedLocalEquipment = true;
 
-      if (!snapshot.metadata.fromCache) {
-        hasMigratedLocalEquipment = true;
-      }
-
-      const sorted = sortEquipmentDesc(cloudItems);
+      const sorted = sortEquipmentDesc(normalized);
       saveCachedEquipmentList(sorted);
       onUpdate(sorted);
-    },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, SLIT_EQUIPMENT_ITEMS_COLLECTION);
-      if (onError) onError(error);
+    } catch (error) {
+      if (disposed) return;
+      onError?.(error);
     }
-  );
+  };
+
+  void fetchItems();
+
+  const unsubSse = subscribeD1AdminEvent("d1_slit_equipment_updated", () => {
+    if (!disposed) {
+      void fetchItems();
+    }
+  });
+
+  return () => {
+    disposed = true;
+    unsubSse();
+  };
 }
 
 /**
- * Subscribe in real-time to the central shared Equipment Inspection history logs
- * across all devices and URLs (not scoped to any User ID).
+ * Subscribe in real-time (via Cloudflare D1 + SSE) to Equipment Inspection history logs.
  */
 export function subscribeSlitEquipmentLogs(
   onUpdate: (logs: InspectionLog[]) => void,
   onError?: (error: unknown) => void
 ): () => void {
-  const logsQuery = query(
-    collection(db, SLIT_EQUIPMENT_LOGS_COLLECTION),
-    orderBy("timestamp", "desc"),
-    limit(300)
-  );
+  let disposed = false;
 
-  return onSnapshot(
-    logsQuery,
-    (snapshot) => {
-      const cloudLogs: InspectionLog[] = snapshot.docs.map((d) => {
-        const raw = d.data() as InspectionLog;
-        return {
-          ...raw,
-          id: raw.id || d.id,
-          status: normalizeStatus(raw.status),
-          shift: raw.shift === "night" ? "night" : "day",
-        };
-      });
+  const fetchLogs = async () => {
+    try {
+      const rawLogs = await d1SlitFetchEquipmentLogs<InspectionLog>();
+      if (disposed) return;
 
-      if (
-        !snapshot.metadata.fromCache &&
-        cloudLogs.length === 0 &&
-        !hasMigratedLocalLogs
-      ) {
+      const normalized: InspectionLog[] = rawLogs.map((raw) => ({
+        ...raw,
+        id: raw.id,
+        status: normalizeStatus(raw.status),
+        shift: raw.shift === "night" ? "night" : "day",
+      }));
+
+      if (normalized.length === 0 && !hasMigratedLocalLogs) {
         hasMigratedLocalLogs = true;
         const localLegacy = loadCachedInspectionLogs();
         if (localLegacy.length > 0) {
-          void migrateLocalLogsToCloud(localLegacy);
+          const payloads = localLegacy.map(normalizeInspectionLogPayload);
+          void d1SlitSyncEquipmentLogs(payloads).catch(() => {});
           onUpdate(sortLogsDesc(localLegacy));
           return;
         }
       }
+      hasMigratedLocalLogs = true;
 
-      if (!snapshot.metadata.fromCache) {
-        hasMigratedLocalLogs = true;
-      }
-
-      const sorted = sortLogsDesc(cloudLogs);
+      const sorted = sortLogsDesc(normalized);
       saveCachedInspectionLogs(sorted);
       onUpdate(sorted);
-    },
-    (error) => {
-      handleFirestoreError(error, OperationType.LIST, SLIT_EQUIPMENT_LOGS_COLLECTION);
-      if (onError) onError(error);
+    } catch (error) {
+      if (disposed) return;
+      onError?.(error);
     }
-  );
+  };
+
+  void fetchLogs();
+
+  const unsubSse = subscribeD1AdminEvent("d1_slit_equipment_updated", () => {
+    if (!disposed) {
+      void fetchLogs();
+    }
+  });
+
+  return () => {
+    disposed = true;
+    unsubSse();
+  };
 }
 
 /**
- * Create or update an equipment item in the central Firestore collection.
+ * Create or update an equipment item in Cloudflare D1.
  */
 export async function saveSlitEquipmentItem(item: EquipmentItem): Promise<EquipmentItem> {
   const payload = normalizeEquipmentItemPayload(item);
-  try {
-    await setDoc(
-      doc(db, SLIT_EQUIPMENT_ITEMS_COLLECTION, payload.id),
-      payload,
-      { merge: true }
-    );
-    return payload;
-  } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.WRITE,
-      `${SLIT_EQUIPMENT_ITEMS_COLLECTION}/${payload.id}`
-    );
-    throw error;
-  }
+  await d1SlitSyncEquipmentItems([payload]);
+  return payload;
 }
 
 /**
- * Delete an equipment item from the central Firestore collection.
+ * Delete an equipment item from Cloudflare D1.
  */
 export async function deleteSlitEquipmentItem(id: string): Promise<void> {
   const docId = sanitizeDocId(id);
-  try {
-    await deleteDoc(doc(db, SLIT_EQUIPMENT_ITEMS_COLLECTION, docId));
-  } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.DELETE,
-      `${SLIT_EQUIPMENT_ITEMS_COLLECTION}/${docId}`
-    );
-    throw error;
-  }
+  await d1SlitDeleteEquipmentItem(docId);
 }
 
 /**
- * Atomically save a daily/shift inspection log and update the parent equipment item
- * in the central Firestore collections so every device sees the change in real-time.
+ * Save a daily/shift inspection log and update the parent equipment item in Cloudflare D1.
  */
 export async function recordSlitEquipmentInspection(
   updatedEquipment: EquipmentItem,
@@ -392,27 +327,6 @@ export async function recordSlitEquipmentInspection(
 ): Promise<{ equipment: EquipmentItem; log: InspectionLog }> {
   const equipmentPayload = normalizeEquipmentItemPayload(updatedEquipment);
   const logPayload = normalizeInspectionLogPayload(newLog);
-
-  try {
-    const batch = writeBatch(db);
-    batch.set(
-      doc(db, SLIT_EQUIPMENT_ITEMS_COLLECTION, equipmentPayload.id),
-      equipmentPayload,
-      { merge: true }
-    );
-    batch.set(
-      doc(db, SLIT_EQUIPMENT_LOGS_COLLECTION, logPayload.id),
-      logPayload,
-      { merge: true }
-    );
-    await batch.commit();
-    return { equipment: equipmentPayload, log: logPayload };
-  } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.WRITE,
-      `${SLIT_EQUIPMENT_ITEMS_COLLECTION}/${equipmentPayload.id}`
-    );
-    throw error;
-  }
+  await d1SlitRecordEquipmentInspection(equipmentPayload, logPayload);
+  return { equipment: equipmentPayload, log: logPayload };
 }

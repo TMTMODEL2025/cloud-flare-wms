@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useMemo, useState, useEffect, useRef } from "react";
+import React, { useMemo, useState, useRef } from "react";
 import {
   Users,
   Plus,
@@ -29,7 +29,6 @@ import {
   ChevronLeft,
   ChevronRight,
   X,
-  ClipboardList,
   Camera,
   Upload,
   Trash2,
@@ -58,12 +57,6 @@ import {
   resolveEmployeeAllowedSections,
   WMS_SECTIONS,
 } from "../utils/sectionPermissions";
-import {
-  MhDailyDutyRecord,
-  loadCachedMhDailyDuties,
-  subscribeToMhDailyDuties,
-} from "../services/forkliftDataService";
-import { DailyDutyAssignmentPanel } from "./DailyDutyAssignmentPanel";
 import { EmployeeRbacModal } from "./EmployeeRbacModal";
 import { useAuth } from "../contexts/AuthContext";
 import { useMenuPermission } from "../hooks/useMenuPermission";
@@ -197,7 +190,7 @@ export function EmployeeManagement({
   const isPositionMode = groupBy === "position";
   const tableColSpan = hideAssignedVehicleColumn ? 9 : 10;
   const { currentUser } = useAuth();
-  const activeRbacSubMenuId = lockedDepartment ? "mh.employees" : "admin.workforce";
+  const activeRbacSubMenuId = "admin.workforce";
   const menuPerm = useMenuPermission(activeRbacSubMenuId);
   const canMutateEmployees = menuPerm.canOperate || menuPerm.canApprove;
   const canManageRbac = !lockedDepartment && (menuPerm.canOperate || menuPerm.canApprove);
@@ -230,19 +223,6 @@ export function EmployeeManagement({
   // In-place confirmation state for Deactivation
   const [confirmingDeactivateId, setConfirmingDeactivateId] = useState<string | null>(null);
 
-  // Active Sub-Tab: Employee Registry vs Daily Duty Assignment (Supervisor)
-  const [activeSubTab, setActiveSubTab] = useState<"registry" | "daily_duty">("registry");
-  const [dailyDuties, setDailyDuties] = useState<MhDailyDutyRecord[]>(() =>
-    loadCachedMhDailyDuties()
-  );
-
-  useEffect(() => {
-    const unsub = subscribeToMhDailyDuties((cloudRecords) => {
-      setDailyDuties(cloudRecords);
-    });
-    return () => unsub();
-  }, []);
-
   // Toast feedback
   const [toastMessage, setToastMessage] = useState<{ text: string; type: "success" | "error" } | null>(null);
 
@@ -257,18 +237,6 @@ export function EmployeeManagement({
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   }, []);
-
-  // Today's Daily Duty lookup by employeeId / employeeName
-  const todayDailyDutyMap = useMemo(() => {
-    const map = new Map<string, MhDailyDutyRecord>();
-    dailyDuties
-      .filter((d) => d.workingDate === todayDate)
-      .forEach((d) => {
-        if (d.employeeId) map.set(d.employeeId.trim().toLowerCase(), d);
-        if (d.employeeName) map.set(d.employeeName.trim().toLowerCase(), d);
-      });
-    return map;
-  }, [dailyDuties, todayDate]);
 
   // Active assignment lookup for drivers on today's working date
   const activeDriverAssignmentMap = useMemo(() => {
@@ -862,70 +830,6 @@ export function EmployeeManagement({
         </div>
       )}
 
-      {/* Sub-Navigation Tabs: Registry vs Daily Duty Assignment */}
-      {!hideSubTabs && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[#d9e0e5] bg-white px-3.5 py-2 shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:border-[#1e3a5f] dark:bg-[#111e38] dark:shadow-none">
-          <div
-            role="tablist"
-            aria-label="Employee Management Views"
-            className="inline-flex h-[30px] items-stretch overflow-hidden rounded-[4px] border border-[#b9c9d2] divide-x divide-[#b9c9d2] dark:border-[#1e3a5f] dark:divide-[#1e3a5f]"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeSubTab === "registry"}
-              onClick={() => setActiveSubTab("registry")}
-              className={`inline-flex items-center gap-1.5 px-3 !text-[12px] font-semibold !leading-none whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                activeSubTab === "registry"
-                  ? "bg-[#087eaf] text-white"
-                  : "bg-white text-[#1d2d3e] hover:bg-[#edf7fb] dark:bg-[#0c1930] dark:text-slate-200 dark:hover:bg-[#152b4f]"
-              }`}
-            >
-              <Users size={13} />
-              <span>ทำเนียบพนักงาน (Employee Registry)</span>
-              <span className="font-mono text-[11px] font-semibold opacity-85 tabular-nums">
-                ({scopedEmployees.length})
-              </span>
-            </button>
-
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeSubTab === "daily_duty"}
-              onClick={() => setActiveSubTab("daily_duty")}
-              className={`inline-flex items-center gap-1.5 px-3 !text-[12px] font-semibold !leading-none whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                activeSubTab === "daily_duty"
-                  ? "bg-[#087eaf] text-white"
-                  : "bg-white text-[#1d2d3e] hover:bg-[#edf7fb] dark:bg-[#0c1930] dark:text-slate-200 dark:hover:bg-[#152b4f]"
-              }`}
-            >
-              <ClipboardList size={13} />
-              <span>มอบหมายงานประจำวัน (หัวหน้างาน)</span>
-              <span className="font-mono text-[11px] font-semibold opacity-85 tabular-nums">
-                ({dailyDuties.filter((d) => d.workingDate === todayDate).length} คน)
-              </span>
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1.5 text-[11.5px] text-[#5b6770] dark:text-slate-400">
-            <span>วันที่ปัจจุบัน:</span>
-            <span className="font-mono font-semibold text-[#1d2d3e] tabular-nums dark:text-slate-200">
-              {todayDate}
-            </span>
-          </div>
-        </div>
-      )}
-
-      {!hideSubTabs && activeSubTab === "daily_duty" ? (
-        <DailyDutyAssignmentPanel
-          employees={employees}
-          vehicles={vehicles}
-          duties={dailyDuties}
-          onDutiesChange={setDailyDuties}
-          defaultDate={todayDate}
-        />
-      ) : (
-        <>
       {!hasActiveAdmin && (
         <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[6px] border border-amber-300 bg-amber-50 px-3.5 py-2 text-[12px] text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-100">
           <div className="flex items-center gap-2 min-w-0">
@@ -1330,9 +1234,6 @@ export function EmployeeManagement({
                       group.employees.map((emp, index) => {
                         const isInactive = emp.employmentStatus === "Inactive";
                         const todayAssignment = activeDriverAssignmentMap.get(emp.employeeId);
-                        const todayDuty =
-                          todayDailyDutyMap.get((emp.employeeId || "").trim().toLowerCase()) ||
-                          todayDailyDutyMap.get((emp.employeeName || "").trim().toLowerCase());
                         const rowNumber = index + 1;
                         const isConfirming = confirmingDeactivateId === emp.employeeId;
 
@@ -1385,15 +1286,7 @@ export function EmployeeManagement({
                                   <div className="text-[12px] font-semibold leading-snug text-[#1d2d3e] dark:text-slate-100">
                                     {emp.employeeName}
                                   </div>
-                                  {todayDuty && (
-                                    <div className="text-[10.5px] font-semibold leading-tight text-[#087eaf] dark:text-[#38bdf8]">
-                                      {todayDuty.team} · {todayDuty.shift} · {todayDuty.workArea}
-                                      {todayDuty.vehicleNumber && todayDuty.vehicleNumber !== "-"
-                                        ? ` · รถ ${todayDuty.vehicleNumber}`
-                                        : ""}
-                                    </div>
-                                  )}
-                                  {!todayDuty && isDriverRole(emp.role) && todayAssignment && (
+                                  {isDriverRole(emp.role) && todayAssignment && (
                                     <div className="flex items-center gap-1 text-[10.5px] font-medium leading-tight text-[#087eaf] dark:text-[#38bdf8]">
                                       <Truck size={10} />
                                       <span>
@@ -1465,21 +1358,7 @@ export function EmployeeManagement({
 
                             {!hideAssignedVehicleColumn && (
                               <td className="!px-2.5 !py-1.5 whitespace-nowrap">
-                                {todayDuty ? (
-                                  <div className="leading-tight">
-                                    <div className="inline-flex items-center gap-1 font-mono text-[11.5px] font-bold text-[#087eaf] dark:text-[#38bdf8]">
-                                      <Truck size={11} />
-                                      <span>
-                                        {todayDuty.vehicleNumber && todayDuty.vehicleNumber !== "-"
-                                          ? todayDuty.vehicleNumber
-                                          : "ไม่ระบุรถ"}
-                                      </span>
-                                    </div>
-                                    <div className="text-[10.5px] text-[#6a6d70] dark:text-slate-400">
-                                      {todayDuty.team} · {todayDuty.shift} · {todayDuty.workArea}
-                                    </div>
-                                  </div>
-                                ) : isDriverRole(emp.role) ? (
+                                {isDriverRole(emp.role) ? (
                                   todayAssignment ? (
                                     <div className="leading-tight">
                                       <div className="inline-flex items-center gap-1 font-mono text-[11.5px] font-bold text-[#087eaf] dark:text-[#38bdf8]">
@@ -1632,8 +1511,6 @@ export function EmployeeManagement({
           </div>
         </div>
       </section>
-      </>
-      )}
 
       {/* MODAL: ADD EMPLOYEE */}
       {showAddModal && (

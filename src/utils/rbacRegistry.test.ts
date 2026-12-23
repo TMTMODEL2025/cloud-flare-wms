@@ -20,11 +20,11 @@ import {
   toggleSubMenuInDraft,
 } from "./rbacRegistry";
 
-test("Master RBAC Registry covers all 6 groups and exact 50 sub-menus", () => {
-  assert.equal(RBAC_GROUPS.length, 6);
-  assert.equal(TOTAL_RBAC_MENU_COUNT, 50);
+test("Master RBAC Registry covers all 5 active groups and exact 36 sub-menus", () => {
+  assert.equal(RBAC_GROUPS.length, 5);
+  assert.equal(TOTAL_RBAC_MENU_COUNT, 36);
   assert.equal(RBAC_MENUS_BY_GROUP.overview.length, 1);
-  assert.equal(RBAC_MENUS_BY_GROUP.fleet_ops.length, 14);
+  assert.equal(RBAC_MENUS_BY_GROUP.fleet_ops.length, 0);
   assert.equal(RBAC_MENUS_BY_GROUP.slit_ops.length, 13);
   assert.equal(RBAC_MENUS_BY_GROUP.rm_ops.length, 8);
   assert.equal(RBAC_MENUS_BY_GROUP.coil_ops.length, 7);
@@ -32,7 +32,7 @@ test("Master RBAC Registry covers all 6 groups and exact 50 sub-menus", () => {
 
   // All IDs unique
   const uniqueIds = new Set(RBAC_MENU_REGISTRY.map((m) => m.id));
-  assert.equal(uniqueIds.size, 50);
+  assert.equal(uniqueIds.size, 36);
 });
 
 test("Default Department Matrix enforces exact scopes for Coil, Film, MH, SSRM, A&I, and Admin/Executive", () => {
@@ -54,12 +54,11 @@ test("Default Department Matrix enforces exact scopes for Coil, Film, MH, SSRM, 
   assert.equal(getSubMenuActionFlags(filmPerms, "overview.dashboard").isReadOnly, true);
   assert.equal(canAccessSubMenu(filmPerms, "coil.inbound"), false);
 
-  // MH Driver: 14 MH menus only (no Overview -> saves Dashboard Firestore reads!)
-  const mhPerms = buildDefaultPermissionsForEmployee({ role: "Forklift Driver", department: "MH" });
-  assert.equal(canAccessSubMenu(mhPerms, "mh.transport"), true);
-  assert.equal(canAccessSubMenu(mhPerms, "mh.ev_charging"), true);
-  assert.equal(canAccessSubMenu(mhPerms, "overview.dashboard"), false);
-  assert.equal(canAccessSubMenu(mhPerms, "coil.inbound"), false);
+  // Unmapped / removed MH department falls back safely to Overview read-only
+  const fallbackPerms = buildDefaultPermissionsForEmployee({ role: "Forklift Driver", department: "MH" });
+  assert.equal(canAccessSubMenu(fallbackPerms, "mh.transport"), false);
+  assert.equal(canAccessSubMenu(fallbackPerms, "overview.dashboard"), true);
+  assert.equal(canAccessSubMenu(fallbackPerms, "coil.inbound"), false);
 
   // SSRM Operator: 8 RM menus only
   const rmPerms = buildDefaultPermissionsForEmployee({ role: "Operator", department: "SSRM" });
@@ -76,9 +75,9 @@ test("Default Department Matrix enforces exact scopes for Coil, Film, MH, SSRM, 
   assert.equal(canAccessSubMenu(aiPerms, "overview.dashboard"), true);
   assert.equal(getSubMenuActionFlags(aiPerms, "overview.dashboard").isReadOnly, true);
 
-  // Executive / Admin & Workforce / Manager: ALL 50 menus, ALL actions
+  // Executive / Admin & Workforce / Manager: ALL 36 active menus, ALL actions
   const execPerms = buildDefaultPermissionsForEmployee({ role: "Other", department: "Executive" });
-  assert.equal(Object.keys(execPerms).length, 50);
+  assert.equal(Object.keys(execPerms).length, 36);
   assert.equal(canPerformSubMenuAction(execPerms, "coil.outbound", "approve"), true);
   assert.equal(canPerformSubMenuAction(execPerms, "admin.workforce", "approve"), true);
 });
@@ -128,8 +127,6 @@ test("Self-lockout protection prevents Admin from removing admin.workforce from 
 
 test("Navigation resolution maps activeMenu + subTab accurately across all modules", () => {
   assert.equal(resolveSubMenuIdFromNavigation({ activeMenu: "dashboard" }), "overview.dashboard");
-  assert.equal(resolveSubMenuIdFromNavigation({ activeMenu: "transport" }), "mh.transport");
-  assert.equal(resolveSubMenuIdFromNavigation({ activeMenu: "ev-charging" }), "mh.ev_charging");
   assert.equal(
     resolveSubMenuIdFromNavigation({ activeMenu: "slit", slitMode: "operator_receive" }),
     "slit.inbound_outbound"
@@ -169,8 +166,8 @@ test("Modal draft helpers enforce view dependency and group toggling", () => {
   assert.equal(Object.keys(draft).length, 7);
   assert.deepEqual(deriveAllowedSectionsFromPermissions(draft), ["coil_ops"]);
 
-  // Admin full permissions enables all 50 menus
+  // Admin full permissions enables all 36 active menus
   const full = buildAdminFullPermissions();
-  assert.equal(Object.keys(full).length, 50);
-  assert.equal(deriveAllowedSectionsFromPermissions(full).length, 6);
+  assert.equal(Object.keys(full).length, 36);
+  assert.equal(deriveAllowedSectionsFromPermissions(full).length, 5);
 });
