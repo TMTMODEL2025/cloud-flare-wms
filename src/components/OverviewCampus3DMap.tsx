@@ -79,9 +79,9 @@ const CAMERA_PRESETS: Record<
   CameraPresetId,
   { pos: [number, number, number]; target: [number, number, number] }
 > = {
-  iso: { pos: [1.5, 21.5, 28.5], target: [0.6, 0.2, 2.2] },
-  top: { pos: [0.4, 38.5, 7.6], target: [0.4, 0, 1.8] },
-  low: { pos: [-14.0, 10.5, 24.5], target: [1.5, 0.5, 2.3] },
+  iso: { pos: [0.6, 21.5, 28.0], target: [0.0, 0.2, 1.4] },
+  top: { pos: [0.0, 38.0, 7.2], target: [0.0, 0, 1.2] },
+  low: { pos: [-13.5, 10.5, 24.5], target: [0.8, 0.5, 1.6] },
 };
 
 const MODULE_META: Record<
@@ -983,7 +983,7 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
                 ผังอาคารคลังสินค้า 3D
               </h2>
               <span className="!text-[11px] text-slate-500 dark:text-slate-400">
-                5 อาคารหลัก · ชี้ดูสรุป คลิกดูรายละเอียด
+                6 อาคารหลัก · ชี้ดูสรุป คลิกดูรายละเอียด
               </span>
             </div>
             <div className="!text-[11px] text-slate-500 dark:text-slate-400 truncate">
@@ -996,7 +996,7 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         <div className="flex flex-wrap items-center gap-3 shrink-0">
           <div className="text-right">
             <div className="!text-[10px] text-slate-500 dark:text-slate-400 leading-none mb-0.5">
-              คงคลังรวมใน 5 อาคาร
+              คงคลังรวมใน 6 อาคาร
             </div>
             <div className="!text-[14px] font-bold text-slate-900 dark:text-slate-100 tabular-nums leading-none">
               {allLoaded ? `${formatTons(aggregation.totalUsedTons, 1)} ตัน` : "กำลังโหลด..."}

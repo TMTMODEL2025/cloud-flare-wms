@@ -13,7 +13,7 @@ import { SlitWarehouseSpaceCloudDoc } from "../services/slitDataService";
 import { parseCoilLocationTo3D } from "../components/coil3d/coilWarehouseLayout";
 import { parseFac03StackLocation } from "../components/RmWarehouse3DView";
 
-export type CampusBuildingId = "03" | "H" | "I" | "E" | "F";
+export type CampusBuildingId = "05" | "03" | "H" | "I" | "E" | "F";
 export type CampusModuleKey = "coil" | "slit" | "rm";
 export type CampusLoadLevel = "normal" | "moderate" | "warning" | "critical";
 
@@ -80,18 +80,34 @@ export interface CampusOverviewAggregation {
   unassignedRmCount: number;
 }
 
-export const CAMPUS_MAP_IMAGE_URL = "/assets/aistudio/_____03_RM__2b152398.png";
-export const CAMPUS_MAP_WORLD_WIDTH = 48;
-export const CAMPUS_MAP_WORLD_DEPTH = 27; // Exact 16:9 ratio matching 1920x1080
+export const CAMPUS_MAP_IMAGE_URL = "/assets/aistudio/campus_aerial_clean.png";
+export const CAMPUS_MAP_WORLD_WIDTH = 41.8;
+export const CAMPUS_MAP_WORLD_DEPTH = 27; // Exact ratio matching 1672x1080 clean aerial map
 
 export const CAMPUS_BUILDING_PLACEMENTS: CampusBuildingPlacement[] = [
+  {
+    id: "05",
+    shortCode: "05",
+    nameTh: "อาคาร 05 (ม้วน)",
+    categoryLabel: "เหล็กม้วน",
+    subtitleTh: "คลังจัดเก็บเหล็กม้วน อาคาร 05 (โซน 05)",
+    u: 0.1564,
+    v: 0.3462,
+    width: 2.94,
+    depth: 2.06,
+    shellHeight: 2.0,
+    rotY: 0.4411,
+    modules: ["coil"],
+    defaultCapacityTons: 650,
+    accentHex: "#0284c7",
+  },
   {
     id: "03",
     shortCode: "03",
     nameTh: "อาคาร 03 (RM)",
     categoryLabel: "เหล็กแผ่น RM",
     subtitleTh: "คลังจัดเก็บเหล็กแผ่นตัด (FAC03/1 – FAC03/3)",
-    u: 0.2165,
+    u: 0.1936,
     v: 0.5597,
     width: 5.3,
     depth: 4.12,
@@ -107,7 +123,7 @@ export const CAMPUS_BUILDING_PLACEMENTS: CampusBuildingPlacement[] = [
     nameTh: "อาคาร H (ม้วนและฟิล์ม)",
     categoryLabel: "เหล็กม้วน & ฟิล์ม",
     subtitleTh: "เหล็กม้วน (H7, H9–H10) และเหล็กสลิต/ฟิล์ม (อาคาร H)",
-    u: 0.4355,
+    u: 0.4451,
     v: 0.791,
     width: 5.86,
     depth: 1.48,
@@ -123,7 +139,7 @@ export const CAMPUS_BUILDING_PLACEMENTS: CampusBuildingPlacement[] = [
     nameTh: "อาคาร I (ฟิล์ม)",
     categoryLabel: "เหล็กสลิต / ฟิล์ม",
     subtitleTh: "โซนจัดเก็บฟิล์มสลิตวัตถุดิบรองรับงานแปรรูป (อาคาร I)",
-    u: 0.5075,
+    u: 0.5278,
     v: 0.547,
     width: 2.12,
     depth: 1.43,
@@ -139,7 +155,7 @@ export const CAMPUS_BUILDING_PLACEMENTS: CampusBuildingPlacement[] = [
     nameTh: "อาคาร E (ม้วนและฟิล์ม)",
     categoryLabel: "เหล็กม้วน & ฟิล์ม",
     subtitleTh: "เหล็กม้วน (E7–E8) และเหล็กสลิต/ฟิล์ม (E9, E10)",
-    u: 0.5945,
+    u: 0.6277,
     v: 0.5795,
     width: 10.33,
     depth: 1.76,
@@ -155,7 +171,7 @@ export const CAMPUS_BUILDING_PLACEMENTS: CampusBuildingPlacement[] = [
     nameTh: "อาคาร F (ฟิล์ม)",
     categoryLabel: "เหล็กสลิต / ฟิล์ม",
     subtitleTh: "คลังฟิล์มสลิตเกรดพรีเมียมและงานส่งมอบด่วน (อาคาร F)",
-    u: 0.793,
+    u: 0.8556,
     v: 0.4985,
     width: 4.74,
     depth: 1.61,
@@ -256,6 +272,8 @@ export function buildCampusBuildingSnapshots({
     rmLayouts && rmLayouts.length > 0 ? rmLayouts : DEFAULT_RM_LAYOUT_ZONES;
 
   // --- 1. Aggregate active (non-issued) Coil stock by building group ---
+  let coil05Tons = 0;
+  let coil05Count = 0;
   let coilE7E8Tons = 0;
   let coilE7E8Count = 0;
   let coilH7Tons = 0;
@@ -275,7 +293,10 @@ export function buildCampusBuildingSnapshots({
       continue;
     }
     const parsed = parseCoilLocationTo3D(rawLoc);
-    if (parsed.groupId === "E7-E8") {
+    if (parsed.groupId === "05") {
+      coil05Tons += tons;
+      coil05Count++;
+    } else if (parsed.groupId === "E7-E8") {
       coilE7E8Tons += tons;
       coilE7E8Count++;
     } else if (parsed.groupId === "H7") {
@@ -290,6 +311,11 @@ export function buildCampusBuildingSnapshots({
     }
   }
 
+  const coil05Cap = sumCoilZoneCapacity(
+    activeCoilLayouts,
+    (code) => code.startsWith("05") || code === "5" || code.startsWith("FAC05"),
+    650
+  );
   const coilE7E8Cap = sumCoilZoneCapacity(
     activeCoilLayouts,
     (code) => code.startsWith("E7") || code.startsWith("E8") || code.startsWith("CL1") || code.startsWith("CL2"),
@@ -381,7 +407,25 @@ export function buildCampusBuildingSnapshots({
     let totalUnits = 0;
     let unitSummary = "";
 
-    if (placement.id === "03") {
+    if (placement.id === "05") {
+      usedTons = coil05Tons;
+      maxCapacityTons = coil05Cap;
+      totalUnits = coil05Count;
+      unitSummary = `${coil05Count.toLocaleString("en-US")} ม้วน`;
+      subZones = [
+        {
+          id: "coil-05",
+          label: "เหล็กม้วน อาคาร 05",
+          module: "coil",
+          moduleLabel: "เหล็กม้วน",
+          usedTons: coil05Tons,
+          maxCapacityTons: coil05Cap,
+          occupancyPct: pct(coil05Tons, coil05Cap),
+          units: coil05Count,
+          unitLabel: "ม้วน",
+        },
+      ];
+    } else if (placement.id === "03") {
       usedTons = rmEffectiveTons;
       maxCapacityTons = rmTotalCap;
       totalUnits = rmEffectiveCount;
