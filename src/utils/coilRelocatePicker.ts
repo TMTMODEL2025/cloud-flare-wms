@@ -2,13 +2,26 @@ import { CoilStockRecord } from "../services/coilDataService";
 import {
   BUILDING_GROUPS,
   BuildingGroupId,
+  MACHINE_FRONT_STAGING_GROUP_ID,
+  MACHINE_FRONT_STAGING_SPOTS,
+  MachineFrontStagingSpot,
   RowLevelRecommendation,
   StackLevel,
   getRowLevelOccupancy,
   hasAssignedWarehouseLocation,
+  isMachineFrontStagingLocation,
+  normalizeMachineFrontStagingLocation,
   parseCoilLocationTo3D,
   resolveRowCoilPlacements,
 } from "../components/coil3d/coilWarehouseLayout";
+
+export {
+  MACHINE_FRONT_STAGING_GROUP_ID,
+  MACHINE_FRONT_STAGING_SPOTS,
+  isMachineFrontStagingLocation,
+  normalizeMachineFrontStagingLocation,
+};
+export type { MachineFrontStagingSpot };
 
 export type RelocateSlotState = "available" | "occupied" | "unsupported";
 
@@ -77,7 +90,12 @@ export function evaluateRelocatePickerRow(
 
   // Resolve exact coil -> (level, seq) mapping for 2D slot labels & tooltips
   const rowCoils = remainingCoils
-    .filter((c) => c.status !== "issued" && hasAssignedWarehouseLocation(c.location))
+    .filter(
+      (c) =>
+        c.status !== "issued" &&
+        hasAssignedWarehouseLocation(c.location) &&
+        !isMachineFrontStagingLocation(c.location)
+    )
     .filter((c) => {
       const p = parseCoilLocationTo3D(c.location);
       return p.door === cleanDoor && p.row === occupancy.row;
@@ -159,6 +177,8 @@ export function computeRelocateOccupancyCounts(
   byGroup: Record<string, number>;
   byDoor: Record<string, number>;
   byDoorRow: Record<string, number>;
+  byStagingSpot: Record<string, number>;
+  stagingTotal: number;
 } {
   const movingSet = new Set(
     movingBatches.map((b) => String(b || "").trim().toUpperCase()).filter(Boolean)
@@ -166,11 +186,21 @@ export function computeRelocateOccupancyCounts(
   const byGroup: Record<string, number> = {};
   const byDoor: Record<string, number> = {};
   const byDoorRow: Record<string, number> = {};
+  const byStagingSpot: Record<string, number> = {};
+  let stagingTotal = 0;
 
   for (const coil of activeCoils) {
     if (coil.status === "issued") continue;
     if (movingSet.has(String(coil.batch || "").trim().toUpperCase())) continue;
     if (!hasAssignedWarehouseLocation(coil.location)) continue;
+
+    const stagingCode = normalizeMachineFrontStagingLocation(coil.location);
+    if (stagingCode) {
+      byStagingSpot[stagingCode] = (byStagingSpot[stagingCode] || 0) + 1;
+      stagingTotal += 1;
+      continue;
+    }
+
     const parsed = parseCoilLocationTo3D(coil.location);
     byGroup[parsed.groupId] = (byGroup[parsed.groupId] || 0) + 1;
     byDoor[parsed.door] = (byDoor[parsed.door] || 0) + 1;
@@ -178,5 +208,5 @@ export function computeRelocateOccupancyCounts(
     byDoorRow[drKey] = (byDoorRow[drKey] || 0) + 1;
   }
 
-  return { byGroup, byDoor, byDoorRow };
+  return { byGroup, byDoor, byDoorRow, byStagingSpot, stagingTotal };
 }

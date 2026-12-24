@@ -38,6 +38,10 @@ import {
   CoilInboundPlanDateDoc,
   buildDateShardedInboundDocs,
 } from "../utils/coilInboundPlan";
+import {
+  isMachineFrontStagingLocation,
+  normalizeMachineFrontStagingLocation,
+} from "../components/coil3d/coilWarehouseLayout";
 
 // ============================================================================
 // Steel Coil Collections (Backed by Cloudflare D1; original names kept for cache keys)
@@ -202,6 +206,8 @@ export interface CoilStagingOrder {
   officeConfirmedAt?: string;
   officeConfirmedBy?: string;
   officeConfirmedBatches?: string[];
+  storageEQuota?: number;
+  storageHQuota?: number;
   pasteSequence?: number;
   updatedAt: string;
 }
@@ -1157,6 +1163,18 @@ function sanitizeCoilStagingPayload(order: CoilStagingOrder): CoilStagingOrder {
     officeConfirmedBatches:
       order.officeConfirmed && cleanOfficeConfirmedBatches.length > 0
         ? cleanOfficeConfirmedBatches
+        : undefined,
+    storageEQuota:
+      typeof order.storageEQuota === "number" &&
+      Number.isFinite(order.storageEQuota) &&
+      order.storageEQuota >= 0
+        ? Math.round(order.storageEQuota)
+        : undefined,
+    storageHQuota:
+      typeof order.storageHQuota === "number" &&
+      Number.isFinite(order.storageHQuota) &&
+      order.storageHQuota >= 0
+        ? Math.round(order.storageHQuota)
         : undefined,
     pasteSequence:
       typeof order.pasteSequence === "number" && Number.isFinite(order.pasteSequence)
@@ -2281,6 +2299,181 @@ export async function deleteCoilStockFromCloud(id: string): Promise<void> {
   );
 }
 
+/**
+ * Updates an existing Coil Stock record in Cloudflare D1 (supporting Batch rename,
+ * field corrections, and Layout updates) plus optional linked Staging Order sync
+ * and transaction audit logging — with zero DB schema changes.
+ */
+export async function updateCoilStockRecordInCloud(params: {
+  originalRecord: CoilStockRecord;
+  updates: Partial<CoilStockRecord>;
+  updatedStagingOrders?: CoilStagingOrder[];
+  remark?: string;
+}): Promise<{ updatedRecord: CoilStockRecord; deletedOldId?: string }> {
+  const { originalRecord, updates, updatedStagingOrders = [], remark } = params;
+  const oldBatch = String(originalRecord.batch || "").trim().toUpperCase();
+  const nextBatch = String(updates.batch ?? originalRecord.batch ?? "")
+    .trim()
+    .toUpperCase()
+    .slice(0, 64);
+  const isBatchRenamed = Boolean(oldBatch && nextBatch && oldBatch !== nextBatch);
+
+  const rawLoc = String(updates.location ?? originalRecord.location ?? "-").trim();
+  const normalizedStaging = normalizeMachineFrontStagingLocation(rawLoc);
+  const nextLocation =
+    !rawLoc || rawLoc === "-" ? "-" : normalizedStaging || rawLoc.toUpperCase().slice(0, 64);
+  const prevLoc = String(originalRecord.location || "-").trim() || "-";
+  const isLocationChanged = nextLocation !== prevLoc;
+
+  const { timestamp } = formatNowTimestamp();
+  const nextDocId = sanitizeDocId(`COIL-${nextBatch}`);
+  const oldDocId = sanitizeDocId(originalRecord.id || `COIL-${oldBatch}`);
+
+  const updatedRecord = sanitizeCoilStockPayload({
+    ...originalRecord,
+    ...updates,
+    id: nextDocId,
+    batch: nextBatch,
+    location: nextLocation,
+    previousLocation: isLocationChanged ? prevLoc : originalRecord.previousLocation,
+    scanTimestamp:
+      originalRecord.scanTimestamp || (nextLocation !== "-" ? timestamp : ""),
+    updatedAt: new Date().toISOString(),
+  });
+
+  const deleteIds =
+    isBatchRenamed && oldDocId && oldDocId !== nextDocId ? [oldDocId] : [];
+
+  const txRemark =
+    remark ||
+    (isBatchRenamed
+      ? `แก้ไขรหัส Batch ${oldBatch} → ${nextBatch}${
+          isLocationChanged ? ` (Layout: ${prevLoc} → ${nextLocation})` : ""
+        }`
+      : isLocationChanged
+      ? `อัปเดต Layout สต๊อกจาก ${prevLoc} เป็น ${nextLocation}`
+      : `แก้ไขข้อมูลสต๊อก Batch ${nextBatch}`);
+
+  const txPayload = sanitizeCoilTransactionPayload({
+    txType: isLocationChanged && !isBatchRenamed ? "relocate" : "adjust",
+    batch: updatedRecord.batch,
+    coilNo: updatedRecord.coilNo,
+    weightKg: updatedRecord.weightKg,
+    fromLocation: prevLoc,
+    toLocation: nextLocation,
+    grade: updatedRecord.grade,
+    thickness: updatedRecord.certThickness,
+    width: updatedRecord.width,
+    manufacturer: updatedRecord.manufacturer,
+    remark: txRemark,
+    timestamp,
+  });
+
+  if (isBatchRenamed && oldBatch) {
+    removeLocalCoilStockOverrides([oldBatch]);
+  }
+  upsertLocalCoilStockOverrides([updatedRecord]);
+
+  const cached = getAnyCoilCache<CoilStockRecord[]>(COIL_STOCK_COLLECTION);
+  if (cached) {
+    const filtered = cached.filter(
+      (r) =>
+        r.id !== oldDocId &&
+        r.id !== nextDocId &&
+        String(r.batch || "").trim().toUpperCase() !== oldBatch &&
+        String(r.batch || "").trim().toUpperCase() !== nextBatch
+    );
+    setCoilCache(COIL_STOCK_COLLECTION, [updatedRecord, ...filtered]);
+  }
+  prependCoilTxMemoryCache([txPayload]);
+
+  if (updatedStagingOrders.length > 0) {
+    upsertLocalCoilStagingOverrides(updatedStagingOrders);
+    upsertCoilStagingMemoryCache(updatedStagingOrders);
+  }
+
+  const committed = await runCoilD1WriteWithGuard(
+    async () => {
+      const jobs: Array<Promise<unknown>> = [
+        d1CoilSyncStock({ upserts: [updatedRecord], deleteIds }),
+        d1CoilSyncTransactions([txPayload]),
+      ];
+      if (updatedStagingOrders.length > 0) {
+        jobs.push(
+          d1CoilSyncStaging({
+            mode: "merge",
+            orders: updatedStagingOrders,
+          })
+        );
+      }
+      await Promise.all(jobs);
+    },
+    `${COIL_STOCK_COLLECTION}/${updatedRecord.id}`
+  );
+
+  if (committed) {
+    removeLocalCoilStockOverrides([updatedRecord.batch]);
+    if (updatedStagingOrders.length > 0) {
+      removeLocalCoilStagingOverrides(updatedStagingOrders.map((o) => o.orderNo));
+    }
+  }
+
+  return {
+    updatedRecord,
+    deletedOldId: deleteIds.length > 0 ? oldDocId : undefined,
+  };
+}
+
+/**
+ * Deletes one or multiple Coil Stock records from Cloudflare D1 in a single batched sync
+ * and updates local caches consistently.
+ */
+export async function deleteCoilStockBatchesInCloud(
+  records: CoilStockRecord[]
+): Promise<{ deletedCount: number; deletedBatches: string[] }> {
+  if (!records || records.length === 0) {
+    return { deletedCount: 0, deletedBatches: [] };
+  }
+
+  const deleteIdSet = new Set<string>();
+  const batchSet = new Set<string>();
+  for (const rec of records) {
+    const batchKey = String(rec.batch || "").trim().toUpperCase();
+    if (batchKey) {
+      batchSet.add(batchKey);
+      deleteIdSet.add(sanitizeDocId(`COIL-${batchKey}`));
+    }
+    if (rec.id) {
+      deleteIdSet.add(sanitizeDocId(rec.id));
+    }
+  }
+
+  const deleteIds = Array.from(deleteIdSet);
+  const deletedBatches = Array.from(batchSet);
+
+  removeLocalCoilStockOverrides(deletedBatches);
+  const cached = getAnyCoilCache<CoilStockRecord[]>(COIL_STOCK_COLLECTION);
+  if (cached) {
+    setCoilCache(
+      COIL_STOCK_COLLECTION,
+      cached.filter(
+        (r) =>
+          !deleteIdSet.has(sanitizeDocId(r.id)) &&
+          !batchSet.has(String(r.batch || "").trim().toUpperCase())
+      )
+    );
+  }
+
+  await runCoilD1WriteWithGuard(
+    async () => {
+      await d1CoilSyncStock({ upserts: [], deleteIds });
+    },
+    COIL_STOCK_COLLECTION
+  );
+
+  return { deletedCount: deletedBatches.length, deletedBatches };
+}
+
 export interface ClearCoilDataResult {
   deletedCounts: {
     stock: number;
@@ -2436,6 +2629,9 @@ export function isValidScannedCoilLocation(loc: unknown): boolean {
   if (!s || s === "-" || s === "SAP-STOCK" || s === "2E09" || s === "2E07" || /^2000+/.test(s)) {
     return false;
   }
+  if (isMachineFrontStagingLocation(s)) {
+    return true;
+  }
   if (/[\u0E00-\u0E7F]/.test(s)) return false;
   if (/^\d+(\.\d+)?$/.test(s)) return false;
   if (s.length > 24) return false;
@@ -2498,7 +2694,8 @@ export async function importCoilSapStockToCloud(params: {
     const hasCorruptedFields =
       rec.manufacturer === "AUTOSK" ||
       rec.manufacturer === "NONSK" ||
-      /[\u0E00-\u0E7F]/.test(String(rec.location || ""));
+      (/[\u0E00-\u0E7F]/.test(String(rec.location || "")) &&
+        !isMachineFrontStagingLocation(String(rec.location || "")));
     if ((isMaterialNoAsBatch || hasCorruptedFields) && !dedupedSap.has(b)) {
       bogusDocIdsToDelete.push(rec.id);
     }

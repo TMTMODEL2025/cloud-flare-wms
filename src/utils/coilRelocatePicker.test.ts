@@ -2,12 +2,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { CoilStockRecord } from "../services/coilDataService";
 import {
+  MACHINE_FRONT_STAGING_SPOTS,
   PYRAMID_LEVELS_TOP_DOWN,
   buildRelocateLocationCode,
   computeRelocateOccupancyCounts,
   evaluateRelocatePickerRow,
   getRowsForBuildingGroup,
+  isMachineFrontStagingLocation,
+  normalizeMachineFrontStagingLocation,
 } from "./coilRelocatePicker.ts";
+import {
+  hasAssignedWarehouseLocation,
+  validateCoilPlacementLocation,
+} from "../components/coil3d/coilWarehouseLayout.ts";
 
 function makeCoil(
   batch: string,
@@ -96,4 +103,54 @@ test("computeRelocateOccupancyCounts & buildRelocateLocationCode work across bui
   assert.equal(getRowsForBuildingGroup("H9-H10").length, 8);
   assert.equal(buildRelocateLocationCode("E7", 2, 3, 1), "E7/2/3/1");
   assert.equal(buildRelocateLocationCode("E7", 2, null, 1), "");
+});
+
+test("Machine-Front Staging Storage includes all 10 spots (CL03–06, SM01–04, ถนน E, ถนน H), validates cleanly, and never pollutes building counts", () => {
+  assert.equal(MACHINE_FRONT_STAGING_SPOTS.length, 10);
+  const ids = MACHINE_FRONT_STAGING_SPOTS.map((s) => s.id);
+  assert.deepEqual(ids, [
+    "CL03",
+    "CL04",
+    "CL05",
+    "CL06",
+    "SM01",
+    "SM02",
+    "SM03",
+    "SM04",
+    "ROAD_E",
+    "ROAD_H",
+  ]);
+
+  // Alias normalization
+  assert.equal(normalizeMachineFrontStagingLocation("CL03"), "หน้าเครื่อง CL03");
+  assert.equal(normalizeMachineFrontStagingLocation("ฝากวางหน้าเครื่อง CL06"), "หน้าเครื่อง CL06");
+  assert.equal(normalizeMachineFrontStagingLocation("sm01"), "หน้าเครื่อง SM01");
+  assert.equal(normalizeMachineFrontStagingLocation("ถนนE"), "ถนน E");
+  assert.equal(normalizeMachineFrontStagingLocation("ROAD H"), "ถนน H");
+  assert.equal(normalizeMachineFrontStagingLocation("E7/1/1/1"), null);
+
+  for (const spot of MACHINE_FRONT_STAGING_SPOTS) {
+    assert.equal(isMachineFrontStagingLocation(spot.code), true);
+    assert.equal(hasAssignedWarehouseLocation(spot.code), true);
+    const val = validateCoilPlacementLocation(spot.code, []);
+    assert.equal(val.valid, true);
+    assert.equal(val.recommendedLocation, spot.code);
+  }
+
+  // Separate occupancy tracking without distorting E7-E8 building counts
+  const coils = [
+    makeCoil("B001", "E7/1/1/1"),
+    makeCoil("B002", "หน้าเครื่อง CL03"),
+    makeCoil("B003", "หน้าเครื่อง SM02"),
+    makeCoil("B004", "ถนน E"),
+    makeCoil("B005", "ถนน H", "issued"), // issued excluded
+  ];
+  const counts = computeRelocateOccupancyCounts(coils, []);
+  assert.equal(counts.byGroup["E7-E8"], 1);
+  assert.equal(counts.byDoor["E7"], 1);
+  assert.equal(counts.stagingTotal, 3);
+  assert.equal(counts.byStagingSpot["หน้าเครื่อง CL03"], 1);
+  assert.equal(counts.byStagingSpot["หน้าเครื่อง SM02"], 1);
+  assert.equal(counts.byStagingSpot["ถนน E"], 1);
+  assert.equal(counts.byStagingSpot["ถนน H"], undefined);
 });

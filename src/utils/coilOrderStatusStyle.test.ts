@@ -5,10 +5,11 @@ import {
   getStagingOrderStatusTone,
   getConfirmedBatchTextTone,
   getOrderHeaderToneClasses,
+  isCoilOrderFullyIssued,
 } from "./coilOrderStatusStyle.ts";
 
 describe("coilOrderStatusStyle", () => {
-  it("maps Floor ('จ่ายออก') order header statuses to red / yellow / green", () => {
+  it("maps Floor ('จ่ายออก') order header statuses to red / yellow / green / gray", () => {
     assert.equal(
       getFloorOrderStatusTone({
         isOfficeConfirmed: false,
@@ -44,9 +45,19 @@ describe("coilOrderStatusStyle", () => {
       }),
       "green"
     );
+
+    assert.equal(
+      getFloorOrderStatusTone({
+        isOfficeConfirmed: true,
+        hasFloorSelection: true,
+        isFloorLocked: true,
+        isAllIssued: true,
+      }),
+      "gray"
+    );
   });
 
-  it("maps Staging ('- เตรียมเบิก') order header statuses to red / yellow / green", () => {
+  it("maps Staging ('- เตรียมเบิก') order header statuses to red / yellow / green / gray", () => {
     assert.equal(
       getStagingOrderStatusTone({
         isOfficeConfirmed: false,
@@ -82,6 +93,44 @@ describe("coilOrderStatusStyle", () => {
       }),
       "green"
     );
+
+    assert.equal(
+      getStagingOrderStatusTone({
+        isOfficeConfirmed: true,
+        isSentToFloor: true,
+        pendingConfirmCount: 0,
+        isAllIssued: true,
+      }),
+      "gray"
+    );
+  });
+
+  it("detects fully-issued orders accurately", () => {
+    assert.equal(isCoilOrderFullyIssued({ status: "completed", items: [] }), true);
+    assert.equal(
+      isCoilOrderFullyIssued({
+        status: "in_progress",
+        items: [{ batch: "2601000001", status: "issued" }],
+      }),
+      true
+    );
+    assert.equal(
+      isCoilOrderFullyIssued({
+        status: "in_progress",
+        items: [
+          { batch: "2601000001", status: "issued" },
+          { batch: "2601000002", status: "staged" },
+        ],
+      }),
+      false
+    );
+    assert.equal(
+      isCoilOrderFullyIssued({
+        status: "pending",
+        items: [{ batch: "-", status: "pending" }],
+      }),
+      false
+    );
   });
 
   it("maps confirmed Batch text tone to green (issued), red (unissued), or default", () => {
@@ -104,16 +153,20 @@ describe("coilOrderStatusStyle", () => {
   });
 
   it("returns distinct Light & Dark Tailwind classes for each header tone", () => {
+    const gray = getOrderHeaderToneClasses("gray");
     const green = getOrderHeaderToneClasses("green");
     const yellow = getOrderHeaderToneClasses("yellow");
     const red = getOrderHeaderToneClasses("red");
 
+    assert.match(gray.theadBg, /slate/);
     assert.match(green.theadBg, /emerald/);
     assert.match(yellow.theadBg, /amber/);
     assert.match(red.theadBg, /rose/);
 
+    assert.match(gray.orderNoText, /dark:/);
     assert.match(green.orderNoText, /dark:/);
     assert.match(yellow.orderNoText, /dark:/);
     assert.match(red.orderNoText, /dark:/);
   });
 });
+

@@ -4,6 +4,13 @@ import type {
   CoilStagingOrder,
 } from "../services/coilDataService";
 
+export interface OrderShiftInfo {
+  isNightShift: boolean;
+  labelTh: "กะดึก" | "กะเช้า";
+  labelEn: "Night Shift" | "Day Shift";
+  rawWh: string;
+}
+
 export interface PickListTableRowData {
   orderNo: string;
   machineId: string;
@@ -20,6 +27,113 @@ export interface PickListTableRowData {
   autoSkin: string;
   grade: string;
   customer: string;
+  whStatus: string;
+  shift: OrderShiftInfo;
+  remark: string;
+}
+
+/**
+ * Resolves work shift from the Excel/Pick-List WH column:
+ * - Contains "ดึก" => กะดึก (Night Shift)
+ * - Empty or does not contain "ดึก" => กะเช้า (Day Shift)
+ */
+export function resolveWhShiftInfo(whValue?: string | null): OrderShiftInfo {
+  const raw = String(whValue ?? "").trim();
+  const isNightShift = raw.includes("ดึก");
+  return {
+    isNightShift,
+    labelTh: isNightShift ? "กะดึก" : "กะเช้า",
+    labelEn: isNightShift ? "Night Shift" : "Day Shift",
+    rawWh: raw,
+  };
+}
+
+export const NIGHT_SHIFT_WH_TOKEN = "ดึก";
+
+/**
+ * Normalizes a pasted/edited WH value into the production plan checkbox state:
+ * - Contains "ดึก" => "ดึก" (Checked = Night Shift)
+ * - Otherwise => "" (Unchecked = Day Shift)
+ */
+export function normalizeImportShiftWhStatus(whValue?: string | null): "" | "ดึก" {
+  return resolveWhShiftInfo(whValue).isNightShift ? NIGHT_SHIFT_WH_TOKEN : "";
+}
+
+/**
+ * Maps the WH / Shift checkbox boolean into stored whStatus value:
+ * - false (unchecked) => "" (Day Shift / กะเช้า)
+ * - true (checked) => "ดึก" (Night Shift / กะดึก)
+ */
+export function toggleImportShiftWhStatus(isNightShift: boolean): "" | "ดึก" {
+  return isNightShift ? NIGHT_SHIFT_WH_TOKEN : "";
+}
+
+export function resolveOrderWhValue(order: CoilStagingOrder): string {
+  const items = order.items || [];
+  for (const itm of items) {
+    const wh = String(itm.whStatus ?? "").trim();
+    if (wh.includes("ดึก")) return wh;
+  }
+  for (const itm of items) {
+    const wh = String(itm.whStatus ?? "").trim();
+    if (wh && wh !== "-") return wh;
+  }
+  return "";
+}
+
+export interface ShiftOrderSummary {
+  dayOrderCount: number;
+  nightOrderCount: number;
+  dayCoilCount: number;
+  nightCoilCount: number;
+}
+
+/**
+ * Summarizes Day Shift vs Night Shift order and coil totals using the canonical WH shift logic.
+ */
+export function summarizeOrdersByShift(
+  orders: ReadonlyArray<CoilStagingOrder>
+): ShiftOrderSummary {
+  let dayOrderCount = 0;
+  let nightOrderCount = 0;
+  let dayCoilCount = 0;
+  let nightCoilCount = 0;
+
+  for (const ord of orders) {
+    const shift = resolveWhShiftInfo(resolveOrderWhValue(ord));
+    const coilCount =
+      ord.plannedCoilQty && ord.plannedCoilQty > 0
+        ? ord.plannedCoilQty
+        : (ord.items || []).length;
+    if (shift.isNightShift) {
+      nightOrderCount += 1;
+      nightCoilCount += coilCount;
+    } else {
+      dayOrderCount += 1;
+      dayCoilCount += coilCount;
+    }
+  }
+
+  return {
+    dayOrderCount,
+    nightOrderCount,
+    dayCoilCount,
+    nightCoilCount,
+  };
+}
+
+export function resolveOrderRemark(order: CoilStagingOrder): string {
+  const orderRemark = String(order.remark ?? "").trim();
+  if (orderRemark && orderRemark !== "-") return orderRemark;
+  const itemRemarks: string[] = [];
+  const seen = new Set<string>();
+  for (const itm of order.items || []) {
+    const r = String(itm.remark ?? "").trim();
+    if (!r || r === "-" || seen.has(r)) continue;
+    seen.add(r);
+    itemRemarks.push(r);
+  }
+  return itemRemarks.join(" / ");
 }
 
 export interface OfficeConfirmBatchSnapshot {
@@ -473,6 +587,10 @@ export function buildPickListTableRow(
     }
   }
 
+  const whStatus = resolveOrderWhValue(order);
+  const shift = resolveWhShiftInfo(whStatus);
+  const remark = resolveOrderRemark(order);
+
   return {
     orderNo: cleanDisplayText(order.orderNo),
     machineId: cleanDisplayText(order.machineId),
@@ -489,5 +607,8 @@ export function buildPickListTableRow(
     autoSkin: cleanDisplayText(first?.autoSkin),
     grade: cleanDisplayText(first?.grade),
     customer: cleanDisplayText(first?.customer),
+    whStatus,
+    shift,
+    remark,
   };
 }

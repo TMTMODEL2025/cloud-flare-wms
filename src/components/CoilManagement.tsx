@@ -54,6 +54,11 @@ import {
   Settings2,
   Pencil,
   Calendar,
+  Sun,
+  Moon,
+  ClipboardPaste,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import { CameraBarcodeScanner } from "./CameraBarcodeScanner";
 import { CoilWarehouse3DView } from "./coil3d/CoilWarehouse3DView";
@@ -62,6 +67,8 @@ import {
   BUILDING_GROUPS,
   BuildingGroupId,
   DEFAULT_BASE_SLOTS_PER_ROW,
+  MACHINE_FRONT_STAGING_GROUP_ID,
+  MACHINE_FRONT_STAGING_SPOTS,
   MAX_BASE_SLOTS_PER_ROW,
   MAX_STACK_LEVEL,
   MIN_BASE_SLOTS_PER_ROW,
@@ -71,6 +78,8 @@ import {
   getMaxCoilsPerRow,
   getRowLevelOccupancy,
   hasAssignedWarehouseLocation,
+  isMachineFrontStagingLocation,
+  normalizeMachineFrontStagingLocation,
   parseCoilLocationTo3D,
   validateCoilPlacementLocation,
 } from "./coil3d/coilWarehouseLayout";
@@ -86,12 +95,15 @@ import {
   splitConditionTextByStorage,
   pairRowsByStorage,
   buildStorageDisplayLayout,
+  getRowStorageBucket,
+  resolveOrderStorageQuotaState,
 } from "../utils/coilConditionSplit";
 import {
   getFloorOrderStatusTone,
   getStagingOrderStatusTone,
   getConfirmedBatchTextTone,
   getOrderHeaderToneClasses,
+  isCoilOrderFullyIssued,
 } from "../utils/coilOrderStatusStyle";
 import { validateFloorBatchSelection } from "../utils/coilFloorValidation";
 import { buildStagingExportSheetModel } from "../utils/coilStagingExport";
@@ -137,6 +149,8 @@ import {
   saveCoilInboundPlansToCloud,
   returnCoilToStockInCloud,
   deleteCoilStockFromCloud,
+  updateCoilStockRecordInCloud,
+  deleteCoilStockBatchesInCloud,
   clearAllCoilDataFromCloud,
   saveCoilSapChunksToCloud,
   clearCoilSapChunksFromCloud,
@@ -154,6 +168,14 @@ import {
   getCoilStockDisplayStatusLabel,
 } from "../utils/coilStockStatus";
 import {
+  StockLayoutFilterGroup,
+  buildStockLayoutOptions,
+  filterStockLayoutOptions,
+  findBatchDependencies,
+  rewriteStagingOrdersForBatchRename,
+  validateStockBatchEdit,
+} from "../utils/coilStockManager";
+import {
   DEFAULT_COIL_MACHINES,
   addCoilMachineToList,
   removeCoilMachineFromList,
@@ -167,7 +189,11 @@ import {
   getEffectiveFloorCandidateBatches,
   getPendingOfficeConfirmBatches,
   isOrderOfficeConfirmed,
+  normalizeImportShiftWhStatus,
+  resolveWhShiftInfo,
   sortCoilStagingOrdersByPasteOrder,
+  summarizeOrdersByShift,
+  toggleImportShiftWhStatus,
   OfficeConfirmBatchSnapshot,
 } from "../utils/coilPickListTable";
 
@@ -201,6 +227,39 @@ interface ParsedCoilPickListItem {
   remark?: string;
   whStatus?: string;
   isExcelPlan?: boolean;
+}
+
+interface EditableImportPlanRow extends ParsedCoilPickListItem {
+  _rowId: string;
+}
+
+function buildExcelPlanMaterialDescription(item: {
+  grade?: string;
+  certThickness?: string;
+  aiming?: string;
+  width?: string;
+  manufacturer?: string;
+  autoSkin?: string;
+  material?: string;
+}): string {
+  const specParts: string[] = [];
+  const grade = (item.grade || "").trim();
+  const certThickness = (item.certThickness || "").trim();
+  const aiming = (item.aiming || "").trim();
+  const cleanWidth = (item.width || "").trim().replace(/,/g, "");
+  const manufacturer = (item.manufacturer || "").trim();
+  const autoSkin = (item.autoSkin || "").trim();
+
+  if (grade && grade !== "-") specParts.push(grade);
+  if (certThickness && certThickness !== "-") {
+    const aimPart = aiming && aiming !== certThickness ? ` (Aim ${aiming})` : "";
+    specParts.push(`${certThickness}${aimPart} x ${cleanWidth || "-"} mm`);
+  } else if (cleanWidth && cleanWidth !== "-") {
+    specParts.push(`W ${cleanWidth} mm`);
+  }
+  if (manufacturer && manufacturer !== "-") specParts.push(manufacturer);
+  if (autoSkin && autoSkin !== "-") specParts.push(autoSkin);
+  return specParts.join(" · ") || (item.material || "").trim() || "-";
 }
 
 function cleanExcelCell(val: unknown): string {
@@ -334,7 +393,10 @@ function parseRawCoilPickListText(text: string): ParsedCoilPickListItem[] {
       const customer = cols[planColMap.customer] || "";
       const customerWeightKg = parseExcelNumber(cols[planColMap.customerWeight]);
       const remark = cols[planColMap.remark] || "";
-      const whStatus = (cols[planColMap.wh] || "").toUpperCase();
+      const rawWh = (cols[planColMap.wh] || "").toUpperCase();
+      const whStatus = normalizeImportShiftWhStatus(rawWh);
+      const safeStorageLoc =
+        rawWh && !resolveWhShiftInfo(rawWh).isNightShift && rawWh !== "-" ? rawWh : "1101";
 
       const specParts: string[] = [];
       if (grade && grade !== "-") specParts.push(grade);
@@ -355,7 +417,7 @@ function parseRawCoilPickListText(text: string): ParsedCoilPickListItem[] {
         materialDescription: specParts.join(" · ") || material || "-",
         requirementQty,
         unit: "KG",
-        storageLocation: whStatus || "1101",
+        storageLocation: safeStorageLoc,
         batch,
         certThickness,
         aiming,
@@ -1960,6 +2022,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   const [showInboundManualBatchInput, setShowInboundManualBatchInput] = useState<boolean>(false);
   const [inboundLocation, setInboundLocation] = useState<string>("");
   const [inboundBuilding, setInboundBuilding] = useState<string>("");
+  const [inboundMachineFrontSpot, setInboundMachineFrontSpot] = useState<string>("");
+  const [isInboundMachineFrontMode, setIsInboundMachineFrontMode] = useState<boolean>(false);
   const [inboundRow, setInboundRow] = useState<string>("");
   const [inboundLevel, setInboundLevel] = useState<StackLevel | null>(null);
   const [inboundManualLocationOverride, setInboundManualLocationOverride] = useState<string | null>(null);
@@ -2002,6 +2066,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
 
   const handleSelectInboundBuilding = (building: string) => {
     const cleanB = building.trim().toUpperCase();
+    setIsInboundMachineFrontMode(false);
+    setInboundMachineFrontSpot("");
     if (cleanB !== inboundBuilding) {
       setInboundBuilding(cleanB);
       setInboundRow("");
@@ -2009,6 +2075,30 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       setInboundManualLocationOverride(null);
       setInboundLocation("");
     }
+    focusInboundBatchInput();
+  };
+
+  const handleSelectInboundMachineFrontMode = () => {
+    setIsInboundMachineFrontMode(true);
+    setInboundBuilding("");
+    setInboundRow("");
+    setInboundLevel(null);
+    setInboundManualLocationOverride(null);
+    if (!inboundMachineFrontSpot.trim()) {
+      setInboundLocation("");
+    }
+    focusInboundBatchInput();
+  };
+
+  const handleSelectInboundMachineFrontSpot = (spotCode: string) => {
+    const canonical = normalizeMachineFrontStagingLocation(spotCode) || spotCode.trim();
+    setIsInboundMachineFrontMode(true);
+    setInboundMachineFrontSpot(canonical);
+    setInboundBuilding("");
+    setInboundRow("");
+    setInboundLevel(null);
+    setInboundManualLocationOverride(null);
+    setInboundLocation(canonical);
     focusInboundBatchInput();
   };
 
@@ -2054,9 +2144,30 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   const [isImportModalOpen, setIsImportModalOpen] = useState<boolean>(false);
   const [importOrderNo, setImportOrderNo] = useState<string>("");
   const [importMachineId, setImportMachineId] = useState<string>("CL01");
-  const [rawTableText, setRawTableText] = useState<string>("");
+  const [importTableRows, setImportTableRows] = useState<EditableImportPlanRow[]>([]);
+  const [importPasteMode, setImportPasteMode] = useState<"replace" | "append">("replace");
+  const importPasteCatcherRef = useRef<HTMLInputElement | null>(null);
   const [importError, setImportError] = useState<string>("");
-  // Stock Batch selection per pasted Excel row (for rows where Batch no. is blank)
+  // Active spreadsheet cell being edited inline in the Excel Production Plan modal
+  const [editingImportCell, setEditingImportCell] = useState<{
+    rowIdx: number;
+    field:
+      | "orderNo"
+      | "machineId"
+      | "material"
+      | "batch"
+      | "certThickness"
+      | "aiming"
+      | "width"
+      | "coilQty"
+      | "requirementQty"
+      | "manufacturer"
+      | "autoSkin"
+      | "grade"
+      | "customer"
+      | "remark";
+  } | null>(null);
+  // Stock Batch selection per pasted Excel row (preserved for compatibility; stock picker panel hidden in modal)
   const [importSelectedBatches, setImportSelectedBatches] = useState<Record<number, string[]>>({});
   const [expandedImportMatchRowIdx, setExpandedImportMatchRowIdx] = useState<number | null>(null);
   const [importRelaxedMatchRows, setImportRelaxedMatchRows] = useState<Record<number, boolean>>({});
@@ -2135,10 +2246,18 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   const [pendingDeleteBatchesByOrder, setPendingDeleteBatchesByOrder] = useState<
     Record<string, string[]>
   >(() => initialCoilDrafts.pendingDelete);
-  // Shop floor (หน้างาน) instant local Checkbox selection draft per Order (allows selecting more than plan qty)
+  // Shop floor (หน้างาน) instant local Checkbox selection draft per Order
   const [floorSelectedDraftByOrder, setFloorSelectedDraftByOrder] = useState<
     Record<string, string[]>
   >(() => initialCoilDrafts.floorSelection);
+  // Office (- เตรียมเบิก) draft per-storage coil quota inputs (Storage E / Storage H)
+  const [storageQuotaDraftByOrder, setStorageQuotaDraftByOrder] = useState<
+    Record<string, { e?: string; h?: string }>
+  >({});
+  // Toggle manual edit for single-storage quota (auto-calculated by default)
+  const [singleStorageQuotaEditMap, setSingleStorageQuotaEditMap] = useState<
+    Record<string, boolean>
+  >({});
 
   // Emergency Pre-Staging Modal State (เบิกฉุกเฉิน (TEMP) - เตรียมเบิกก่อนมี Order)
   const [isEmergencyModalOpen, setIsEmergencyModalOpen] = useState<boolean>(false);
@@ -2229,6 +2348,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     grade: string;
     customer: string;
     remark: string;
+    whStatus: string;
   }>({
     machineId: "CL01",
     material: "",
@@ -2242,8 +2362,27 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     grade: "",
     customer: "",
     remark: "",
+    whStatus: "",
   });
   const [isSavingEditOrder, setIsSavingEditOrder] = useState<boolean>(false);
+  const [editOrderBatches, setEditOrderBatches] = useState<
+    Array<{
+      id: string;
+      originalBatch: string;
+      batch: string;
+      status: "pending" | "staged" | "issued";
+      weightKg: number;
+      sourceLocation: string;
+      isPlanLockedBatch: boolean;
+      stagedAt?: string;
+      issuedAt?: string;
+    }>
+  >([]);
+  const [editOrderNewBatchInput, setEditOrderNewBatchInput] = useState<string>("");
+  const [editOrderBatchSwapTargetId, setEditOrderBatchSwapTargetId] = useState<string | null>(
+    null
+  );
+  const [editOrderStockSearch, setEditOrderStockSearch] = useState<string>("");
   const [unlockedConfirmedOrdersMap, setUnlockedConfirmedOrdersMap] = useState<
     Record<string, boolean>
   >({});
@@ -2276,7 +2415,36 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       return next;
     });
   };
-  const [dismissedOperatorOrders, setDismissedOperatorOrders] = useState<string[]>([]);
+  const DISMISSED_OPERATOR_ORDERS_STORAGE_KEY = "tmt_wms_coil_dismissed_operator_orders_v1";
+  const [dismissedOperatorOrders, setDismissedOperatorOrders] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(DISMISSED_OPERATOR_ORDERS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? Array.from(
+            new Set(
+              parsed
+                .map((x) => String(x || "").trim().toUpperCase())
+                .filter(Boolean)
+            )
+          )
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const [showDismissedOperatorOrders, setShowDismissedOperatorOrders] = useState<boolean>(false);
+  const persistDismissedOperatorOrders = (nextList: string[]) => {
+    try {
+      localStorage.setItem(DISMISSED_OPERATOR_ORDERS_STORAGE_KEY, JSON.stringify(nextList));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+  const isOperatorOrderDismissed = (order: CoilStagingOrder): boolean =>
+    Boolean(order.operatorDismissed) ||
+    dismissedOperatorOrders.includes(order.orderNo.trim().toUpperCase());
   const [issueMachineId, setIssueMachineId] = useState<string>("CL01");
   const [stagingMachineId, setStagingMachineId] = useState<string>("CL01");
 
@@ -2671,8 +2839,12 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   const [relocateScanInput, setRelocateScanInput] = useState<string>("");
   const [relocateCameraTarget, setRelocateCameraTarget] = useState<"batch" | "location">("batch");
   const [relocateMethod, setRelocateMethod] = useState<"scan_input" | "guided_popup">("scan_input");
+  const [isRelocateMachineFrontOpen, setIsRelocateMachineFrontOpen] = useState<boolean>(false);
   const [isRelocatePickerOpen, setIsRelocatePickerOpen] = useState<boolean>(false);
-  const [relocatePickerGroup, setRelocatePickerGroup] = useState<BuildingGroupId | "">("");
+  const [relocatePickerGroup, setRelocatePickerGroup] = useState<
+    BuildingGroupId | typeof MACHINE_FRONT_STAGING_GROUP_ID | ""
+  >("");
+  const [relocatePickerStagingSpot, setRelocatePickerStagingSpot] = useState<string>("");
   const [relocatePickerDoor, setRelocatePickerDoor] = useState<string>("");
   const [relocatePickerRow, setRelocatePickerRow] = useState<number | null>(null);
   const [relocatePickerLevel, setRelocatePickerLevel] = useState<StackLevel | null>(null);
@@ -2714,6 +2886,46 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   const [createMissingStockOnSapImport, setCreateMissingStockOnSapImport] = useState<boolean>(true);
   const sapFileInputRef = useRef<HTMLInputElement | null>(null);
   const sapTextAreaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [isStockManageMode, setIsStockManageMode] = useState<boolean>(false);
+  const [selectedStockBatches, setSelectedStockBatches] = useState<string[]>([]);
+  const [isStockManageBusy, setIsStockManageBusy] = useState<boolean>(false);
+  const [stockEditTarget, setStockEditTarget] = useState<CoilStockRecord | null>(null);
+  const [stockEditForm, setStockEditForm] = useState<{
+    batch: string;
+    coilNo: string;
+    heatNo: string;
+    grade: string;
+    certThickness: string;
+    width: string;
+    weightKg: string;
+    manufacturer: string;
+    storageLocation: string;
+    conditionText: string;
+    usageType: string;
+    location: string;
+    remark: string;
+  }>({
+    batch: "",
+    coilNo: "",
+    heatNo: "",
+    grade: "",
+    certThickness: "",
+    width: "",
+    weightKg: "0",
+    manufacturer: "",
+    storageLocation: "",
+    conditionText: "",
+    usageType: "",
+    location: "-",
+    remark: "",
+  });
+  const [stockEditLayoutGroup, setStockEditLayoutGroup] = useState<StockLayoutFilterGroup>("ALL");
+  const [stockEditShowLayoutPicker, setStockEditShowLayoutPicker] = useState<boolean>(false);
+  const [stockLayoutModalBatches, setStockLayoutModalBatches] = useState<string[]>([]);
+  const [stockLayoutTargetInput, setStockLayoutTargetInput] = useState<string>("");
+  const [stockLayoutGroupFilter, setStockLayoutGroupFilter] =
+    useState<StockLayoutFilterGroup>("ALL");
+  const [stockLayoutSearch, setStockLayoutSearch] = useState<string>("");
 
   // ============================================================================
   // Derived Metrics & Filtered Lists
@@ -2723,7 +2935,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     [coilStock]
   );
 
-  const hasSelectedInboundDoor = Boolean(inboundBuilding.trim());
+  const hasSelectedInboundStaging = Boolean(inboundMachineFrontSpot.trim());
+  const hasSelectedInboundDoor = !hasSelectedInboundStaging && Boolean(inboundBuilding.trim());
   const hasSelectedInboundRow = hasSelectedInboundDoor && Boolean(inboundRow.trim());
 
   // Live Door/Row/Level/Seq occupancy & automatic recommendation (computed only after Door + Row are selected)
@@ -2744,23 +2957,43 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     warehouseBaseSlotsPerRow,
   ]);
 
-  // Quick occupancy counts per Door and per Row (for Step 2 & Step 3 badges; only coils with assigned Location)
+  // Quick occupancy counts per Door, per Row, and per Machine-Front Staging spot
   const inboundDoorCoilCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const c of activeStockCoils) {
-      if (!hasAssignedWarehouseLocation(c.location)) continue;
+      if (!hasAssignedWarehouseLocation(c.location) || isMachineFrontStagingLocation(c.location)) {
+        continue;
+      }
       const p = parseCoilLocationTo3D(c.location);
       counts[p.door] = (counts[p.door] || 0) + 1;
     }
     return counts;
   }, [activeStockCoils]);
 
+  const inboundStagingSpotCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const c of activeStockCoils) {
+      const stagingCode = normalizeMachineFrontStagingLocation(c.location);
+      if (stagingCode) {
+        counts[stagingCode] = (counts[stagingCode] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [activeStockCoils]);
+
+  const inboundMachineFrontTotalCount = useMemo(
+    () => Object.values(inboundStagingSpotCounts).reduce((sum, n) => sum + n, 0),
+    [inboundStagingSpotCounts]
+  );
+
   const inboundSelectedDoorRowCounts = useMemo(() => {
     if (!hasSelectedInboundDoor) return {};
     const targetDoor = inboundBuilding.trim().toUpperCase();
     const counts: Record<number, number> = {};
     for (const c of activeStockCoils) {
-      if (!hasAssignedWarehouseLocation(c.location)) continue;
+      if (!hasAssignedWarehouseLocation(c.location) || isMachineFrontStagingLocation(c.location)) {
+        continue;
+      }
       const p = parseCoilLocationTo3D(c.location);
       if (p.door === targetDoor) {
         counts[p.row] = (counts[p.row] || 0) + 1;
@@ -2799,18 +3032,21 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       ? `${inboundRowOccupancy.door}/${inboundRowOccupancy.row}/${effectiveInboundLevel}/${effectiveInboundSeq}`
       : "";
 
-  const effectiveInboundLocation =
-    inboundRowOccupancy && effectiveInboundLevel !== null
-      ? inboundManualLocationOverride !== null && inboundManualLocationOverride.trim() !== ""
-        ? inboundManualLocationOverride.trim().toUpperCase()
-        : autoComposedInboundLocation
-      : "";
+  const effectiveInboundLocation = hasSelectedInboundStaging
+    ? inboundMachineFrontSpot.trim()
+    : inboundRowOccupancy && effectiveInboundLevel !== null
+    ? inboundManualLocationOverride !== null && inboundManualLocationOverride.trim() !== ""
+      ? inboundManualLocationOverride.trim().toUpperCase()
+      : autoComposedInboundLocation
+    : "";
 
   const isInboundLocationComplete = Boolean(
-    hasSelectedInboundDoor &&
-      hasSelectedInboundRow &&
-      effectiveInboundLevel !== null &&
-      effectiveInboundLocation
+    hasSelectedInboundStaging
+      ? effectiveInboundLocation
+      : hasSelectedInboundDoor &&
+          hasSelectedInboundRow &&
+          effectiveInboundLevel !== null &&
+          effectiveInboundLocation
   );
 
   // Synced active coordinates (Door / Row / Level / Seq) derived from effectiveInboundLocation
@@ -2906,18 +3142,27 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   }, [relocateTargetLocation, activeStockCoils, selectedRelocateBatches, warehouseBaseSlotsPerRow]);
 
   const relocateOccupancyCounts = useMemo(() => {
-    if (!isRelocatePickerOpen) {
-      return { byGroup: {}, byDoor: {}, byDoorRow: {} } as {
+    if (!isRelocatePickerOpen && activeMode !== "relocate_layout") {
+      return { byGroup: {}, byDoor: {}, byDoorRow: {}, byStagingSpot: {}, stagingTotal: 0 } as {
         byGroup: Record<string, number>;
         byDoor: Record<string, number>;
         byDoorRow: Record<string, number>;
+        byStagingSpot: Record<string, number>;
+        stagingTotal: number;
       };
     }
     return computeRelocateOccupancyCounts(activeStockCoils, selectedRelocateBatches);
-  }, [isRelocatePickerOpen, activeStockCoils, selectedRelocateBatches]);
+  }, [isRelocatePickerOpen, activeMode, activeStockCoils, selectedRelocateBatches]);
 
   const relocatePickerRowInfo = useMemo(() => {
-    if (!isRelocatePickerOpen || !relocatePickerDoor || !relocatePickerRow) return null;
+    if (
+      !isRelocatePickerOpen ||
+      relocatePickerGroup === MACHINE_FRONT_STAGING_GROUP_ID ||
+      !relocatePickerDoor ||
+      !relocatePickerRow
+    ) {
+      return null;
+    }
     return evaluateRelocatePickerRow(
       relocatePickerDoor,
       relocatePickerRow,
@@ -2927,6 +3172,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     );
   }, [
     isRelocatePickerOpen,
+    relocatePickerGroup,
     relocatePickerDoor,
     relocatePickerRow,
     activeStockCoils,
@@ -2934,16 +3180,24 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     warehouseBaseSlotsPerRow,
   ]);
 
-  const relocatePickerComposedLocation = useMemo(
-    () =>
-      buildRelocateLocationCode(
-        relocatePickerDoor,
-        relocatePickerRow,
-        relocatePickerLevel,
-        relocatePickerSeq
-      ),
-    [relocatePickerDoor, relocatePickerRow, relocatePickerLevel, relocatePickerSeq]
-  );
+  const relocatePickerComposedLocation = useMemo(() => {
+    if (relocatePickerGroup === MACHINE_FRONT_STAGING_GROUP_ID) {
+      return relocatePickerStagingSpot;
+    }
+    return buildRelocateLocationCode(
+      relocatePickerDoor,
+      relocatePickerRow,
+      relocatePickerLevel,
+      relocatePickerSeq
+    );
+  }, [
+    relocatePickerGroup,
+    relocatePickerStagingSpot,
+    relocatePickerDoor,
+    relocatePickerRow,
+    relocatePickerLevel,
+    relocatePickerSeq,
+  ]);
 
   const warnSelectRelocateBatchFirst = () => {
     showToast(
@@ -2961,10 +3215,19 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       return;
     }
     setRelocateMethod("guided_popup");
-    const existing = relocateTargetLocation.trim().toUpperCase();
-    if (existing && hasAssignedWarehouseLocation(existing)) {
+    const existing = relocateTargetLocation.trim();
+    const existingStaging = normalizeMachineFrontStagingLocation(existing);
+    if (existingStaging) {
+      setRelocatePickerGroup(MACHINE_FRONT_STAGING_GROUP_ID);
+      setRelocatePickerStagingSpot(existingStaging);
+      setRelocatePickerDoor("");
+      setRelocatePickerRow(null);
+      setRelocatePickerLevel(null);
+      setRelocatePickerSeq(null);
+    } else if (existing && hasAssignedWarehouseLocation(existing)) {
       const parsed = parseCoilLocationTo3D(existing);
       setRelocatePickerGroup(parsed.groupId);
+      setRelocatePickerStagingSpot("");
       setRelocatePickerDoor(parsed.door);
       setRelocatePickerRow(parsed.row || null);
       const lv =
@@ -2975,6 +3238,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       setRelocatePickerSeq(parsed.explicitSlotIndex || null);
     } else {
       setRelocatePickerGroup("");
+      setRelocatePickerStagingSpot("");
       setRelocatePickerDoor("");
       setRelocatePickerRow(null);
       setRelocatePickerLevel(null);
@@ -3022,10 +3286,10 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   }, [inboundLevel, inboundRowOccupancy]);
 
   useEffect(() => {
-    if (inboundManualLocationOverride === null) {
+    if (!hasSelectedInboundStaging && inboundManualLocationOverride === null) {
       setInboundLocation(autoComposedInboundLocation);
     }
-  }, [autoComposedInboundLocation, inboundManualLocationOverride]);
+  }, [hasSelectedInboundStaging, autoComposedInboundLocation, inboundManualLocationOverride]);
 
   const availableCoils = useMemo(
     () => activeStockCoils.filter((c) => c.status === "available"),
@@ -3108,28 +3372,30 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       return;
     }
 
-    // Strictly block saving if Door, Row, or Level has not been selected yet
-    if (!hasSelectedInboundDoor) {
-      showToast(
-        isThai
-          ? "กรุณาเลือกประตูที่วาง (ขั้นตอนที่ 2) ก่อนบันทึกรับเข้า"
-          : "Please select a Door (Step 2) before saving",
-        "warning"
-      );
-      playBeep("warning");
-      focusInboundBatchInput();
-      return;
-    }
-    if (!hasSelectedInboundRow) {
-      showToast(
-        isThai
-          ? `กรุณาเลือกแถวที่จะวางของประตู ${inboundBuilding} (ขั้นตอนที่ 3) ก่อนบันทึกรับเข้า`
-          : `Please select a Row in Door ${inboundBuilding} (Step 3) before saving`,
-        "warning"
-      );
-      playBeep("warning");
-      focusInboundBatchInput();
-      return;
+    // Strictly block saving if neither Machine-Front Staging nor Door/Row/Level has been selected yet
+    if (!hasSelectedInboundStaging) {
+      if (!hasSelectedInboundDoor) {
+        showToast(
+          isThai
+            ? "กรุณาเลือกประตูที่วาง หรือจุดฝากวางหน้าเครื่อง (ขั้นตอนที่ 2) ก่อนบันทึกรับเข้า"
+            : "Please select a Door or Machine-Front Staging spot (Step 2) before saving",
+          "warning"
+        );
+        playBeep("warning");
+        focusInboundBatchInput();
+        return;
+      }
+      if (!hasSelectedInboundRow) {
+        showToast(
+          isThai
+            ? `กรุณาเลือกแถวที่จะวางของประตู ${inboundBuilding} (ขั้นตอนที่ 3) ก่อนบันทึกรับเข้า`
+            : `Please select a Row in Door ${inboundBuilding} (Step 3) before saving`,
+          "warning"
+        );
+        playBeep("warning");
+        focusInboundBatchInput();
+        return;
+      }
     }
     if (!isInboundLocationComplete || !effectiveInboundLocation) {
       showToast(
@@ -3409,20 +3675,403 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     );
   };
 
-  const parsedPreviewItems = useMemo(() => {
-    return parseRawCoilPickListText(rawTableText);
-  }, [rawTableText]);
+  const parsedPreviewItems = importTableRows;
 
-  // Reset selected stock batches when pasted Excel table changes and auto-expand the first row needing Batch selection
-  useEffect(() => {
+  const createBlankEditableImportRow = (rowIndex: number): EditableImportPlanRow => ({
+    _rowId: `IMP-ROW-${Date.now()}-${rowIndex}-${Math.random().toString(36).slice(2, 6)}`,
+    orderNo: importOrderNo.trim().toUpperCase() || "",
+    machineId: importMachineId || "CL01",
+    bomItem: String((rowIndex + 1) * 10).padStart(4, "0"),
+    material: "",
+    materialDescription: "-",
+    requirementQty: 0,
+    unit: "KG",
+    storageLocation: "1101",
+    batch: "",
+    certThickness: "",
+    aiming: "",
+    width: "",
+    coilQty: 1,
+    manufacturer: "",
+    autoSkin: "",
+    grade: "",
+    customer: "",
+    customerWeightKg: 0,
+    remark: "",
+    whStatus: "",
+    isExcelPlan: true,
+  });
+
+  const applyPastedExcelTextToTable = (
+    pastedText: string,
+    overrideMode?: "replace" | "append"
+  ) => {
+    const trimmed = pastedText.replace(/\u00A0/g, " ").trim();
+    if (!trimmed) return;
+
+    let parsed = parseRawCoilPickListText(pastedText);
+
+    // Fallback: if user pasted simple tab-separated Excel rows without header & non-standard order format
+    if (parsed.length === 0) {
+      const lines = pastedText
+        .split(/\r?\n/)
+        .filter((l) => l.replace(/\u00A0/g, " ").trim().length > 0);
+      const fallbackRows: ParsedCoilPickListItem[] = [];
+      for (const line of lines) {
+        const lower = line.toLowerCase();
+        if (lower.includes("ใบสั่งผลิต") && lower.includes("material")) continue;
+        const cols = line.split("\t").map(cleanExcelCell);
+        if (cols.length < 2) continue;
+        const orderNo = (cols[0] || "").toUpperCase();
+        const machineId = (cols[1] || importMachineId || "CL01").toUpperCase();
+        const material = (cols[2] || "").toUpperCase();
+        const batch = (cols[3] || "").toUpperCase();
+        const certThickness = cols[4] || "";
+        const aiming = cols[5] || "";
+        const width = (cols[6] || "").replace(/,/g, "");
+        const parsedQty = Math.round(parseExcelNumber(cols[7]));
+        const coilQty = parsedQty > 0 ? parsedQty : 1;
+        const requirementQty = parseExcelNumber(cols[8]);
+        const manufacturer = (cols[9] || "").toUpperCase();
+        const autoSkin = (cols[10] || "").toUpperCase();
+        const grade = (cols[11] || "").toUpperCase();
+        const customer = cols[12] || "";
+        const isFifteenColNoCustWt = cols.length === 15 && !/^\d[\d,.]*$/.test(cols[13] || "");
+        const customerWeightKg = isFifteenColNoCustWt ? 0 : parseExcelNumber(cols[13]);
+        const remark = isFifteenColNoCustWt ? cols[13] || "" : cols[14] || "";
+        const rawWh = (isFifteenColNoCustWt ? cols[14] || "" : cols[15] || "").toUpperCase();
+        const whStatus = normalizeImportShiftWhStatus(rawWh);
+        const safeStorageLoc =
+          rawWh && !resolveWhShiftInfo(rawWh).isNightShift && rawWh !== "-" ? rawWh : "1101";
+        if (!orderNo && !material && !batch) continue;
+        fallbackRows.push({
+          orderNo: orderNo || undefined,
+          machineId: machineId || undefined,
+          bomItem: String((fallbackRows.length + 1) * 10).padStart(4, "0"),
+          material: material || "",
+          materialDescription: buildExcelPlanMaterialDescription({
+            grade,
+            certThickness,
+            aiming,
+            width,
+            manufacturer,
+            autoSkin,
+            material,
+          }),
+          requirementQty,
+          unit: "KG",
+          storageLocation: safeStorageLoc,
+          batch,
+          certThickness,
+          aiming,
+          width,
+          coilQty,
+          manufacturer,
+          autoSkin,
+          grade,
+          customer,
+          customerWeightKg,
+          remark,
+          whStatus,
+          isExcelPlan: true,
+        });
+      }
+      parsed = fallbackRows;
+    }
+
+    if (parsed.length === 0) {
+      setImportError(
+        isThai
+          ? "ไม่พบข้อมูลแถวที่ถูกต้องจากข้อความที่วาง กรุณาคัดลอกตารางจาก Excel (คั่นด้วย Tab) แล้ววางใหม่อีกครั้ง"
+          : "No valid Excel table rows detected. Please copy tab-separated rows from Excel and paste again."
+      );
+      return;
+    }
+
+    setImportError("");
+    setEditingImportCell(null);
+    const nowStamp = Date.now();
+    const mappedRows: EditableImportPlanRow[] = parsed.map((itm, i) => ({
+      ...itm,
+      orderNo: itm.orderNo || "",
+      machineId: itm.machineId || importMachineId || "CL01",
+      material: itm.material === "-" ? "" : itm.material || "",
+      batch: itm.batch === "-" ? "" : itm.batch || "",
+      certThickness: itm.certThickness === "-" ? "" : itm.certThickness || "",
+      aiming: itm.aiming === "-" ? "" : itm.aiming || "",
+      width: itm.width === "-" ? "" : itm.width || "",
+      coilQty: itm.coilQty && itm.coilQty > 0 ? itm.coilQty : 1,
+      requirementQty: Number(itm.requirementQty || 0),
+      manufacturer: itm.manufacturer === "-" ? "" : itm.manufacturer || "",
+      autoSkin: itm.autoSkin === "-" ? "" : itm.autoSkin || "",
+      grade: itm.grade === "-" ? "" : itm.grade || "",
+      customer: itm.customer === "-" ? "" : itm.customer || "",
+      customerWeightKg: Number(itm.customerWeightKg || 0),
+      remark: itm.remark === "-" ? "" : itm.remark || "",
+      whStatus: normalizeImportShiftWhStatus(itm.whStatus),
+      _rowId: `IMP-${nowStamp}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+    }));
+
+    const effectiveMode =
+      overrideMode || (importTableRows.length === 0 ? "replace" : importPasteMode);
+
+    if (effectiveMode === "append" && importTableRows.length > 0) {
+      setImportTableRows((prev) => [...prev, ...mappedRows]);
+      setExpandedImportMatchRowIdx(null);
+    } else {
+      setImportTableRows(mappedRows);
+      setImportSelectedBatches({});
+      setImportRelaxedMatchRows({});
+      setImportPickerSearch("");
+      setExpandedImportMatchRowIdx(null);
+    }
+
+    playBeep("success");
+    showToast(
+      isThai
+        ? `วางข้อมูลจาก Excel เข้าสู่ตารางแล้ว ${mappedRows.length} แถว (คลิกที่เซลล์เพื่อแก้ไขได้ทันที)`
+        : `Pasted ${mappedRows.length} row(s) from Excel into spreadsheet table`,
+      "success"
+    );
+  };
+
+  const handlePasteFromClipboardButton = async () => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+        const clipText = await navigator.clipboard.readText();
+        if (clipText && clipText.trim()) {
+          applyPastedExcelTextToTable(clipText);
+          return;
+        }
+      }
+    } catch {
+      // Clipboard API may be restricted in iframe — guide user to Ctrl+V catcher
+    }
+    importPasteCatcherRef.current?.focus();
+    showToast(
+      isThai
+        ? "คลิกที่ช่องรับข้อมูลด้านล่างแล้วกด Ctrl+V เพื่อวางจาก Excel ได้ทันที"
+        : "Focus the paste bar and press Ctrl+V to paste from Excel",
+      "info"
+    );
+  };
+
+  const IMPORT_SPREADSHEET_FIELDS = [
+    "orderNo",
+    "machineId",
+    "material",
+    "batch",
+    "certThickness",
+    "aiming",
+    "width",
+    "coilQty",
+    "requirementQty",
+    "manufacturer",
+    "autoSkin",
+    "grade",
+    "customer",
+    "remark",
+  ] as const;
+
+  type ImportSpreadsheetField = (typeof IMPORT_SPREADSHEET_FIELDS)[number];
+
+  const handleNavigateImportSpreadsheetCell = (
+    rowIdx: number,
+    field: ImportSpreadsheetField,
+    direction: "next" | "prev" | "down" | "up"
+  ) => {
+    const colIdx = IMPORT_SPREADSHEET_FIELDS.indexOf(field);
+    if (colIdx < 0) {
+      setEditingImportCell(null);
+      return;
+    }
+    if (direction === "next") {
+      if (colIdx + 1 < IMPORT_SPREADSHEET_FIELDS.length) {
+        setEditingImportCell({ rowIdx, field: IMPORT_SPREADSHEET_FIELDS[colIdx + 1] });
+      } else if (rowIdx + 1 < importTableRows.length) {
+        setEditingImportCell({ rowIdx: rowIdx + 1, field: IMPORT_SPREADSHEET_FIELDS[0] });
+      } else {
+        setEditingImportCell(null);
+      }
+    } else if (direction === "prev") {
+      if (colIdx - 1 >= 0) {
+        setEditingImportCell({ rowIdx, field: IMPORT_SPREADSHEET_FIELDS[colIdx - 1] });
+      } else if (rowIdx - 1 >= 0) {
+        setEditingImportCell({
+          rowIdx: rowIdx - 1,
+          field: IMPORT_SPREADSHEET_FIELDS[IMPORT_SPREADSHEET_FIELDS.length - 1],
+        });
+      } else {
+        setEditingImportCell(null);
+      }
+    } else if (direction === "down") {
+      if (rowIdx + 1 < importTableRows.length) {
+        setEditingImportCell({ rowIdx: rowIdx + 1, field });
+      } else {
+        setEditingImportCell(null);
+      }
+    } else if (direction === "up") {
+      if (rowIdx - 1 >= 0) {
+        setEditingImportCell({ rowIdx: rowIdx - 1, field });
+      } else {
+        setEditingImportCell(null);
+      }
+    }
+  };
+
+  const handleUpdateImportTableCell = (
+    rowIdx: number,
+    field:
+      | "orderNo"
+      | "machineId"
+      | "material"
+      | "batch"
+      | "certThickness"
+      | "aiming"
+      | "width"
+      | "coilQty"
+      | "requirementQty"
+      | "manufacturer"
+      | "autoSkin"
+      | "grade"
+      | "customer"
+      | "customerWeightKg"
+      | "remark"
+      | "whStatus",
+    rawVal: string
+  ) => {
+    setImportError("");
+    setImportTableRows((prev) =>
+      prev.map((row, idx) => {
+        if (idx !== rowIdx) return row;
+        const next: EditableImportPlanRow = { ...row };
+        if (field === "orderNo") {
+          next.orderNo = rawVal.toUpperCase();
+        } else if (field === "machineId") {
+          next.machineId = rawVal.toUpperCase();
+        } else if (field === "material") {
+          next.material = rawVal.toUpperCase();
+        } else if (field === "batch") {
+          next.batch = rawVal.toUpperCase();
+        } else if (field === "manufacturer") {
+          next.manufacturer = rawVal.toUpperCase();
+        } else if (field === "autoSkin") {
+          next.autoSkin = rawVal.toUpperCase();
+        } else if (field === "grade") {
+          next.grade = rawVal.toUpperCase();
+        } else if (field === "certThickness") {
+          next.certThickness = rawVal;
+        } else if (field === "aiming") {
+          next.aiming = rawVal;
+        } else if (field === "width") {
+          next.width = rawVal.replace(/,/g, "");
+        } else if (field === "coilQty") {
+          const parsedInt = parseInt(rawVal, 10);
+          next.coilQty = Number.isFinite(parsedInt) ? parsedInt : 0;
+        } else if (field === "requirementQty") {
+          next.requirementQty = rawVal.trim() === "" ? 0 : parseExcelNumber(rawVal);
+        } else if (field === "customerWeightKg") {
+          next.customerWeightKg = rawVal.trim() === "" ? 0 : parseExcelNumber(rawVal);
+        } else if (field === "customer") {
+          next.customer = rawVal;
+        } else if (field === "remark") {
+          next.remark = rawVal;
+        } else if (field === "whStatus") {
+          next.whStatus = normalizeImportShiftWhStatus(rawVal);
+        }
+        next.materialDescription = buildExcelPlanMaterialDescription(next);
+        return next;
+      })
+    );
+
+    if (field === "batch") {
+      const cleanB = rawVal.trim().toUpperCase();
+      if (cleanB && cleanB !== "-") {
+        setImportSelectedBatches((prev) => {
+          if (!prev[rowIdx]) return prev;
+          const copy = { ...prev };
+          delete copy[rowIdx];
+          return copy;
+        });
+        if (expandedImportMatchRowIdx === rowIdx) {
+          setExpandedImportMatchRowIdx(null);
+        }
+      }
+    } else if (field === "coilQty") {
+      const parsedInt = parseInt(rawVal, 10);
+      if (Number.isFinite(parsedInt) && parsedInt > 0) {
+        setImportSelectedBatches((prev) => {
+          const cur = prev[rowIdx];
+          if (!cur || cur.length <= parsedInt) return prev;
+          return { ...prev, [rowIdx]: cur.slice(0, parsedInt) };
+        });
+      }
+    }
+  };
+
+  const handleToggleImportRowNightShift = (rowIdx: number, isNightShift: boolean) => {
+    setImportError("");
+    const nextWh = toggleImportShiftWhStatus(isNightShift);
+    setImportTableRows((prev) =>
+      prev.map((row, idx) => (idx === rowIdx ? { ...row, whStatus: nextWh } : row))
+    );
+  };
+
+  const handleToggleAllImportRowsNightShift = (isNightShift: boolean) => {
+    setImportError("");
+    const nextWh = toggleImportShiftWhStatus(isNightShift);
+    setImportTableRows((prev) => prev.map((row) => ({ ...row, whStatus: nextWh })));
+  };
+
+  const handleAddImportTableRow = () => {
+    setImportError("");
+    const nextIdx = importTableRows.length;
+    setImportTableRows((prev) => [...prev, createBlankEditableImportRow(prev.length)]);
+    setEditingImportCell({ rowIdx: nextIdx, field: "orderNo" });
+  };
+
+  const handleDeleteImportTableRow = (delIdx: number) => {
+    setImportError("");
+    setImportTableRows((prev) => prev.filter((_, i) => i !== delIdx));
+    setEditingImportCell((prev) => {
+      if (!prev) return null;
+      if (prev.rowIdx === delIdx) return null;
+      return prev.rowIdx > delIdx ? { ...prev, rowIdx: prev.rowIdx - 1 } : prev;
+    });
+    setImportSelectedBatches((prev) => {
+      const next: Record<number, string[]> = {};
+      Object.entries(prev).forEach(([k, v]) => {
+        const idx = Number(k);
+        if (idx < delIdx) next[idx] = v;
+        else if (idx > delIdx) next[idx - 1] = v;
+      });
+      return next;
+    });
+    setImportRelaxedMatchRows((prev) => {
+      const next: Record<number, boolean> = {};
+      Object.entries(prev).forEach(([k, v]) => {
+        const idx = Number(k);
+        if (idx < delIdx) next[idx] = v;
+        else if (idx > delIdx) next[idx - 1] = v;
+      });
+      return next;
+    });
+    setExpandedImportMatchRowIdx((prev) => {
+      if (prev === null) return null;
+      if (prev === delIdx) return null;
+      return prev > delIdx ? prev - 1 : prev;
+    });
+  };
+
+  const handleClearImportTable = () => {
+    setImportTableRows([]);
+    setEditingImportCell(null);
     setImportSelectedBatches({});
     setImportRelaxedMatchRows({});
     setImportPickerSearch("");
-    const firstUnassignedIdx = parsedPreviewItems.findIndex(
-      (itm) => !itm.batch || !itm.batch.trim() || itm.batch.trim() === "-"
-    );
-    setExpandedImportMatchRowIdx(firstUnassignedIdx >= 0 ? firstUnassignedIdx : null);
-  }, [rawTableText, parsedPreviewItems]);
+    setExpandedImportMatchRowIdx(null);
+    setImportError("");
+  };
 
   // Auto-focus scanner inputs when modals open
   useEffect(() => {
@@ -3717,14 +4366,32 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   const handleSaveOutboundDraft = async (orderNo: string) => {
     const targetOrd = stagingOrders.find((o) => o.orderNo === orderNo);
     if (!targetOrd) return;
+    const quota = getStagingStorageQuotaForOrder(targetOrd);
+    if (quota.isInvalid) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? `Order ${orderNo}: ${quota.errorMessageTh}`
+          : `Order ${orderNo}: ${quota.errorMessageEn}`,
+        "warning"
+      );
+      return;
+    }
     const preparedCount = targetOrd.items.filter(
       (i) => i.status === "staged" || i.status === "issued"
     ).length;
-    await saveCoilStagingOrderToCloud({
+    const ordKey = targetOrd.orderNo.toUpperCase();
+    const updatedDraft: CoilStagingOrder = {
       ...targetOrd,
-      status: "in_progress",
+      storageEQuota: quota.eQuota,
+      storageHQuota: quota.hQuota,
+      status: targetOrd.status === "completed" ? "completed" : "in_progress",
       updatedAt: new Date().toISOString(),
-    });
+    };
+    setStagingOrders((prev) =>
+      prev.map((o) => (o.orderNo.toUpperCase() === ordKey ? updatedDraft : o))
+    );
+    await saveCoilStagingOrderToCloud(updatedDraft);
     playBeep("success");
     showToast(
       isThai
@@ -3792,8 +4459,19 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     if (parsedPreviewItems.length === 0) {
       setImportError(
         isThai
-          ? "ไม่พบข้อมูลรายการแผนผลิต / ใบสั่งเบิกในตารางที่วาง กรุณาตรวจสอบข้อมูลอีกครั้ง"
-          : "No valid production plan or Pick List rows found in the pasted table"
+          ? "ไม่พบข้อมูลรายการแผนผลิต / ใบสั่งเบิกในตาราง กรุณาวางข้อมูลจาก Excel หรือกด '+ เพิ่มแถว'"
+          : "No valid production plan or Pick List rows found in the table"
+      );
+      return;
+    }
+
+    if (importTableValidation.errorCount > 0) {
+      const firstErr = importTableValidation.firstErrorMessage;
+      setImportError(
+        firstErr ||
+          (isThai
+            ? `พบข้อมูลไม่ถูกต้อง ${importTableValidation.errorCount} รายการ กรุณาแก้ไขช่องที่มีขอบสีแดงก่อนบันทึก`
+            : `Found ${importTableValidation.errorCount} validation error(s). Please fix highlighted cells before saving.`)
       );
       return;
     }
@@ -3890,7 +4568,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                 customerWeightKg:
                   parsed.customerWeightKg || stagingItems[idxExisting].customerWeightKg,
                 remark: parsed.remark || stagingItems[idxExisting].remark,
-                whStatus: parsed.whStatus || stagingItems[idxExisting].whStatus,
+                whStatus: normalizeImportShiftWhStatus(parsed.whStatus) || undefined,
                 isPlanLockedBatch: true,
               };
             }
@@ -3913,6 +4591,11 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
               : enriched.weightKg > 0
               ? enriched.weightKg
               : preStagedMatch?.item.weightKg || 0;
+
+          const safeStorageLocation =
+            parsed.storageLocation && !resolveWhShiftInfo(parsed.storageLocation).isNightShift
+              ? parsed.storageLocation
+              : enriched.storageLocation || "1101";
 
           slotCounter += 1;
           stagingItems.push({
@@ -3945,7 +4628,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
               parsed.material && parsed.material !== "-" ? parsed.material : enriched.materialNo,
             bomItem: parsed.bomItem || String((idx + 1) * 10).padStart(4, "0"),
             unit: parsed.unit || "KG",
-            storageLocation: parsed.storageLocation || enriched.storageLocation || "1101",
+            storageLocation: safeStorageLocation,
             tempOrderRef: preStagedMatch ? preStagedMatch.tempOrderNo : undefined,
             aiming: parsed.aiming || undefined,
             coilQty: qty,
@@ -3955,17 +4638,18 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
             customer: parsed.customer || undefined,
             customerWeightKg: parsed.customerWeightKg || undefined,
             remark: parsed.remark || undefined,
-            whStatus: parsed.whStatus || undefined,
+            whStatus: normalizeImportShiftWhStatus(parsed.whStatus) || undefined,
             isPlanLockedBatch: true,
           });
         } else {
-          // Batch no. is blank in Excel plan -> use user-selected Batches from Stock first, then open slots for remaining qty
+          // Batch no. is blank in Excel plan -> create open slots to pick/manage Batch in the next step
           const pickedBatches = (importSelectedBatches[previewIdx] || [])
             .map((b) => b.trim().toUpperCase())
             .filter((b) => b && b !== "-" && !existingDoneBatches.has(b));
 
           const remainingSlotsNeeded = Math.max(0, qty - existingStagedOrIssued.length);
           const pickedUsed = pickedBatches.slice(0, remainingSlotsNeeded);
+          const normalizedShiftWh = normalizeImportShiftWhStatus(parsed.whStatus) || undefined;
 
           pickedUsed.forEach((pickedBatch, pIdx) => {
             allImportedBatches.add(pickedBatch);
@@ -4013,7 +4697,10 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                 parsed.material && parsed.material !== "-" ? parsed.material : enriched.materialNo,
               bomItem: slotLabel,
               unit: parsed.unit || "KG",
-              storageLocation: parsed.whStatus || enriched.storageLocation || "1101",
+              storageLocation:
+                parsed.storageLocation && !resolveWhShiftInfo(parsed.storageLocation).isNightShift
+                  ? parsed.storageLocation
+                  : enriched.storageLocation || "1101",
               tempOrderRef: preStagedMatch ? preStagedMatch.tempOrderNo : undefined,
               aiming: parsed.aiming || undefined,
               coilQty: qty,
@@ -4023,12 +4710,16 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
               customer: parsed.customer || undefined,
               customerWeightKg: parsed.customerWeightKg || undefined,
               remark: parsed.remark || undefined,
-              whStatus: parsed.whStatus || undefined,
+              whStatus: normalizedShiftWh,
               isPlanLockedBatch: false,
             });
           });
 
           const openSlotsCount = Math.max(0, remainingSlotsNeeded - pickedUsed.length);
+          const safeOpenStorage =
+            parsed.storageLocation && !resolveWhShiftInfo(parsed.storageLocation).isNightShift
+              ? parsed.storageLocation
+              : "1101";
           for (let qIdx = 0; qIdx < openSlotsCount; qIdx++) {
             slotCounter += 1;
             const slotNumber = existingStagedOrIssued.length + pickedUsed.length + qIdx + 1;
@@ -4047,7 +4738,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
               material: parsed.material || "-",
               bomItem: slotLabel,
               unit: parsed.unit || "KG",
-              storageLocation: parsed.whStatus || parsed.storageLocation || "-",
+              storageLocation: safeOpenStorage,
               aiming: parsed.aiming || undefined,
               coilQty: qty,
               plannedTotalWeightKg: parsed.requirementQty > 0 ? parsed.requirementQty : undefined,
@@ -4056,7 +4747,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
               customer: parsed.customer || undefined,
               customerWeightKg: parsed.customerWeightKg || undefined,
               remark: parsed.remark || undefined,
-              whStatus: parsed.whStatus || undefined,
+              whStatus: normalizedShiftWh,
               isPlanLockedBatch: false,
             });
           }
@@ -4141,6 +4832,19 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     const firstImportedOrder = newOrdersToAdd[0];
     const importedMachines = Array.from(new Set(newOrdersToAdd.map((o) => o.machineId)));
     const totalCoilsPlanned = newOrdersToAdd.reduce((acc, o) => acc + o.items.length, 0);
+    const shiftSummary = summarizeOrdersByShift(newOrdersToAdd);
+    const shiftSummaryTextTh =
+      shiftSummary.dayOrderCount > 0 && shiftSummary.nightOrderCount > 0
+        ? `กะเช้า ${shiftSummary.dayOrderCount} ใบ · กะดึก ${shiftSummary.nightOrderCount} ใบ`
+        : shiftSummary.nightOrderCount > 0
+        ? `กะดึก ${shiftSummary.nightOrderCount} ใบ`
+        : `กะเช้า ${shiftSummary.dayOrderCount} ใบ`;
+    const shiftSummaryTextEn =
+      shiftSummary.dayOrderCount > 0 && shiftSummary.nightOrderCount > 0
+        ? `Day ${shiftSummary.dayOrderCount} · Night ${shiftSummary.nightOrderCount}`
+        : shiftSummary.nightOrderCount > 0
+        ? `Night ${shiftSummary.nightOrderCount}`
+        : `Day ${shiftSummary.dayOrderCount}`;
 
     if (firstImportedOrder) {
       setSelectedMachineId(firstImportedOrder.machineId);
@@ -4152,14 +4856,14 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
 
     setIsImportModalOpen(false);
     setImportOrderNo("");
-    setRawTableText("");
+    handleClearImportTable();
 
     playBeep("success");
     if (autoMatchedBatchCount > 0) {
       showToast(
         isThai
-          ? `นำเข้า ${newOrdersToAdd.length} ใบสั่งผลิต (${totalCoilsPlanned} ม้วน) เครื่อง ${importedMachines.join(", ")} และจับคู่ใบเบิกฉุกเฉินอัตโนมัติ ${autoMatchedBatchCount} ม้วน!`
-          : `Imported ${newOrdersToAdd.length} Order(s) & auto-matched ${autoMatchedBatchCount} TEMP batches!`,
+          ? `นำเข้า ${newOrdersToAdd.length} ใบสั่งผลิต (${shiftSummaryTextTh} · ${totalCoilsPlanned} ม้วน) เครื่อง ${importedMachines.join(", ")} และจับคู่ใบเบิกฉุกเฉินอัตโนมัติ ${autoMatchedBatchCount} ม้วน!`
+          : `Imported ${newOrdersToAdd.length} Order(s) (${shiftSummaryTextEn}) & auto-matched ${autoMatchedBatchCount} TEMP batches!`,
         "success"
       );
     } else {
@@ -4167,10 +4871,10 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
         isThai
           ? `นำเข้าแผนผลิตสำเร็จ: ใหม่ ${newOrderCount} ใบ${
               updatedOrderCount > 0 ? ` · อัปเดต ${updatedOrderCount} ใบ` : ""
-            } (${totalCoilsPlanned} ม้วน) · เครื่อง ${importedMachines.join(", ")}`
+            } (${shiftSummaryTextTh} · ${totalCoilsPlanned} ม้วน) · เครื่อง ${importedMachines.join(", ")}`
           : `Imported ${newOrderCount} new${
               updatedOrderCount > 0 ? `, updated ${updatedOrderCount}` : ""
-            } Order(s) (${totalCoilsPlanned} coils) for ${importedMachines.join(", ")}`,
+            } Order(s) (${shiftSummaryTextEn} · ${totalCoilsPlanned} coils) for ${importedMachines.join(", ")}`,
         "success"
       );
     }
@@ -4427,6 +5131,27 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     );
   };
 
+  const findBatchConflictInOtherOrders = (
+    batchCode: string,
+    currentOrderNo: string
+  ): CoilStagingOrder | null => {
+    const clean = batchCode.trim().toUpperCase();
+    const curKey = currentOrderNo.trim().toUpperCase();
+    if (!clean) return null;
+    for (const o of stagingOrders) {
+      if (o.orderNo.trim().toUpperCase() === curKey) continue;
+      if (o.status === "completed") continue;
+      const inItems = o.items.some(
+        (i) => i.batch.trim().toUpperCase() === clean && i.status !== "issued"
+      );
+      const inConfirmed = (o.officeConfirmedBatches || []).some(
+        (b) => b.trim().toUpperCase() === clean
+      );
+      if (inItems || inConfirmed) return o;
+    }
+    return null;
+  };
+
   const handleOpenEditOrder = (ord: CoilStagingOrder, fallbackPlannedQty?: number) => {
     const planRow = buildPickListTableRow(ord, fallbackPlannedQty);
     const norm = (val?: string | null) => (!val || val === "-" ? "" : String(val).trim());
@@ -4442,9 +5167,180 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       autoSkin: norm(planRow.autoSkin),
       grade: norm(planRow.grade),
       customer: norm(planRow.customer),
-      remark: ord.remark ? String(ord.remark) : "",
+      remark: planRow.remark || (ord.remark ? String(ord.remark) : ""),
+      whStatus: planRow.whStatus || "",
     });
+    const initialBatches = ord.items
+      .filter((itm) => {
+        const b = String(itm.batch || "").trim().toUpperCase();
+        return Boolean(b && b !== "-");
+      })
+      .map((itm, idx) => {
+        const cleanB = String(itm.batch || "").trim().toUpperCase();
+        const stockRec = stockBalanceByBatchMap.get(cleanB);
+        return {
+          id: itm.id || `EDIT-BATCH-${ord.orderNo}-${idx + 1}`,
+          originalBatch: cleanB,
+          batch: cleanB,
+          status: itm.status,
+          weightKg:
+            stockRec && Number(stockRec.weightKg) > 0
+              ? Number(stockRec.weightKg)
+              : Number(itm.weightKg) || 0,
+          sourceLocation:
+            stockRec && hasAssignedWarehouseLocation(stockRec.location)
+              ? stockRec.location
+              : itm.sourceLocation || "-",
+          isPlanLockedBatch: Boolean(itm.isPlanLockedBatch),
+          stagedAt: itm.stagedAt,
+          issuedAt: itm.issuedAt,
+        };
+      });
+    setEditOrderBatches(initialBatches);
+    setEditOrderNewBatchInput("");
+    setEditOrderBatchSwapTargetId(null);
+    setEditOrderStockSearch("");
     setEditOrderModalNo(ord.orderNo);
+  };
+
+  const handleAddBatchToEditOrder = (rawCode: string) => {
+    if (!editOrderModalNo) return;
+    const clean = cleanBarcode(rawCode).toUpperCase();
+    if (!clean) {
+      showToast(
+        isThai ? "กรุณากรอกรหัส Batch 10 หลัก" : "Please enter a 10-digit Batch code",
+        "warning"
+      );
+      return;
+    }
+    if (!/^[A-Z0-9]{10}$/.test(clean)) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? `รหัส Batch "${clean}" ต้องเป็นตัวอักษร/ตัวเลข 10 หลัก`
+          : `Batch "${clean}" must be 10 alphanumeric characters`,
+        "warning"
+      );
+      return;
+    }
+    if (editOrderBatches.some((b) => b.batch.trim().toUpperCase() === clean)) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? `รหัส Batch [${clean}] มีอยู่ในใบสั่งผลิตนี้แล้ว`
+          : `Batch [${clean}] is already listed in this order`,
+        "warning"
+      );
+      return;
+    }
+    const conflictOrd = findBatchConflictInOtherOrders(clean, editOrderModalNo);
+    if (conflictOrd) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? `รหัส Batch [${clean}] ถูกใช้งานอยู่ในใบสั่ง ${conflictOrd.orderNo} (เครื่อง ${conflictOrd.machineId}) แล้ว`
+          : `Batch [${clean}] is already used in Order ${conflictOrd.orderNo} (${conflictOrd.machineId})`,
+        "warning"
+      );
+      return;
+    }
+
+    const stockRec = stockBalanceByBatchMap.get(clean);
+    const enriched = enrichBatchFromCoilStockOrSap(clean);
+    const weightVal =
+      stockRec && Number(stockRec.weightKg) > 0
+        ? Number(stockRec.weightKg)
+        : enriched.weightKg || 0;
+    const locVal =
+      stockRec && hasAssignedWarehouseLocation(stockRec.location)
+        ? stockRec.location
+        : enriched.sourceLocation || "-";
+
+    setEditOrderBatches((prev) => {
+      const next = [
+        ...prev,
+        {
+          id: `CSI-${editOrderModalNo}-EDT-${clean}-${Date.now()}`,
+          originalBatch: "",
+          batch: clean,
+          status: "pending" as const,
+          weightKg: weightVal,
+          sourceLocation: locVal,
+          isPlanLockedBatch: true,
+        },
+      ];
+      setEditOrderForm((f) => {
+        const curQty = Number.parseInt(f.plannedCoilQty, 10);
+        if (!Number.isFinite(curQty) || curQty < next.length) {
+          return { ...f, plannedCoilQty: String(next.length) };
+        }
+        return f;
+      });
+      return next;
+    });
+    setEditOrderNewBatchInput("");
+    setEditOrderBatchSwapTargetId(null);
+    playBeep("success");
+  };
+
+  const handleSelectStockCoilForEditOrder = (targetId: string, coil: CoilStockRecord) => {
+    if (!editOrderModalNo) return;
+    const clean = String(coil.batch || "").trim().toUpperCase();
+    if (!clean) return;
+
+    const conflictOrd = findBatchConflictInOtherOrders(clean, editOrderModalNo);
+    if (conflictOrd) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? `รหัส Batch [${clean}] ถูกใช้งานอยู่ในใบสั่ง ${conflictOrd.orderNo} (${conflictOrd.machineId}) แล้ว`
+          : `Batch [${clean}] is already used in Order ${conflictOrd.orderNo}`,
+        "warning"
+      );
+      return;
+    }
+
+    if (targetId === "__ADD__") {
+      handleAddBatchToEditOrder(clean);
+      return;
+    }
+
+    if (
+      editOrderBatches.some(
+        (b) => b.id !== targetId && b.batch.trim().toUpperCase() === clean
+      )
+    ) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? `รหัส Batch [${clean}] ซ้ำกับรายการอื่นในใบสั่งนี้`
+          : `Duplicate Batch [${clean}] in this order`,
+        "warning"
+      );
+      return;
+    }
+
+    const locVal = hasAssignedWarehouseLocation(coil.location) ? coil.location : "-";
+    const weightVal = Number(coil.weightKg) > 0 ? Number(coil.weightKg) : 0;
+
+    setEditOrderBatches((prev) =>
+      prev.map((row) =>
+        row.id === targetId
+          ? {
+              ...row,
+              batch: clean,
+              weightKg: weightVal || row.weightKg,
+              sourceLocation: locVal,
+              status: row.status === "issued" ? "issued" : "pending",
+              stagedAt: row.status === "issued" ? row.stagedAt : undefined,
+              isPlanLockedBatch: true,
+            }
+          : row
+      )
+    );
+    setEditOrderBatchSwapTargetId(null);
+    setEditOrderStockSearch("");
+    playBeep("success");
   };
 
   const handleSaveEditOrder = async (e: React.FormEvent) => {
@@ -4477,6 +5373,61 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       return;
     }
 
+    // Validate edited specified Batches (format, intra-order duplicates, cross-order conflicts)
+    const normalizedDraftBatches = editOrderBatches.map((row) => ({
+      ...row,
+      cleanBatch: cleanBarcode(row.batch).toUpperCase(),
+    }));
+
+    const seenBatchSet = new Set<string>();
+    for (const row of normalizedDraftBatches) {
+      if (!row.cleanBatch) {
+        playBeep("warning");
+        showToast(
+          isThai
+            ? "พบแถว Batch ที่ว่างอยู่ กรุณากรอกรหัส Batch 10 หลัก หรือกดปุ่มลบแถวนั้นออก"
+            : "Empty Batch row detected. Enter a 10-digit Batch or delete the row.",
+          "warning"
+        );
+        return;
+      }
+      if (!/^[A-Z0-9]{10}$/.test(row.cleanBatch)) {
+        playBeep("warning");
+        showToast(
+          isThai
+            ? `รหัส Batch "${row.cleanBatch}" ไม่ถูกต้อง (ต้องเป็นตัวอักษร/ตัวเลข 10 หลัก)`
+            : `Invalid Batch "${row.cleanBatch}" (must be 10 alphanumeric characters)`,
+          "warning"
+        );
+        return;
+      }
+      if (seenBatchSet.has(row.cleanBatch)) {
+        playBeep("warning");
+        showToast(
+          isThai
+            ? `พบรหัส Batch ซ้ำกันในใบสั่งผลิตนี้: [${row.cleanBatch}]`
+            : `Duplicate Batch in this order: [${row.cleanBatch}]`,
+          "warning"
+        );
+        return;
+      }
+      seenBatchSet.add(row.cleanBatch);
+
+      if (row.status !== "issued") {
+        const conflictOrd = findBatchConflictInOtherOrders(row.cleanBatch, targetOrd.orderNo);
+        if (conflictOrd) {
+          playBeep("warning");
+          showToast(
+            isThai
+              ? `รหัส Batch [${row.cleanBatch}] ถูกใช้งานอยู่ในใบสั่ง ${conflictOrd.orderNo} (เครื่อง ${conflictOrd.machineId}) แล้ว`
+              : `Batch [${row.cleanBatch}] is already used in Order ${conflictOrd.orderNo} (${conflictOrd.machineId})`,
+            "warning"
+          );
+          return;
+        }
+      }
+    }
+
     const cleanField = (v: string) => v.trim();
     const nextMachine = editOrderForm.machineId.trim() || targetOrd.machineId;
     const nextMaterial = cleanField(editOrderForm.material);
@@ -4488,31 +5439,247 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     const nextGrade = cleanField(editOrderForm.grade);
     const nextCustomer = cleanField(editOrderForm.customer);
     const nextRemark = cleanField(editOrderForm.remark);
-    const hasLockedItems = targetOrd.items.some((i) => Boolean(i.isPlanLockedBatch));
+    const nextWhStatus = cleanField(editOrderForm.whStatus).toUpperCase();
 
-    const updatedItems: CoilStagingItem[] = targetOrd.items.map((itm) => ({
-      ...itm,
-      material: nextMaterial || undefined,
-      thickness: nextThickness || itm.thickness,
-      aiming: nextAiming || undefined,
-      width: nextWidth || itm.width,
-      manufacturer: nextMfg || undefined,
-      autoSkin: nextAutoSkin || undefined,
-      grade: nextGrade || itm.grade,
-      customer: nextCustomer || undefined,
-      coilQty: parsedQty,
-      plannedTotalWeightKg: parsedWeight > 0 ? parsedWeight : undefined,
-      ...(!hasLockedItems || targetOrd.items.length === 1
-        ? { weightKg: parsedWeight > 0 ? parsedWeight : itm.weightKg }
-        : {}),
-    }));
+    const existingRealBatches = targetOrd.items
+      .map((i) => String(i.batch || "").trim().toUpperCase())
+      .filter((b) => b && b !== "-");
+    const nextRealBatches = normalizedDraftBatches.map((r) => r.cleanBatch);
+    const didBatchesChange =
+      existingRealBatches.length !== nextRealBatches.length ||
+      existingRealBatches.some((b, idx) => nextRealBatches[idx] !== b);
+
+    const effectivePlannedQty =
+      nextRealBatches.length > 0 ? Math.max(parsedQty, nextRealBatches.length) : parsedQty;
+
+    const templateItem = targetOrd.items[0];
+    const existingItemById = new Map(targetOrd.items.map((i) => [i.id, i]));
+    const existingItemByBatch = new Map(
+      targetOrd.items
+        .filter((i) => i.batch && i.batch.trim() && i.batch.trim() !== "-")
+        .map((i) => [i.batch.trim().toUpperCase(), i])
+    );
+
+    let updatedItems: CoilStagingItem[];
+    if (normalizedDraftBatches.length > 0) {
+      updatedItems = normalizedDraftBatches.map((draft, idx) => {
+        const prevItem =
+          existingItemById.get(draft.id) || existingItemByBatch.get(draft.cleanBatch);
+        const isChangedCode = draft.cleanBatch !== draft.originalBatch;
+        const stockRec = stockBalanceByBatchMap.get(draft.cleanBatch);
+        const enriched = enrichBatchFromCoilStockOrSap(draft.cleanBatch);
+        const resolvedWeight =
+          stockRec && Number(stockRec.weightKg) > 0
+            ? Number(stockRec.weightKg)
+            : enriched.weightKg > 0
+            ? enriched.weightKg
+            : !isChangedCode && prevItem && Number(prevItem.weightKg) > 0
+            ? Number(prevItem.weightKg)
+            : parsedWeight > 0 && normalizedDraftBatches.length === 1
+            ? parsedWeight
+            : 0;
+        const resolvedLoc =
+          stockRec && hasAssignedWarehouseLocation(stockRec.location)
+            ? stockRec.location
+            : enriched.sourceLocation && enriched.sourceLocation !== "-"
+            ? enriched.sourceLocation
+            : !isChangedCode && prevItem?.sourceLocation
+            ? prevItem.sourceLocation
+            : "-";
+
+        const nextStatus: "pending" | "staged" | "issued" =
+          draft.status === "issued"
+            ? "issued"
+            : isChangedCode || !prevItem
+            ? "pending"
+            : prevItem.status;
+
+        return {
+          ...(prevItem || templateItem),
+          id:
+            prevItem && !isChangedCode
+              ? prevItem.id
+              : `CSI-${targetOrd.orderNo}-${draft.cleanBatch}-${idx + 1}`,
+          batch: draft.cleanBatch,
+          coilNo: stockRec?.coilNo || enriched.coilNo || prevItem?.coilNo || "-",
+          grade: nextGrade || stockRec?.grade || enriched.grade || prevItem?.grade || "-",
+          thickness:
+            nextThickness ||
+            stockRec?.certThickness ||
+            enriched.thickness ||
+            prevItem?.thickness ||
+            "-",
+          width: nextWidth || stockRec?.width || enriched.width || prevItem?.width || "-",
+          weightKg: resolvedWeight,
+          sourceLocation: resolvedLoc,
+          status: nextStatus,
+          stagedAt: nextStatus === "pending" ? undefined : prevItem?.stagedAt || draft.stagedAt,
+          issuedAt: nextStatus === "issued" ? prevItem?.issuedAt || draft.issuedAt : undefined,
+          description: prevItem?.description || enriched.description || templateItem?.description || "-",
+          material: nextMaterial || stockRec?.materialNo || enriched.materialNo || undefined,
+          bomItem:
+            normalizedDraftBatches.length > 1
+              ? `${idx + 1}/${effectivePlannedQty}`
+              : prevItem?.bomItem || "0010",
+          unit: prevItem?.unit || templateItem?.unit || "KG",
+          storageLocation:
+            stockRec?.storageLocation ||
+            enriched.storageLocation ||
+            prevItem?.storageLocation ||
+            templateItem?.storageLocation ||
+            "1101",
+          aiming: nextAiming || undefined,
+          coilQty: effectivePlannedQty,
+          plannedTotalWeightKg: parsedWeight > 0 ? parsedWeight : undefined,
+          manufacturer: nextMfg || stockRec?.manufacturer || undefined,
+          autoSkin: nextAutoSkin || undefined,
+          customer: nextCustomer || undefined,
+          customerWeightKg: prevItem?.customerWeightKg ?? templateItem?.customerWeightKg,
+          remark: nextRemark || prevItem?.remark,
+          whStatus: nextWhStatus || undefined,
+          isPlanLockedBatch: didBatchesChange
+            ? true
+            : Boolean(prevItem?.isPlanLockedBatch ?? draft.isPlanLockedBatch),
+        };
+      });
+    } else if (didBatchesChange) {
+      // All specified Batches were deleted -> convert cleanly to open pending slot(s)
+      updatedItems = Array.from({ length: effectivePlannedQty }).map((_, idx) => ({
+        ...(templateItem || {
+          id: `CSI-${targetOrd.orderNo}-OPEN-${idx + 1}`,
+          batch: "",
+          coilNo: "-",
+          grade: "-",
+          thickness: "-",
+          width: "-",
+          weightKg: 0,
+          sourceLocation: "-",
+          status: "pending" as const,
+          description: "-",
+        }),
+        id: `CSI-${targetOrd.orderNo}-OPEN-${idx + 1}`,
+        batch: "",
+        coilNo: "-",
+        sourceLocation: "-",
+        status: "pending" as const,
+        stagedAt: undefined,
+        issuedAt: undefined,
+        material: nextMaterial || undefined,
+        thickness: nextThickness || templateItem?.thickness || "-",
+        aiming: nextAiming || undefined,
+        width: nextWidth || templateItem?.width || "-",
+        manufacturer: nextMfg || undefined,
+        autoSkin: nextAutoSkin || undefined,
+        grade: nextGrade || templateItem?.grade || "-",
+        customer: nextCustomer || undefined,
+        coilQty: effectivePlannedQty,
+        plannedTotalWeightKg: parsedWeight > 0 ? parsedWeight : undefined,
+        weightKg: parsedWeight > 0 ? Math.round(parsedWeight / effectivePlannedQty) : 0,
+        bomItem: effectivePlannedQty > 1 ? `${idx + 1}/${effectivePlannedQty}` : "1/1",
+        remark: nextRemark || undefined,
+        whStatus: nextWhStatus || undefined,
+        isPlanLockedBatch: false,
+      }));
+    } else {
+      updatedItems = targetOrd.items.map((itm) => ({
+        ...itm,
+        material: nextMaterial || undefined,
+        thickness: nextThickness || itm.thickness,
+        aiming: nextAiming || undefined,
+        width: nextWidth || itm.width,
+        manufacturer: nextMfg || undefined,
+        autoSkin: nextAutoSkin || undefined,
+        grade: nextGrade || itm.grade,
+        customer: nextCustomer || undefined,
+        coilQty: effectivePlannedQty,
+        plannedTotalWeightKg: parsedWeight > 0 ? parsedWeight : undefined,
+        weightKg: parsedWeight > 0 ? parsedWeight : itm.weightKg,
+        remark: nextRemark || undefined,
+        whStatus: nextWhStatus || undefined,
+      }));
+    }
+
+    const nextBatchSet = new Set(nextRealBatches);
+    let nextFloorCandidates = targetOrd.floorCandidateBatches;
+    let nextFloorSelected = targetOrd.floorSelectedBatches;
+    let nextSentToFloor = targetOrd.sentToFloor;
+    let nextSentToFloorAt = targetOrd.sentToFloorAt;
+    let nextOfficeConfirmed = targetOrd.officeConfirmed;
+    let nextOfficeConfirmedAt = targetOrd.officeConfirmedAt;
+    let nextOfficeConfirmedBy = targetOrd.officeConfirmedBy;
+    let nextOfficeConfirmedBatches = targetOrd.officeConfirmedBatches;
+    let nextExcludedBatches = targetOrd.excludedBatches;
+
+    if (didBatchesChange) {
+      // Remove newly specified Batches from excludedBatches so they are never hidden
+      if (Array.isArray(nextExcludedBatches) && nextRealBatches.length > 0) {
+        const cleanedExcluded = nextExcludedBatches.filter(
+          (b) => !nextBatchSet.has(String(b || "").trim().toUpperCase())
+        );
+        nextExcludedBatches = cleanedExcluded.length > 0 ? cleanedExcluded : undefined;
+      }
+
+      // Reset Office confirmation whenever Batches are modified so confirmation reflects real Batches
+      nextOfficeConfirmed = undefined;
+      nextOfficeConfirmedAt = undefined;
+      nextOfficeConfirmedBy = undefined;
+      nextOfficeConfirmedBatches = undefined;
+
+      if (nextRealBatches.length === 0) {
+        // Converted from specified Batch to open Pick List -> let Warehouse re-filter & send
+        nextFloorCandidates = undefined;
+        nextFloorSelected = undefined;
+        nextSentToFloor = undefined;
+        nextSentToFloorAt = undefined;
+      } else {
+        // Update candidates if already sent to floor; preserve only still-valid staged/issued selections
+        if (nextSentToFloor) {
+          nextFloorCandidates = updatedItems.map((itm) => {
+            const stockRec = stockBalanceByBatchMap.get(itm.batch.toUpperCase());
+            return {
+              batch: itm.batch.toUpperCase(),
+              weightKg: Number(itm.weightKg) || 0,
+              layout: itm.sourceLocation || "-",
+              conditionText: stockRec?.conditionText || undefined,
+              isPlanLockedBatch: itm.isPlanLockedBatch ? true : undefined,
+            };
+          });
+        }
+        const validKeptSelected = (nextFloorSelected || [])
+          .map((b) => String(b || "").trim().toUpperCase())
+          .filter((b) => {
+            if (!nextBatchSet.has(b)) return false;
+            const matchItm = updatedItems.find((i) => i.batch.toUpperCase() === b);
+            return Boolean(matchItm && (matchItm.status === "staged" || matchItm.status === "issued"));
+          });
+        nextFloorSelected = validKeptSelected.length > 0 ? validKeptSelected : undefined;
+      }
+    }
+
+    const nextOrderStatus: "pending" | "in_progress" | "completed" =
+      updatedItems.length > 0 && updatedItems.every((i) => i.status === "issued")
+        ? "completed"
+        : updatedItems.some((i) => i.status === "staged" || i.status === "issued") ||
+          Boolean(nextSentToFloor)
+        ? "in_progress"
+        : "pending";
 
     const updatedOrder: CoilStagingOrder = {
       ...targetOrd,
       machineId: nextMachine,
-      plannedCoilQty: parsedQty,
+      status: nextOrderStatus,
+      plannedCoilQty: effectivePlannedQty,
       remark: nextRemark || undefined,
       items: updatedItems,
+      excludedBatches: nextExcludedBatches,
+      sentToFloor: nextSentToFloor,
+      sentToFloorAt: nextSentToFloorAt,
+      floorCandidateBatches: nextFloorCandidates,
+      floorSelectedBatches: nextFloorSelected,
+      officeConfirmed: nextOfficeConfirmed,
+      officeConfirmedAt: nextOfficeConfirmedAt,
+      officeConfirmedBy: nextOfficeConfirmedBy,
+      officeConfirmedBatches: nextOfficeConfirmedBatches,
       updatedAt: new Date().toISOString(),
     };
 
@@ -4524,13 +5691,28 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
           o.orderNo.toUpperCase() === editedKey ? updatedOrder : o
         )
       );
+      if (didBatchesChange) {
+        setFloorSelectedDraftByOrder((prev) => {
+          const next = { ...prev };
+          delete next[editedKey];
+          return next;
+        });
+        setUnlockedConfirmedOrdersMap((prev) => {
+          if (!prev[editedKey]) return prev;
+          const next = { ...prev };
+          delete next[editedKey];
+          return next;
+        });
+      }
       setFloorOrderLocked(editedKey, false);
       setEditOrderModalNo(null);
       await saveCoilStagingOrderToCloud(updatedOrder);
       playBeep("success");
       showToast(
         isThai
-          ? `บันทึกการแก้ไขใบสั่งผลิต ${targetOrd.orderNo} เรียบร้อยแล้ว`
+          ? `บันทึกการแก้ไขใบสั่งผลิต ${targetOrd.orderNo}${
+              didBatchesChange ? " และอัปเดตรายการ Batch" : ""
+            } เรียบร้อยแล้ว`
           : `Updated Pick List Order ${targetOrd.orderNo}`,
         "success"
       );
@@ -4543,12 +5725,20 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   // Handlers for Tab 2: จ่ายออก (Operator Receive / Machine Issue by Scan)
   // ============================================================================
   const processOperatorIssueScan = async (rawCode: string) => {
+    const syncScanStatus = (status: {
+      type: "idle" | "success" | "error" | "warning";
+      message: string;
+      scannedBatch?: string;
+    }) => {
+      setOperatorScanStatus(status);
+    };
+
     const cleanCode = cleanBarcode(rawCode).toUpperCase();
     if (!cleanCode) return;
 
     if (!/^[A-Z0-9]{10}$/.test(cleanCode)) {
       playBeep("error");
-      setOperatorScanStatus({
+      syncScanStatus({
         type: "error",
         message: isThai
           ? `ปฏิเสธ: รหัส "${cleanCode}" (${cleanCode.length} หลัก) ไม่ใช่รหัส Batch 10 หลัก`
@@ -4578,12 +5768,15 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       const otherMachineOrder = stagingOrders.find(
         (o) =>
           o.machineId !== selectedMachineId &&
-          o.items.some((i) => i.batch.toUpperCase() === cleanCode)
+          (o.items.some((i) => i.batch.toUpperCase() === cleanCode) ||
+            (o.floorCandidateBatches || []).some(
+              (c) => String(c.batch || "").trim().toUpperCase() === cleanCode
+            ))
       );
 
       playBeep("error");
       if (otherMachineOrder) {
-        setOperatorScanStatus({
+        syncScanStatus({
           type: "error",
           message: isThai
             ? `ผิดเครื่องจักร! Batch [${cleanCode}] อยู่ในใบสั่งเบิก Order ${otherMachineOrder.orderNo} ของเครื่อง [${otherMachineOrder.machineId}] (ไม่ใช่เครื่อง ${selectedMachineId})`
@@ -4601,7 +5794,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
             : `Current active machine is [${selectedMachineId}].`,
         });
       } else {
-        setOperatorScanStatus({
+        syncScanStatus({
           type: "error",
           message: isThai
             ? `ไม่พบรหัส Batch [${cleanCode}] ในใบสั่งเบิกใดๆ ของเครื่อง ${selectedMachineId}`
@@ -4616,10 +5809,15 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
 
     if (foundItem.status === "issued") {
       playBeep("warning");
-      setOperatorScanStatus({
+      const orderDone = isCoilOrderFullyIssued(foundInCurrentMachineOrder);
+      syncScanStatus({
         type: "warning",
         message: isThai
-          ? `แจ้งเตือน: รหัส Batch [${cleanCode}] ถูกสแกนจ่ายออกเข้าเครื่อง ${selectedMachineId} ไปเรียบร้อยแล้ว`
+          ? orderDone
+            ? `จ่ายครบแล้ว: ใบสั่ง ${foundInCurrentMachineOrder.orderNo} (Batch [${cleanCode}]) ถูกสแกนจ่ายออกครบแล้ว — ป้องกันการจ่ายซ้ำ`
+            : `แจ้งเตือน: รหัส Batch [${cleanCode}] ถูกสแกนจ่ายออกเข้าเครื่อง ${selectedMachineId} ไปเรียบร้อยแล้ว`
+          : orderDone
+          ? `Fully Issued: Order ${foundInCurrentMachineOrder.orderNo} (Batch [${cleanCode}]) is already fully issued`
           : `Batch [${cleanCode}] has already been issued to ${selectedMachineId}`,
         scannedBatch: cleanCode,
       });
@@ -4634,7 +5832,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       const notConfirmedMsg = isThai
         ? `ปฏิเสธ: ใบสั่ง ${foundInCurrentMachineOrder.orderNo} (Batch ${cleanCode}) ยังไม่ได้รับการยืนยันจาก Office`
         : `Rejected: Order ${foundInCurrentMachineOrder.orderNo} (Batch ${cleanCode}) has not been confirmed by Office yet.`;
-      setOperatorScanStatus({
+      syncScanStatus({
         type: "error",
         message: notConfirmedMsg,
         scannedBatch: cleanCode,
@@ -4668,7 +5866,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       const locErrMsg = isThai
         ? `ไม่สามารถสแกนจ่าย Batch [${cleanCode}] ได้ เนื่องจากในหน้า "สต๊อก" ยังไม่ระบุ Location (รอสแกน Location)`
         : `Cannot issue Batch [${cleanCode}]: Location is not yet assigned in Stock.`;
-      setOperatorScanStatus({
+      syncScanStatus({
         type: "error",
         message: locErrMsg,
         scannedBatch: cleanCode,
@@ -4694,7 +5892,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       const notPreparedMsg = isThai
         ? `ปฏิเสธ: Batch [${cleanCode}] ยังไม่ได้รับการเตรียมเบิก! Status ที่ตารางรายการใบสั่งเบิกที่หน้าเตรียมเบิกยังไม่เป็น "เตรียมแล้ว"`
         : `Rejected: Batch [${cleanCode}] has not been staged in Outbound yet!`;
-      setOperatorScanStatus({
+      syncScanStatus({
         type: "error",
         message: notPreparedMsg,
         scannedBatch: cleanCode,
@@ -4754,7 +5952,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     ).length;
 
     playBeep("success");
-    setOperatorScanStatus({
+    syncScanStatus({
       type: "success",
       message: isThai
         ? `จ่ายออกสำเร็จ! Batch [${cleanCode}] (${issueWeightKg.toLocaleString()} kg) เข้าเครื่อง ${selectedMachineId} • ตัดสต๊อกเรียบร้อย (เหลือรอรับอีก ${remainingToIssue} รายการ)`
@@ -4793,21 +5991,53 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   };
 
   const handleDismissCompletedOrder = async (order: CoilStagingOrder) => {
-    setDismissedOperatorOrders((prev) =>
-      prev.includes(order.orderNo) ? prev : [...prev, order.orderNo]
-    );
-    await saveCoilStagingOrderToCloud({
+    const ordKey = order.orderNo.trim().toUpperCase();
+    const updatedOrder: CoilStagingOrder = {
       ...order,
       status: "completed",
       operatorDismissed: true,
       updatedAt: new Date().toISOString(),
+    };
+    setDismissedOperatorOrders((prev) => {
+      const next = prev.includes(ordKey) ? prev : [...prev, ordKey];
+      persistDismissedOperatorOrders(next);
+      return next;
     });
+    setStagingOrders((prev) =>
+      prev.map((o) => (o.orderNo.trim().toUpperCase() === ordKey ? updatedOrder : o))
+    );
+    playBeep("success");
     showToast(
       isThai
-        ? `ซ่อนใบสั่งเบิก Order ${order.orderNo} ที่จ่ายครบแล้วออกจากหน้าจอจ่ายออก`
-        : `Hidden completed Order ${order.orderNo} from Operator view`,
+        ? `บันทึกเสร็จสิ้นใบสั่ง ${order.orderNo} และซ่อนออกจากรายการแล้ว`
+        : `Marked Order ${order.orderNo} as Done and hidden`,
+      "success"
+    );
+    await saveCoilStagingOrderToCloud(updatedOrder, false);
+  };
+
+  const handleRestoreDismissedOrder = async (order: CoilStagingOrder) => {
+    const ordKey = order.orderNo.trim().toUpperCase();
+    const updatedOrder: CoilStagingOrder = {
+      ...order,
+      operatorDismissed: false,
+      updatedAt: new Date().toISOString(),
+    };
+    setDismissedOperatorOrders((prev) => {
+      const next = prev.filter((k) => k !== ordKey);
+      persistDismissedOperatorOrders(next);
+      return next;
+    });
+    setStagingOrders((prev) =>
+      prev.map((o) => (o.orderNo.trim().toUpperCase() === ordKey ? updatedOrder : o))
+    );
+    showToast(
+      isThai
+        ? `นำใบสั่ง ${order.orderNo} กลับมาแสดงในรายการจ่ายออกแล้ว`
+        : `Restored Order ${order.orderNo} to Outbound list`,
       "info"
     );
+    await saveCoilStagingOrderToCloud(updatedOrder, false);
   };
 
   // ============================================================================
@@ -4871,9 +6101,10 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       warnSelectRelocateBatchFirst();
       return;
     }
-    const target = (overrideTargetLocation ?? relocateTargetLocation).trim().toUpperCase();
+    const rawTarget = (overrideTargetLocation ?? relocateTargetLocation).trim();
+    const target = normalizeMachineFrontStagingLocation(rawTarget) || rawTarget.toUpperCase();
     if (!target) {
-      showToast(isThai ? "กรุณาเลือกหรือระบุ Layout ปลายทาง" : "Please specify target Layout", "warning");
+      showToast(isThai ? "กรุณาเลือกพิกัดปลายทางก่อนยืนยันย้าย Layout" : "Please select a target Layout first", "warning");
       return;
     }
 
@@ -4913,6 +6144,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
 
     setSelectedRelocateBatches([]);
     setRelocateTargetLocation("");
+    setIsRelocateMachineFrontOpen(false);
     setIsRelocatePickerOpen(false);
     playBeep("success");
     showToast(
@@ -5101,6 +6333,138 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     });
     return map;
   }, [importSelectedBatches, parsedPreviewItems, importOrderNo]);
+
+  // Live totals & per-row validation for the editable Excel Import Table
+  const importTableValidation = useMemo(() => {
+    const batchOccurrences = new Map<string, number[]>();
+    parsedPreviewItems.forEach((itm, idx) => {
+      const b = String(itm.batch || "").trim().toUpperCase();
+      if (b && b !== "-") {
+        const list = batchOccurrences.get(b) || [];
+        list.push(idx);
+        batchOccurrences.set(b, list);
+      }
+    });
+
+    const distinctOrders = new Set<string>();
+    let totalQty = 0;
+    let totalWeightKg = 0;
+    let totalCustomerWeightKg = 0;
+    let dayShiftCount = 0;
+    let nightShiftCount = 0;
+    let errorCount = 0;
+    let warningCount = 0;
+    let firstErrorMessage = "";
+
+    const rowIssues = parsedPreviewItems.map((itm, idx) => {
+      const effectiveOrder = (itm.orderNo || importOrderNo || "").trim().toUpperCase();
+      if (effectiveOrder) distinctOrders.add(effectiveOrder);
+
+      const qty = Number(itm.coilQty || 0);
+      const weightKg = Number(itm.requirementQty || 0);
+      const custWeightKg = Number(itm.customerWeightKg || 0);
+      totalQty += qty > 0 ? qty : 0;
+      totalWeightKg += weightKg > 0 ? weightKg : 0;
+      totalCustomerWeightKg += custWeightKg > 0 ? custWeightKg : 0;
+
+      const shiftInfo = resolveWhShiftInfo(itm.whStatus);
+      if (shiftInfo.isNightShift) nightShiftCount += 1;
+      else dayShiftCount += 1;
+
+      const errors: string[] = [];
+      const warnings: string[] = [];
+
+      const missingOrderNo = !effectiveOrder;
+      if (missingOrderNo) {
+        errors.push(isThai ? "ต้องระบุเลขที่ใบสั่งผลิต" : "Order No. required");
+      }
+
+      const invalidQty = !Number.isFinite(qty) || qty <= 0;
+      if (invalidQty) {
+        errors.push(isThai ? "จำนวนต้องมากกว่า 0" : "Qty must be > 0");
+      }
+
+      const invalidWeight = !Number.isFinite(weightKg) || weightKg < 0;
+      if (invalidWeight) {
+        errors.push(isThai ? "น้ำหนักต้องไม่ติดลบ" : "Weight cannot be negative");
+      }
+
+      const cleanB = String(itm.batch || "").trim().toUpperCase();
+      const hasBatch = Boolean(cleanB && cleanB !== "-");
+      const invalidBatchFormat = hasBatch && !/^[A-Z0-9]{10}$/.test(cleanB);
+      if (invalidBatchFormat) {
+        errors.push(
+          isThai
+            ? "รหัส Batch ต้องเป็นตัวอักษร/ตัวเลข 10 หลัก"
+            : "Batch must be 10 alphanumeric characters"
+        );
+      }
+
+      const duplicateBatchInTable =
+        hasBatch && (batchOccurrences.get(cleanB)?.length || 0) > 1;
+      if (duplicateBatchInTable) {
+        errors.push(
+          isThai ? `Batch [${cleanB}] ซ้ำกันในตาราง` : `Duplicate Batch [${cleanB}] in table`
+        );
+      }
+
+      const reservedHit = hasBatch ? reservedBatchesInStagingMap.get(cleanB) : undefined;
+      const reservedConflict =
+        Boolean(reservedHit) &&
+        reservedHit!.orderNo.toUpperCase() !== effectiveOrder;
+      if (reservedConflict) {
+        warnings.push(
+          isThai
+            ? `Batch ถูกใช้ในใบสั่ง ${reservedHit!.orderNo} แล้ว`
+            : `Already in Order ${reservedHit!.orderNo}`
+        );
+      }
+
+      const missingMaterial = !itm.material || !itm.material.trim() || itm.material.trim() === "-";
+      if (missingMaterial) {
+        warnings.push(isThai ? "ยังไม่ระบุ Material Code" : "Missing Material Code");
+      }
+
+      if (errors.length > 0) {
+        errorCount += errors.length;
+        if (!firstErrorMessage) {
+          firstErrorMessage = isThai
+            ? `แถวที่ ${idx + 1}: ${errors[0]}`
+            : `Row #${idx + 1}: ${errors[0]}`;
+        }
+      }
+      if (warnings.length > 0) {
+        warningCount += warnings.length;
+      }
+
+      return {
+        missingOrderNo,
+        invalidQty,
+        invalidWeight,
+        invalidBatchFormat,
+        duplicateBatchInTable,
+        reservedConflict,
+        missingMaterial,
+        errors,
+        warnings,
+        shiftInfo,
+      };
+    });
+
+    return {
+      rowIssues,
+      rowCount: parsedPreviewItems.length,
+      distinctOrderCount: distinctOrders.size,
+      totalQty,
+      totalWeightKg,
+      totalCustomerWeightKg,
+      dayShiftCount,
+      nightShiftCount,
+      errorCount,
+      warningCount,
+      firstErrorMessage,
+    };
+  }, [parsedPreviewItems, importOrderNo, reservedBatchesInStagingMap, isThai]);
 
   // Pre-compute strict & relaxed matching Stock candidates for every blank-Batch row in the Import Modal
   const importRowStockCandidatesMap = useMemo(() => {
@@ -5486,6 +6850,21 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     batchCodes: string[]
   ) => {
     const ordKey = order.orderNo.toUpperCase();
+    const isLockedForEdit =
+      (Boolean(order.sentToFloor) ||
+        isOrderOfficeConfirmed(order) ||
+        isCoilOrderFullyIssued(order)) &&
+      !unlockedConfirmedOrdersMap[ordKey];
+    if (isLockedForEdit) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? `ใบสั่ง ${order.orderNo} ถูกล็อกไว้แล้ว — กรุณากดปุ่ม "แก้ไข" เพื่อยืนยันปลดล็อกก่อนลบ Batch`
+          : `Order ${order.orderNo} is locked. Click "Edit" to unlock before deleting Batches.`,
+        "warning"
+      );
+      return;
+    }
     const toRemove = Array.from(
       new Set(batchCodes.map((b) => String(b || "").trim().toUpperCase()).filter(Boolean))
     );
@@ -5573,6 +6952,21 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   const handleRestoreExcludedBatchesForOrder = (order: CoilStagingOrder) => {
     if (!order.excludedBatches || order.excludedBatches.length === 0) return;
     const ordKey = order.orderNo.toUpperCase();
+    const isLockedForEdit =
+      (Boolean(order.sentToFloor) ||
+        isOrderOfficeConfirmed(order) ||
+        isCoilOrderFullyIssued(order)) &&
+      !unlockedConfirmedOrdersMap[ordKey];
+    if (isLockedForEdit) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? `ใบสั่ง ${order.orderNo} ถูกล็อกไว้แล้ว — กรุณากดปุ่ม "แก้ไข" เพื่อยืนยันปลดล็อกก่อนกู้คืน Batch`
+          : `Order ${order.orderNo} is locked. Click "Edit" to unlock first.`,
+        "warning"
+      );
+      return;
+    }
     const restoredCount = order.excludedBatches.length;
     const updatedOrder: CoilStagingOrder = {
       ...order,
@@ -5598,12 +6992,40 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     void saveCoilStagingOrderToCloud(updatedOrder, false);
   };
 
+  // Helper: resolve & validate per-storage (Storage E / H) quota for an order on Staging (- เตรียมเบิก)
+  const getStagingStorageQuotaForOrder = (order: CoilStagingOrder) => {
+    const ordKey = order.orderNo.toUpperCase();
+    const inlineData = machineOrdersInlineBatchDataMap.get(ordKey);
+    const rows = inlineData?.rows || [];
+    const paired = pairRowsByStorage(rows);
+    const plannedQty =
+      inlineData?.plannedCoilQty ||
+      (order.plannedCoilQty && order.plannedCoilQty > 0
+        ? order.plannedCoilQty
+        : order.items[0]?.coilQty && order.items[0].coilQty > 0
+        ? order.items[0].coilQty
+        : Math.max(1, order.items.length));
+    const draft = storageQuotaDraftByOrder[ordKey];
+    return resolveOrderStorageQuotaState({
+      hasStorageE: paired.storageERows.length > 0,
+      hasStorageH: paired.storageHRows.length > 0,
+      availableECount: paired.storageERows.length,
+      availableHCount: paired.storageHRows.length,
+      plannedQty,
+      savedEQuota: order.storageEQuota,
+      savedHQuota: order.storageHQuota,
+      draftE: draft?.e,
+      draftH: draft?.h,
+    });
+  };
+
   // Build updated order payload sending remaining usable Batches to Shop Floor (หน้างาน)
   const buildOrderSentToFloorPayload = (order: CoilStagingOrder): CoilStagingOrder | null => {
     const ordKey = order.orderNo.toUpperCase();
     const inlineData = machineOrdersInlineBatchDataMap.get(ordKey);
     if (!inlineData) return null;
 
+    const quota = getStagingStorageQuotaForOrder(order);
     const { timestamp } = formatNowTimestamp();
     const candidateSnapshots: CoilFloorCandidateBatch[] = inlineData.rows.map((r) => ({
       batch: r.batch,
@@ -5620,7 +7042,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
           .map((b) => String(b || "").trim().toUpperCase())
           .filter((b) => candidateSet.has(b)),
         ...order.items
-          .filter((i) => i.isPlanLockedBatch || i.status === "issued")
+          .filter((i) => i.status === "issued")
           .map((i) => String(i.batch || "").trim().toUpperCase())
           .filter((b) => b && candidateSet.has(b)),
       ])
@@ -5630,6 +7052,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       ...order,
       status: "in_progress",
       plannedCoilQty: inlineData.plannedCoilQty,
+      storageEQuota: quota.eQuota,
+      storageHQuota: quota.hQuota,
       sentToFloor: true,
       sentToFloorAt: timestamp,
       floorCandidateBatches: candidateSnapshots,
@@ -5644,6 +7068,18 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
 
   // Send a single Pick List Order's remaining filtered Batches to Shop Floor (หน้างาน / จ่ายออก)
   const handleSendOrderToFloor = (order: CoilStagingOrder) => {
+    const quota = getStagingStorageQuotaForOrder(order);
+    if (quota.isInvalid) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? `ใบสั่ง ${order.orderNo}: ${quota.errorMessageTh}`
+          : `Order ${order.orderNo}: ${quota.errorMessageEn}`,
+        "warning"
+      );
+      return;
+    }
+
     const updatedOrder = buildOrderSentToFloorPayload(order);
     if (!updatedOrder) return;
     const ordKey = order.orderNo.toUpperCase();
@@ -5661,6 +7097,18 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     }
 
     setPendingDeleteBatchesByOrder((prev) => ({ ...prev, [ordKey]: [] }));
+    setStorageQuotaDraftByOrder((prev) => {
+      if (!prev[ordKey]) return prev;
+      const next = { ...prev };
+      delete next[ordKey];
+      return next;
+    });
+    setSingleStorageQuotaEditMap((prev) => {
+      if (!prev[ordKey]) return prev;
+      const next = { ...prev };
+      delete next[ordKey];
+      return next;
+    });
     setFloorOrderLocked(ordKey, false);
     setUnlockedConfirmedOrdersMap((prev) => {
       if (!prev[ordKey]) return prev;
@@ -5672,16 +7120,22 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       prev.map((o) => (o.orderNo.toUpperCase() === ordKey ? updatedOrder : o))
     );
     playBeep("success");
+    const quotaSummaryText =
+      quota.hasBoth && quota.eQuota !== undefined && quota.hQuota !== undefined
+        ? isThai
+          ? ` (Storage E: ${quota.eQuota}, Storage H: ${quota.hQuota} ม้วน)`
+          : ` (Storage E: ${quota.eQuota}, Storage H: ${quota.hQuota})`
+        : "";
     showToast(
       isThai
-        ? `ส่ง ${candidateCount} Batch ของใบสั่ง ${order.orderNo} ไปให้หน้างานเลือก (เครื่อง ${order.machineId}) เรียบร้อยแล้ว`
-        : `Sent ${candidateCount} Batch(es) of Order ${order.orderNo} to Shop Floor (${order.machineId})`,
+        ? `ส่ง ${candidateCount} Batch ของใบสั่ง ${order.orderNo}${quotaSummaryText} ไปให้หน้างานเลือก (เครื่อง ${order.machineId}) เรียบร้อยแล้ว`
+        : `Sent ${candidateCount} Batch(es) of Order ${order.orderNo}${quotaSummaryText} to Shop Floor (${order.machineId})`,
       "success"
     );
 
     void saveCoilStagingOrderToCloud(updatedOrder, false);
     onLogTransaction?.(
-      `Sent ${candidateCount} usable Batches of Order ${order.orderNo} to Shop Floor (${order.machineId})`,
+      `Sent ${candidateCount} usable Batches of Order ${order.orderNo}${quotaSummaryText} to Shop Floor (${order.machineId})`,
       order.orderNo,
       "Completed"
     );
@@ -5743,8 +7197,116 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     return snapshotByBatch;
   };
 
+  // Helper: whether an order contains plan-specified Batch(es)
+  const hasOrderPlanSpecifiedBatch = (order: CoilStagingOrder): boolean =>
+    order.items.some((i) => Boolean(i.isPlanLockedBatch)) ||
+    (order.floorCandidateBatches || []).some((c) => Boolean(c.isPlanLockedBatch));
+
+  // Helper: whether Shop Floor has submitted/confirmed Batch selection back to Office
+  // - For plan-specified Batch orders, requires Shop Floor to have pressed "ยืนยันส่งกลับ Office"
+  //   (sentToFloor = true, floorSelectedBatches non-empty, and all selected batches staged/issued or floor-locked)
+  const hasFloorSubmittedOrderToOffice = (order: CoilStagingOrder): boolean => {
+    const pendingBatches = getPendingOfficeConfirmBatches(order);
+    if (pendingBatches.length === 0) return false;
+    if (!hasOrderPlanSpecifiedBatch(order)) return true;
+
+    const ordKey = order.orderNo.toUpperCase();
+    if (floorConfirmedLockedMap[ordKey]) return true;
+
+    const stagedOrIssuedSet = new Set(
+      order.items
+        .filter((i) => i.status === "staged" || i.status === "issued")
+        .map((i) => String(i.batch || "").trim().toUpperCase())
+        .filter(Boolean)
+    );
+    return Boolean(order.sentToFloor) && pendingBatches.every((b) => stagedOrIssuedSet.has(b));
+  };
+
+  // Prompt confirmation before unlocking a sent-to-floor / Office-confirmed order for editing
+  const handleRequestUnlockConfirmedOrder = async (
+    order: CoilStagingOrder,
+    options?: { openEditModal?: boolean; fallbackPlannedQty?: number }
+  ) => {
+    const ordKey = order.orderNo.toUpperCase();
+    const isFullyIssuedOrder = isCoilOrderFullyIssued(order);
+    const isOfficeConfirmedOrder = isOrderOfficeConfirmed(order);
+    const res = await Swal.fire({
+      title: isFullyIssuedOrder
+        ? isThai
+          ? `ใบสั่ง ${order.orderNo} จ่ายครบแล้ว — ต้องการปลดล็อกแก้ไขใช่หรือไม่?`
+          : `Order ${order.orderNo} is Fully Issued — Unlock?`
+        : isThai
+        ? `ยืนยันปลดล็อกแก้ไขใบสั่ง ${order.orderNo}?`
+        : `Unlock Order ${order.orderNo} for Editing?`,
+      text: isFullyIssuedOrder
+        ? isThai
+          ? "ใบสั่งผลิตนี้สแกนจ่ายออกครบตามแผนแล้ว เพื่อป้องกันการจ่ายซ้ำ กรุณายืนยันหากต้องการปลดล็อกกลับมาแก้ไขจริง ๆ"
+          : "This order has already been fully issued. Confirm only if you intentionally want to unlock and edit it."
+        : isOfficeConfirmedOrder
+        ? isThai
+          ? "ใบสั่งผลิตนี้ยืนยันส่ง Batch ให้หน้างานแล้ว ต้องการปลดล็อกเพื่อกลับมาติ๊กเลือกหรือลบรายการ Batch อีกครั้งใช่หรือไม่?"
+          : "This order has already been confirmed back to Shop Floor. Unlock it to modify or delete Batches?"
+        : isThai
+        ? "ใบสั่งผลิตนี้ส่งข้อมูลให้หน้างานแล้ว ต้องการปลดล็อกเพื่อกลับมาติ๊กเลือกหรือลบรายการ Batch อีกครั้งใช่หรือไม่?"
+        : "This order has already been sent to Shop Floor. Unlock it to modify or delete Batches?",
+      icon: isFullyIssuedOrder ? "warning" : "question",
+      showCancelButton: true,
+      confirmButtonText: isThai ? "ยืนยันปลดล็อก" : "Confirm Unlock",
+      cancelButtonText: isThai ? "ยกเลิก" : "Cancel",
+      confirmButtonColor: "#d97706",
+      cancelButtonColor: "#64748b",
+      reverseButtons: true,
+    });
+
+    if (!res.isConfirmed) return;
+
+    setUnlockedConfirmedOrdersMap((prev) => ({
+      ...prev,
+      [ordKey]: true,
+    }));
+    setFloorOrderLocked(ordKey, false);
+    setExpandedPickListOrders((prev) => ({
+      ...prev,
+      [ordKey]: true,
+    }));
+
+    showToast(
+      isThai
+        ? `ปลดล็อกการแก้ไขใบสั่ง ${order.orderNo} เรียบร้อยแล้ว สามารถติ๊กเลือกหรือลบ Batch ได้ทันที`
+        : `Unlocked Order ${order.orderNo} for editing`,
+      "info"
+    );
+
+    if (options?.openEditModal) {
+      handleOpenEditOrder(order, options.fallbackPlannedQty);
+    }
+  };
+
   // Office confirms Shop Floor's returned Batches and sends ONLY those confirmed Batches back to จ่ายออก
   const handleOfficeConfirmOrderToFloor = (order: CoilStagingOrder) => {
+    const ordKey = order.orderNo.toUpperCase();
+    if (isOrderOfficeConfirmed(order) && !unlockedConfirmedOrdersMap[ordKey]) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? `ใบสั่ง ${order.orderNo} ยืนยันส่งกลับหน้างานแล้ว (ล็อกแก้ไข) — กดปุ่ม "แก้ไข" เพื่อปลดล็อกก่อน`
+          : `Order ${order.orderNo} is already confirmed & locked. Click "Edit" to unlock first.`,
+        "warning"
+      );
+      return;
+    }
+
+    if (!hasFloorSubmittedOrderToOffice(order)) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? `ใบสั่ง ${order.orderNo} รอหน้างานกด "ยืนยันส่งกลับ Office" ในหน้าจ่ายออกก่อน จึงจะยืนยัน Batch กลับหน้างานได้`
+          : `Order ${order.orderNo} must be submitted by Shop Floor to Office first`,
+        "warning"
+      );
+      return;
+    }
+
     const pendingBatches = getPendingOfficeConfirmBatches(order);
     if (pendingBatches.length === 0) {
       playBeep("warning");
@@ -5766,7 +7328,6 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     });
     if (!confirmedOrder) return;
 
-    const ordKey = order.orderNo.toUpperCase();
     const confirmedCount = confirmedOrder.officeConfirmedBatches?.length || 0;
 
     setPendingDeleteBatchesByOrder((prev) => ({ ...prev, [ordKey]: [] }));
@@ -5788,8 +7349,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     playBeep("success");
     showToast(
       isThai
-        ? `Office ยืนยัน ${confirmedCount} Batch ของใบสั่ง ${order.orderNo} กลับไปหน้าจ่ายออกเรียบร้อยแล้ว (เหลือเฉพาะ Batch ที่ยืนยัน)`
-        : `Office confirmed ${confirmedCount} Batch(es) for Order ${order.orderNo} back to Shop Floor`,
+        ? `Office ยืนยัน ${confirmedCount} Batch ของใบสั่ง ${order.orderNo} กลับไปหน้าจ่ายออกเรียบร้อยแล้ว (ล็อกรายการอัตโนมัติ)`
+        : `Office confirmed ${confirmedCount} Batch(es) for Order ${order.orderNo} back to Shop Floor (Locked)`,
       "success"
     );
 
@@ -5808,6 +7369,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
 
     machineFilteredOrders.forEach((ord) => {
       if (isOrderOfficeConfirmed(ord)) return;
+      if (!hasFloorSubmittedOrderToOffice(ord)) return;
       const pendingBatches = getPendingOfficeConfirmBatches(ord);
       if (pendingBatches.length === 0) return;
       const snapshotByBatch = buildOfficeConfirmSnapshotMap(ord, pendingBatches);
@@ -5823,8 +7385,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       playBeep("warning");
       showToast(
         isThai
-          ? `ไม่มีใบสั่งที่หน้างานส่ง Batch กลับมารอ Office ยืนยันสำหรับเครื่อง ${selectedMachineId}`
-          : `No Floor-returned orders pending Office confirmation for ${selectedMachineId}`,
+          ? `ไม่มีใบสั่งที่หน้างานยืนยันส่งกลับมารอ Office ยืนยันสำหรับเครื่อง ${selectedMachineId}`
+          : `No Floor-returned orders ready for Office confirmation for ${selectedMachineId}`,
         "warning"
       );
       return;
@@ -5835,6 +7397,20 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       prev.map((o) => updatedByOrder.get(o.orderNo.toUpperCase()) || o)
     );
     setFloorSelectedDraftByOrder((prev) => {
+      const next = { ...prev };
+      confirmedOrders.forEach((o) => {
+        delete next[o.orderNo.toUpperCase()];
+      });
+      return next;
+    });
+    setPendingDeleteBatchesByOrder((prev) => {
+      const next = { ...prev };
+      confirmedOrders.forEach((o) => {
+        next[o.orderNo.toUpperCase()] = [];
+      });
+      return next;
+    });
+    setUnlockedConfirmedOrdersMap((prev) => {
       const next = { ...prev };
       confirmedOrders.forEach((o) => {
         delete next[o.orderNo.toUpperCase()];
@@ -5863,12 +7439,21 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   };
 
   // Send ALL stacked Pick List Orders for the currently selected machine to Shop Floor (หน้างาน)
-  // Preserves already Office-confirmed orders so batch-sending new orders never undoes confirmation.
+  // Preserves already Office-confirmed & fully-issued orders so batch-sending never undoes confirmation.
   const handleSendAllMachineOrdersToFloor = () => {
     const updatedList: CoilStagingOrder[] = [];
     const changedToWrite: CoilStagingOrder[] = [];
+    const invalidQuotaErrors: string[] = [];
+
     machineFilteredOrders.forEach((ord) => {
-      if (isOrderOfficeConfirmed(ord)) return;
+      if (isOrderOfficeConfirmed(ord) || isCoilOrderFullyIssued(ord)) return;
+      const quota = getStagingStorageQuotaForOrder(ord);
+      if (quota.isInvalid) {
+        invalidQuotaErrors.push(
+          `${ord.orderNo}: ${isThai ? quota.errorMessageTh : quota.errorMessageEn}`
+        );
+        return;
+      }
       const payload = buildOrderSentToFloorPayload(ord);
       if (payload && (payload.floorCandidateBatches?.length || 0) > 0) {
         updatedList.push(payload);
@@ -5879,12 +7464,25 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
         if (
           !ord.sentToFloor ||
           prevCandidatesKey !== nextCandidatesKey ||
-          prevSelectedKey !== nextSelectedKey
+          prevSelectedKey !== nextSelectedKey ||
+          ord.storageEQuota !== payload.storageEQuota ||
+          ord.storageHQuota !== payload.storageHQuota
         ) {
           changedToWrite.push(payload);
         }
       }
     });
+
+    if (invalidQuotaErrors.length > 0) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? `ไม่สามารถส่งได้ — พบโควตา Storage E/H ไม่ถูกต้อง: ${invalidQuotaErrors[0]}`
+          : `Cannot send — invalid Storage E/H quota: ${invalidQuotaErrors[0]}`,
+        "warning"
+      );
+      return;
+    }
 
     if (updatedList.length === 0) {
       playBeep("warning");
@@ -5908,6 +7506,27 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     }
 
     const updatedByOrder = new Map(changedToWrite.map((o) => [o.orderNo.toUpperCase(), o]));
+    setPendingDeleteBatchesByOrder((prev) => {
+      const next = { ...prev };
+      changedToWrite.forEach((o) => {
+        next[o.orderNo.toUpperCase()] = [];
+      });
+      return next;
+    });
+    setUnlockedConfirmedOrdersMap((prev) => {
+      const next = { ...prev };
+      changedToWrite.forEach((o) => {
+        delete next[o.orderNo.toUpperCase()];
+      });
+      return next;
+    });
+    setStorageQuotaDraftByOrder((prev) => {
+      const next = { ...prev };
+      changedToWrite.forEach((o) => {
+        delete next[o.orderNo.toUpperCase()];
+      });
+      return next;
+    });
     setStagingOrders((prev) =>
       prev.map((o) => updatedByOrder.get(o.orderNo.toUpperCase()) || o)
     );
@@ -5926,19 +7545,22 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     void batchSaveCoilStagingOrdersToCloud(changedToWrite);
   };
 
-  // Helper: locked Batches on Shop Floor (issued or plan-locked cannot be unchecked)
+  // Helper: planned coil quantity limit for a Shop Floor order
+  const getFloorOrderPlannedQty = (order: CoilStagingOrder): number =>
+    order.plannedCoilQty && order.plannedCoilQty > 0
+      ? order.plannedCoilQty
+      : order.items[0]?.coilQty && order.items[0].coilQty > 0
+      ? order.items[0].coilQty
+      : Math.max(1, order.items.length);
+
+  // Helper: locked Batches on Shop Floor (only already-issued coils cannot be unchecked;
+  // plan-specified Batches follow the same manual Checkbox selection flow as unspecified Batches)
   const getFloorLockedBatchesForOrder = (order: CoilStagingOrder): Set<string> => {
     const locked = new Set<string>();
     order.items.forEach((i) => {
       const b = String(i.batch || "").trim().toUpperCase();
-      if (b && (i.status === "issued" || i.isPlanLockedBatch)) {
+      if (b && i.status === "issued") {
         locked.add(b);
-      }
-    });
-    (order.floorCandidateBatches || []).forEach((c) => {
-      if (c.isPlanLockedBatch) {
-        const b = String(c.batch || "").trim().toUpperCase();
-        if (b) locked.add(b);
       }
     });
     return locked;
@@ -5960,49 +7582,229 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     );
   };
 
-  // Instant synchronous Checkbox toggle on Shop Floor (หน้างาน) — NO upper limit (can exceed plannedCoilQty!)
+  // Helper: map each candidate Batch of a Shop Floor order to its Storage bucket ("E" | "H" | "other") & resolved quota
+  const getFloorStorageQuotaContext = (order: CoilStagingOrder) => {
+    const candidates = getEffectiveFloorCandidateBatches(order).map((c) => {
+      const b = c.batch.trim().toUpperCase();
+      const stockRec = stockBalanceByBatchMap.get(b);
+      return {
+        batch: b,
+        conditionText: stockRec?.conditionText || c.conditionText || "-",
+      };
+    });
+    const bucketByBatch = new Map<string, "E" | "H" | "other">();
+    candidates.forEach((c) => {
+      bucketByBatch.set(c.batch, getRowStorageBucket(c.conditionText));
+    });
+    const paired = pairRowsByStorage(candidates);
+    const plannedQty = getFloorOrderPlannedQty(order);
+    const quotaState = resolveOrderStorageQuotaState({
+      hasStorageE: paired.storageERows.length > 0,
+      hasStorageH: paired.storageHRows.length > 0,
+      availableECount: paired.storageERows.length,
+      availableHCount: paired.storageHRows.length,
+      plannedQty,
+      savedEQuota: order.storageEQuota,
+      savedHQuota: order.storageHQuota,
+    });
+    return { bucketByBatch, quotaState, paired };
+  };
+
+  // Helper: count currently selected Batches per storage ("E" / "H")
+  const countSelectedByStorageBucket = (
+    batches: string[],
+    bucketByBatch: Map<string, "E" | "H" | "other">
+  ) => {
+    let eCount = 0;
+    let hCount = 0;
+    batches.forEach((b) => {
+      const bucket = bucketByBatch.get(b.trim().toUpperCase());
+      if (bucket === "E") eCount += 1;
+      else if (bucket === "H") hCount += 1;
+    });
+    return { eCount, hCount };
+  };
+
+  // Instant synchronous Checkbox toggle on Shop Floor (หน้างาน) — respects planned quantity & Storage E/H quota unless over-plan is enabled
   const handleToggleFloorSelectBatch = (order: CoilStagingOrder, batchCode: string) => {
     const ordKey = order.orderNo.toUpperCase();
-    if (isOrderOfficeConfirmed(order) || floorConfirmedLockedMap[ordKey]) return;
+    if (
+      isOrderOfficeConfirmed(order) ||
+      isCoilOrderFullyIssued(order) ||
+      floorConfirmedLockedMap[ordKey]
+    ) {
+      return;
+    }
     const clean = batchCode.trim().toUpperCase();
     if (!clean) return;
     const lockedSet = getFloorLockedBatchesForOrder(order);
     if (lockedSet.has(clean)) return;
 
-    setFloorSelectedDraftByOrder((prev) => {
-      const current =
-        prev[ordKey] !== undefined
-          ? prev[ordKey]
-          : Array.from(
-              new Set([
-                ...Array.from(lockedSet),
-                ...(order.floorSelectedBatches || []).map((b) => b.toUpperCase()),
-              ])
-            );
-      const exists = current.includes(clean);
-      const nextList = exists ? current.filter((b) => b !== clean) : [...current, clean];
-      return { ...prev, [ordKey]: nextList };
-    });
-  };
+    const plannedQty = getFloorOrderPlannedQty(order);
+    const validCandidateSet = new Set(
+      getEffectiveFloorCandidateBatches(order).map((c) => c.batch.trim().toUpperCase())
+    );
+    const current = getFloorEffectiveSelectedBatches(order).filter(
+      (b) => validCandidateSet.size === 0 || validCandidateSet.has(b) || lockedSet.has(b)
+    );
+    const exists = current.includes(clean);
 
-  // Instant Select-All / Clear-All on Shop Floor (หน้างาน)
-  const handleToggleAllFloorSelectBatches = (
-    order: CoilStagingOrder,
-    selectableBatches: string[],
-    selectAll: boolean
-  ) => {
-    const ordKey = order.orderNo.toUpperCase();
-    if (isOrderOfficeConfirmed(order) || floorConfirmedLockedMap[ordKey]) return;
-    const lockedList = Array.from(getFloorLockedBatchesForOrder(order));
+    if (!exists) {
+      const { bucketByBatch, quotaState } = getFloorStorageQuotaContext(order);
+      const { eCount, hCount } = countSelectedByStorageBucket(current, bucketByBatch);
+      const targetBucket = bucketByBatch.get(clean);
+
+      if (
+        targetBucket === "E" &&
+        quotaState.eQuota !== undefined &&
+        eCount >= quotaState.eQuota
+      ) {
+        playBeep("warning");
+        showToast(
+          isThai
+            ? `Storage E เลือกครบตามโควตาที่กำหนดแล้ว (${eCount}/${quotaState.eQuota} ม้วน)`
+            : `Storage E reached its assigned quota (${eCount}/${quotaState.eQuota}).`,
+          "warning"
+        );
+        return;
+      }
+
+      if (
+        targetBucket === "H" &&
+        quotaState.hQuota !== undefined &&
+        hCount >= quotaState.hQuota
+      ) {
+        playBeep("warning");
+        showToast(
+          isThai
+            ? `Storage H เลือกครบตามโควตาที่กำหนดแล้ว (${hCount}/${quotaState.hQuota} ม้วน)`
+            : `Storage H reached its assigned quota (${hCount}/${quotaState.hQuota}).`,
+          "warning"
+        );
+        return;
+      }
+
+      if (plannedQty > 0 && current.length >= plannedQty) {
+        playBeep("warning");
+        showToast(
+          isThai
+            ? `Order ${order.orderNo} เลือกครบตามยอดเบิกที่กำหนดแล้ว (${current.length}/${plannedQty} ม้วน)`
+            : `Order ${order.orderNo} reached the planned pick quantity (${current.length}/${plannedQty}).`,
+          "warning"
+        );
+        return;
+      }
+    }
+
+    const nextList = exists ? current.filter((b) => b !== clean) : [...current, clean];
     setFloorSelectedDraftByOrder((prev) => ({
       ...prev,
-      [ordKey]: selectAll
-        ? Array.from(new Set([...lockedList, ...selectableBatches]))
-        : lockedList,
+      [ordKey]: nextList,
     }));
   };
 
-  // Confirm Shop Floor (หน้างาน) Batch selection — allows selecting MORE than plannedCoilQty!
+  // Instant Select-All / Clear-All on Shop Floor (หน้างาน) — caps additions to plannedQty & Storage E/H quota when over-plan is OFF
+  const handleToggleAllFloorSelectBatches = (
+    order: CoilStagingOrder,
+    selectableBatches: string[],
+    selectAll: boolean,
+    clearEntireOrder: boolean = false
+  ) => {
+    const ordKey = order.orderNo.toUpperCase();
+    if (
+      isOrderOfficeConfirmed(order) ||
+      isCoilOrderFullyIssued(order) ||
+      floorConfirmedLockedMap[ordKey]
+    ) {
+      return;
+    }
+    const lockedSet = getFloorLockedBatchesForOrder(order);
+    const lockedList = Array.from(lockedSet);
+
+    if (clearEntireOrder) {
+      setFloorSelectedDraftByOrder((prev) => ({
+        ...prev,
+        [ordKey]: lockedList,
+      }));
+      return;
+    }
+
+    const validCandidateSet = new Set(
+      getEffectiveFloorCandidateBatches(order).map((c) => c.batch.trim().toUpperCase())
+    );
+    const current = getFloorEffectiveSelectedBatches(order).filter(
+      (b) => validCandidateSet.size === 0 || validCandidateSet.has(b) || lockedSet.has(b)
+    );
+    const targetSet = new Set(selectableBatches.map((b) => b.trim().toUpperCase()));
+
+    if (!selectAll) {
+      const nextList = current.filter((b) => lockedSet.has(b) || !targetSet.has(b));
+      setFloorSelectedDraftByOrder((prev) => ({
+        ...prev,
+        [ordKey]: nextList,
+      }));
+      return;
+    }
+
+    const plannedQty = getFloorOrderPlannedQty(order);
+    const toAdd = selectableBatches
+      .map((b) => b.trim().toUpperCase())
+      .filter((b) => b && !current.includes(b));
+
+    if (plannedQty > 0) {
+      const { bucketByBatch, quotaState } = getFloorStorageQuotaContext(order);
+      let { eCount, hCount } = countSelectedByStorageBucket(current, bucketByBatch);
+      let totalCount = current.length;
+      const cappedAdd: string[] = [];
+
+      for (const batchCode of toAdd) {
+        if (totalCount >= plannedQty) break;
+        const bucket = bucketByBatch.get(batchCode);
+        if (bucket === "E" && quotaState.eQuota !== undefined && eCount >= quotaState.eQuota) {
+          continue;
+        }
+        if (bucket === "H" && quotaState.hQuota !== undefined && hCount >= quotaState.hQuota) {
+          continue;
+        }
+        cappedAdd.push(batchCode);
+        totalCount += 1;
+        if (bucket === "E") eCount += 1;
+        else if (bucket === "H") hCount += 1;
+      }
+
+      if (cappedAdd.length === 0) {
+        playBeep("warning");
+        showToast(
+          isThai
+            ? `Order ${order.orderNo} เลือกครบตามโควตาและยอดเบิกที่กำหนดแล้ว (${current.length}/${plannedQty} ม้วน)`
+            : `Order ${order.orderNo} reached quota/plan limit (${current.length}/${plannedQty}).`,
+          "warning"
+        );
+        return;
+      }
+
+      setFloorSelectedDraftByOrder((prev) => ({
+        ...prev,
+        [ordKey]: Array.from(new Set([...current, ...cappedAdd])),
+      }));
+      if (toAdd.length > cappedAdd.length) {
+        showToast(
+          isThai
+            ? `เลือกให้ครบตามโควตาที่กำหนดแล้ว (${totalCount}/${plannedQty} ม้วน)`
+            : `Selected up to storage/plan quota (${totalCount}/${plannedQty})`,
+          "info"
+        );
+      }
+      return;
+    }
+
+    setFloorSelectedDraftByOrder((prev) => ({
+      ...prev,
+      [ordKey]: Array.from(new Set([...current, ...toAdd])),
+    }));
+  };
+
+  // Confirm Shop Floor (หน้างาน) Batch selection — strictly enforces plannedQty & Storage E/H quotas
   const handleConfirmFloorSelectedBatches = (
     order: CoilStagingOrder,
     candidateRows: Array<{
@@ -6022,12 +7824,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       order.items.some((i) => i.batch.toUpperCase() === b && i.status === "issued")
     );
 
-    const plannedQty =
-      order.plannedCoilQty && order.plannedCoilQty > 0
-        ? order.plannedCoilQty
-        : order.items[0]?.coilQty && order.items[0].coilQty > 0
-        ? order.items[0].coilQty
-        : Math.max(1, order.items.length);
+    const plannedQty = getFloorOrderPlannedQty(order);
 
     const floorCheck = validateFloorBatchSelection(effectiveSelected.length, plannedQty);
     if (!floorCheck.isValid) {
@@ -6039,6 +7836,41 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
         "warning"
       );
       return;
+    }
+
+    {
+      const { bucketByBatch, quotaState } = getFloorStorageQuotaContext(order);
+      const { eCount, hCount } = countSelectedByStorageBucket(effectiveSelected, bucketByBatch);
+      if (quotaState.eQuota !== undefined && eCount > quotaState.eQuota) {
+        playBeep("warning");
+        showToast(
+          isThai
+            ? `Storage E เลือกเกินโควตาที่กำหนด (${eCount}/${quotaState.eQuota} ม้วน) — กรุณาลดม้วนที่เกินก่อนยืนยัน`
+            : `Storage E exceeds assigned quota (${eCount}/${quotaState.eQuota}). Uncheck excess coils before confirming.`,
+          "warning"
+        );
+        return;
+      }
+      if (quotaState.hQuota !== undefined && hCount > quotaState.hQuota) {
+        playBeep("warning");
+        showToast(
+          isThai
+            ? `Storage H เลือกเกินโควตาที่กำหนด (${hCount}/${quotaState.hQuota} ม้วน) — กรุณาลดม้วนที่เกินก่อนยืนยัน`
+            : `Storage H exceeds assigned quota (${hCount}/${quotaState.hQuota}). Uncheck excess coils before confirming.`,
+          "warning"
+        );
+        return;
+      }
+      if (plannedQty > 0 && effectiveSelected.length > plannedQty) {
+        playBeep("warning");
+        showToast(
+          isThai
+            ? `เลือกเกินยอดเบิก (+${effectiveSelected.length - plannedQty} ม้วน) — กรุณายกเลิกม้วนที่เกินให้ตรงตามยอดเบิกก่อนยืนยัน`
+            : `Selection exceeds plan (+${effectiveSelected.length - plannedQty}). Uncheck excess coils before confirming.`,
+          "warning"
+        );
+        return;
+      }
     }
 
     const templateItem = order.items[0];
@@ -6236,6 +8068,535 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       return true;
     });
   }, [stockBalanceRecords, stockStatusFilter, stockBayFilter, stockGradeFilter, stockSearch]);
+
+  const stockAllLayoutOptions = useMemo(
+    () => buildStockLayoutOptions(layoutZones),
+    [layoutZones]
+  );
+
+  const filteredStockLayoutOptions = useMemo(
+    () =>
+      filterStockLayoutOptions(
+        stockAllLayoutOptions,
+        stockLayoutGroupFilter,
+        stockLayoutSearch
+      ),
+    [stockAllLayoutOptions, stockLayoutGroupFilter, stockLayoutSearch]
+  );
+
+  const filteredStockEditLayoutOptions = useMemo(
+    () => filterStockLayoutOptions(stockAllLayoutOptions, stockEditLayoutGroup, ""),
+    [stockAllLayoutOptions, stockEditLayoutGroup]
+  );
+
+  const stockRecordsByBatchMap = useMemo(() => {
+    const map = new Map<string, CoilStockRecord>();
+    for (const rec of stockBalanceRecords) {
+      const k = String(rec.batch || "").trim().toUpperCase();
+      if (k) map.set(k, rec);
+    }
+    return map;
+  }, [stockBalanceRecords]);
+
+  const selectedStockRecords = useMemo(() => {
+    const out: CoilStockRecord[] = [];
+    for (const b of selectedStockBatches) {
+      const rec = stockRecordsByBatchMap.get(String(b || "").trim().toUpperCase());
+      if (rec) out.push(rec);
+    }
+    return out;
+  }, [selectedStockBatches, stockRecordsByBatchMap]);
+
+  const stockEditValidation = useMemo(() => {
+    if (!stockEditTarget) return null;
+    return validateStockBatchEdit({
+      originalBatch: stockEditTarget.batch,
+      nextBatch: stockEditForm.batch,
+      existingBatches: stockRecordsByBatchMap.keys(),
+      weightKg: stockEditForm.weightKg,
+      location: stockEditForm.location,
+    });
+  }, [stockEditTarget, stockEditForm.batch, stockEditForm.weightKg, stockEditForm.location, stockRecordsByBatchMap]);
+
+  const stockEditLinkedOrdersPreview = useMemo(() => {
+    if (!stockEditTarget || !stockEditValidation?.isBatchRenamed) return [];
+    return rewriteStagingOrdersForBatchRename(
+      stagingOrders,
+      stockEditTarget.batch,
+      stockEditValidation.normalizedBatch
+    );
+  }, [stockEditTarget, stockEditValidation, stagingOrders]);
+
+  const stockLayoutValidation = useMemo(() => {
+    const raw = stockLayoutTargetInput.trim();
+    if (!raw) return null;
+    const target = normalizeMachineFrontStagingLocation(raw) || raw.toUpperCase();
+    return validateCoilPlacementLocation(
+      target,
+      activeStockCoils,
+      stockLayoutModalBatches,
+      warehouseBaseSlotsPerRow
+    );
+  }, [
+    stockLayoutTargetInput,
+    activeStockCoils,
+    stockLayoutModalBatches,
+    warehouseBaseSlotsPerRow,
+  ]);
+
+  const toggleStockManageMode = () => {
+    setIsStockManageMode((prev) => {
+      if (prev) {
+        setSelectedStockBatches([]);
+      }
+      return !prev;
+    });
+  };
+
+  const toggleStockBatchSelection = (batch: string) => {
+    const key = String(batch || "").trim().toUpperCase();
+    if (!key) return;
+    setSelectedStockBatches((prev) =>
+      prev.includes(key) ? prev.filter((b) => b !== key) : [...prev, key]
+    );
+  };
+
+  const handleToggleSelectStockPage = (pageRows: CoilStockRecord[]) => {
+    const pageKeys = pageRows
+      .map((r) => String(r.batch || "").trim().toUpperCase())
+      .filter(Boolean);
+    if (pageKeys.length === 0) return;
+    const allSelected = pageKeys.every((k) => selectedStockBatches.includes(k));
+    if (allSelected) {
+      const pageSet = new Set(pageKeys);
+      setSelectedStockBatches((prev) => prev.filter((b) => !pageSet.has(b)));
+    } else {
+      setSelectedStockBatches((prev) => Array.from(new Set([...prev, ...pageKeys])));
+    }
+  };
+
+  const handleSelectAllFilteredStock = () => {
+    const allKeys = filteredStockRows
+      .map((r) => String(r.batch || "").trim().toUpperCase())
+      .filter(Boolean);
+    setSelectedStockBatches(Array.from(new Set(allKeys)));
+  };
+
+  const openStockEditModal = (rec: CoilStockRecord) => {
+    setStockEditTarget(rec);
+    setStockEditForm({
+      batch: rec.batch || "",
+      coilNo: rec.coilNo && rec.coilNo !== "-" ? rec.coilNo : "",
+      heatNo: rec.heatNo || "",
+      grade: rec.grade && rec.grade !== "-" ? rec.grade : "",
+      certThickness: rec.certThickness && rec.certThickness !== "-" ? rec.certThickness : "",
+      width: rec.width && rec.width !== "-" ? rec.width : "",
+      weightKg: String(Number(rec.weightKg) || 0),
+      manufacturer: rec.manufacturer && rec.manufacturer !== "-" ? rec.manufacturer : "",
+      storageLocation: rec.storageLocation || "",
+      conditionText: rec.conditionText || "",
+      usageType: rec.usageType || "",
+      location: rec.location && rec.location.trim() ? rec.location : "-",
+      remark: rec.remark || "",
+    });
+    setStockEditLayoutGroup("ALL");
+    setStockEditShowLayoutPicker(false);
+  };
+
+  const openStockLayoutModal = (batches: string[]) => {
+    const cleanBatches = Array.from(
+      new Set(batches.map((b) => String(b || "").trim().toUpperCase()).filter(Boolean))
+    );
+    if (cleanBatches.length === 0) return;
+    setStockLayoutModalBatches(cleanBatches);
+    if (cleanBatches.length === 1) {
+      const rec = stockRecordsByBatchMap.get(cleanBatches[0]);
+      const loc = rec?.location && rec.location !== "-" ? rec.location : "";
+      setStockLayoutTargetInput(loc);
+    } else {
+      setStockLayoutTargetInput("");
+    }
+    setStockLayoutGroupFilter("ALL");
+    setStockLayoutSearch("");
+  };
+
+  const handleSaveStockEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!stockEditTarget || isStockManageBusy) return;
+
+    const validation = validateStockBatchEdit({
+      originalBatch: stockEditTarget.batch,
+      nextBatch: stockEditForm.batch,
+      existingBatches: stockRecordsByBatchMap.keys(),
+      weightKg: stockEditForm.weightKg,
+      location: stockEditForm.location,
+    });
+
+    if (!validation.valid) {
+      playBeep("error");
+      showToast(
+        isThai ? validation.errorTh || "ข้อมูลไม่ถูกต้อง" : validation.errorEn || "Invalid input",
+        "error"
+      );
+      return;
+    }
+
+    const oldBatchKey = String(stockEditTarget.batch || "").trim().toUpperCase();
+    const nextBatchKey = validation.normalizedBatch;
+    const nextLocation = validation.normalizedLocation;
+
+    if (nextLocation !== "-" && !isMachineFrontStagingLocation(nextLocation)) {
+      const locCheck = validateCoilPlacementLocation(
+        nextLocation,
+        activeStockCoils,
+        [oldBatchKey, nextBatchKey],
+        warehouseBaseSlotsPerRow
+      );
+      if (!locCheck.valid) {
+        playBeep("error");
+        showToast(
+          isThai
+            ? locCheck.reasonTh || "พิกัด Layout ไม่ผ่านเงื่อนไขการวาง"
+            : locCheck.reasonEn || "Invalid Layout coordinate",
+          "error"
+        );
+        return;
+      }
+    }
+
+    const updatedStagingOrders = validation.isBatchRenamed
+      ? rewriteStagingOrdersForBatchRename(stagingOrders, oldBatchKey, nextBatchKey)
+      : [];
+
+    setIsStockManageBusy(true);
+    try {
+      const { updatedRecord } = await updateCoilStockRecordInCloud({
+        originalRecord: stockEditTarget,
+        updates: {
+          batch: nextBatchKey,
+          coilNo: stockEditForm.coilNo.trim() || "-",
+          heatNo: stockEditForm.heatNo.trim(),
+          grade: stockEditForm.grade.trim().toUpperCase() || "-",
+          certThickness: stockEditForm.certThickness.trim() || "-",
+          width: stockEditForm.width.trim() || "-",
+          weightKg: validation.normalizedWeightKg,
+          pieceWeightKg: validation.normalizedWeightKg,
+          manufacturer: stockEditForm.manufacturer.trim() || "-",
+          storageLocation: stockEditForm.storageLocation.trim().toUpperCase(),
+          conditionText: stockEditForm.conditionText.trim(),
+          usageType: stockEditForm.usageType.trim(),
+          location: nextLocation,
+          remark: stockEditForm.remark.trim(),
+        },
+        updatedStagingOrders,
+      });
+
+      setCoilStock((prev) => {
+        const filtered = prev.filter((c) => {
+          const k = String(c.batch || "").trim().toUpperCase();
+          return k !== oldBatchKey && k !== nextBatchKey;
+        });
+        return [updatedRecord, ...filtered];
+      });
+
+      if (updatedStagingOrders.length > 0) {
+        const updatedMap = new Map<string, CoilStagingOrder>();
+        updatedStagingOrders.forEach((o) => updatedMap.set(o.orderNo.toUpperCase(), o));
+        setStagingOrders((prev) =>
+          prev.map((o) => updatedMap.get(o.orderNo.toUpperCase()) || o)
+        );
+      }
+
+      // Keep SAP Master map synchronized if the edited/renamed Batch existed in SAP chunks
+      if (coilSapMap.has(oldBatchKey) || coilSapMap.has(nextBatchKey)) {
+        const nextSapMap = new Map(coilSapMap);
+        const oldSap = nextSapMap.get(oldBatchKey) || nextSapMap.get(nextBatchKey);
+        if (validation.isBatchRenamed) {
+          nextSapMap.delete(oldBatchKey);
+        }
+        if (oldSap) {
+          nextSapMap.set(nextBatchKey, {
+            ...oldSap,
+            batch: nextBatchKey,
+            coilNo: updatedRecord.coilNo,
+            heatNo: updatedRecord.heatNo,
+            grade: updatedRecord.grade,
+            certThickness: updatedRecord.certThickness,
+            width: updatedRecord.width,
+            weightKg: updatedRecord.weightKg,
+            pieceWeightKg: updatedRecord.weightKg,
+            manufacturer: updatedRecord.manufacturer,
+            storageLocation: updatedRecord.storageLocation ?? oldSap.storageLocation ?? "",
+            conditionText: updatedRecord.conditionText,
+            usageType: updatedRecord.usageType,
+          });
+        }
+        setCoilSapMap(nextSapMap);
+        void saveCoilSapChunksToCloud(Array.from(nextSapMap.values())).catch((err) => {
+          console.warn("Failed to sync SAP chunks after Batch edit:", err);
+        });
+      }
+
+      if (validation.isBatchRenamed) {
+        setSelectedStockBatches((prev) =>
+          prev.map((b) => (b === oldBatchKey ? nextBatchKey : b))
+        );
+      }
+
+      setStockEditTarget(null);
+      playBeep("success");
+      showToast(
+        isThai
+          ? validation.isBatchRenamed
+            ? `แก้ไขรหัส Batch ${oldBatchKey} → ${nextBatchKey} สำเร็จ${
+                updatedStagingOrders.length > 0
+                  ? ` (อัปเดตใบสั่งเบิก ${updatedStagingOrders.length} รายการ)`
+                  : ""
+              }`
+            : `บันทึกการแก้ไขข้อมูล Batch ${nextBatchKey} สำเร็จ`
+          : `Saved changes for Batch ${nextBatchKey}`,
+        "success"
+      );
+      onLogTransaction?.(
+        validation.isBatchRenamed
+          ? `Renamed Coil Batch ${oldBatchKey} -> ${nextBatchKey}`
+          : `Updated Coil Stock ${nextBatchKey}`,
+        nextLocation,
+        "Completed"
+      );
+    } catch (err) {
+      playBeep("error");
+      showToast(
+        isThai
+          ? `บันทึกการแก้ไขไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`
+          : `Failed to save edits: ${err instanceof Error ? err.message : String(err)}`,
+        "error"
+      );
+    } finally {
+      setIsStockManageBusy(false);
+    }
+  };
+
+  const handleSaveStockLayoutUpdate = async () => {
+    if (isStockManageBusy || stockLayoutModalBatches.length === 0) return;
+    const rawTarget = stockLayoutTargetInput.trim();
+    const target = normalizeMachineFrontStagingLocation(rawTarget) || rawTarget.toUpperCase();
+    if (!target) {
+      showToast(
+        isThai ? "กรุณาเลือกหรือระบุ Layout ปลายทางก่อนบันทึก" : "Please select a target Layout first",
+        "warning"
+      );
+      return;
+    }
+
+    const locCheck = validateCoilPlacementLocation(
+      target,
+      activeStockCoils,
+      stockLayoutModalBatches,
+      warehouseBaseSlotsPerRow
+    );
+    if (!locCheck.valid) {
+      playBeep("error");
+      showToast(
+        isThai
+          ? locCheck.reasonTh || "พิกัดปลายทางไม่ผ่านเงื่อนไขการวาง"
+          : locCheck.reasonEn || "Invalid target coordinate",
+        "error"
+      );
+      return;
+    }
+
+    const targets: CoilStockRecord[] = [];
+    for (const b of stockLayoutModalBatches) {
+      const rec = stockRecordsByBatchMap.get(b);
+      if (rec) targets.push(rec);
+    }
+    if (targets.length === 0) return;
+
+    setIsStockManageBusy(true);
+    try {
+      const movedRecords = await relocateCoilsInCloud({
+        coils: targets,
+        targetLocation: target,
+        remark: `แก้ไข Layout จากหน้าสต๊อกเป็น ${target}`,
+      });
+
+      if (movedRecords.length > 0) {
+        setCoilStock((prev) => {
+          const movedMap = new Map<string, CoilStockRecord>();
+          movedRecords.forEach((rec) => movedMap.set(rec.batch.toUpperCase(), rec));
+          const untouched = prev.filter((c) => !movedMap.has(c.batch.toUpperCase()));
+          return [...movedRecords, ...untouched];
+        });
+      }
+
+      setStockLayoutModalBatches([]);
+      setStockLayoutTargetInput("");
+      playBeep("success");
+      showToast(
+        isThai
+          ? `อัปเดต Layout ของ ${targets.length} Batch เป็น ${target} สำเร็จ!`
+          : `Updated Layout for ${targets.length} batch(es) to ${target}`,
+        "success"
+      );
+      onLogTransaction?.(
+        `Updated Layout for ${targets.length} stock coils to ${target}`,
+        target,
+        "Completed"
+      );
+    } catch (err) {
+      playBeep("error");
+      showToast(
+        isThai
+          ? `อัปเดต Layout ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`
+          : `Failed to update Layout: ${err instanceof Error ? err.message : String(err)}`,
+        "error"
+      );
+    } finally {
+      setIsStockManageBusy(false);
+    }
+  };
+
+  const handleDeleteSelectedStockBatches = async (overrideRecords?: CoilStockRecord[]) => {
+    const targets = overrideRecords && overrideRecords.length > 0 ? overrideRecords : selectedStockRecords;
+    if (targets.length === 0 || isStockManageBusy) return;
+
+    const escapeHtml = (val: string) =>
+      String(val || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+
+    const deps = findBatchDependencies(targets, stagingOrders, coilTransactions);
+    const previewBatches = targets.slice(0, 15);
+    const remainingCount = Math.max(0, targets.length - previewBatches.length);
+
+    const batchChipsHtml = previewBatches
+      .map(
+        (rec) =>
+          `<span style="display:inline-block;padding:2px 7px;margin:2px;border-radius:4px;background:#f1f5f9;border:1px solid #cbd5e1;font-family:monospace;font-size:11px;font-weight:700;color:#0f172a;">${escapeHtml(
+            rec.batch
+          )}${rec.location && rec.location !== "-" ? ` (${escapeHtml(rec.location)})` : ""}</span>`
+      )
+      .join("");
+
+    const warningBlocks: string[] = [];
+    if (deps.batchesWithOrders.length > 0) {
+      warningBlocks.push(
+        `<div style="margin-top:8px;padding:8px 10px;border-radius:6px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:12px;text-align:left;">
+          <strong>⚠️ พบ Batch ที่ผูกกับใบสั่งเบิก (${deps.batchesWithOrders.length} ม้วน):</strong><br/>
+          Batch: <span style="font-family:monospace;font-weight:700;">${escapeHtml(
+            deps.batchesWithOrders.slice(0, 10).join(", ")
+          )}</span><br/>
+          ใบสั่งเบิก: <span style="font-family:monospace;font-weight:700;">${escapeHtml(
+            deps.linkedOrderNos.slice(0, 8).join(", ")
+          )}</span>
+        </div>`
+      );
+    }
+    if (deps.batchesWithIssueHistory.length > 0) {
+      warningBlocks.push(
+        `<div style="margin-top:8px;padding:8px 10px;border-radius:6px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:12px;text-align:left;">
+          <strong>⚠️ พบ Batch ที่มีประวัติการเบิก/จ่ายออกแล้ว (${deps.batchesWithIssueHistory.length} ม้วน):</strong><br/>
+          <span style="font-family:monospace;font-weight:700;">${escapeHtml(
+            deps.batchesWithIssueHistory.slice(0, 10).join(", ")
+          )}</span>
+        </div>`
+      );
+    }
+
+    const confirmRes = await Swal.fire({
+      icon: deps.hasWarnings ? "warning" : "question",
+      title: isThai
+        ? `ยืนยันลบ Batch จำนวน ${targets.length.toLocaleString()} รายการ?`
+        : `Delete ${targets.length.toLocaleString()} selected Batch(es)?`,
+      html: `
+        <div style="text-align:left;font-size:12.5px;color:#334155;">
+          <p style="margin:0 0 8px 0;">${
+            isThai
+              ? "รายการ Batch ที่จะถูกลบออกจากสต๊อก Cloudflare D1 ถาวร:"
+              : "The following Batches will be permanently removed from Cloudflare D1 stock:"
+          }</p>
+          <div style="max-height:140px;overflow-y:auto;padding:6px;border-radius:6px;background:#f8fafc;border:1px solid #e2e8f0;">
+            ${batchChipsHtml}
+            ${
+              remainingCount > 0
+                ? `<span style="display:inline-block;padding:2px 7px;margin:2px;font-size:11px;font-weight:700;color:#64748b;">+${remainingCount} ${
+                    isThai ? "รายการ" : "more"
+                  }</span>`
+                : ""
+            }
+          </div>
+          ${warningBlocks.join("")}
+        </div>
+      `,
+      showCancelButton: true,
+      confirmButtonText: isThai
+        ? `ยืนยันลบถาวร (${targets.length} รายการ)`
+        : `Confirm Delete (${targets.length})`,
+      cancelButtonText: isThai ? "ยกเลิก" : "Cancel",
+      confirmButtonColor: "#dc2626",
+      cancelButtonColor: "#64748b",
+      focusCancel: deps.hasWarnings,
+    });
+
+    if (!confirmRes.isConfirmed) return;
+
+    setIsStockManageBusy(true);
+    try {
+      const { deletedBatches } = await deleteCoilStockBatchesInCloud(targets);
+      const deletedSet = new Set(deletedBatches);
+
+      setCoilStock((prev) =>
+        prev.filter((c) => !deletedSet.has(String(c.batch || "").trim().toUpperCase()))
+      );
+      setSelectedStockBatches((prev) => prev.filter((b) => !deletedSet.has(b)));
+
+      // Also remove from SAP Master map & chunks if present so deleted SAP items never reappear
+      const sapAffected = deletedBatches.some((b) => coilSapMap.has(b));
+      if (sapAffected) {
+        const nextSapMap = new Map(coilSapMap);
+        deletedBatches.forEach((b) => nextSapMap.delete(b));
+        setCoilSapMap(nextSapMap);
+        if (nextSapMap.size === 0) {
+          setCoilSapChunkCount(0);
+          void clearCoilSapChunksFromCloud().catch((err) => {
+            console.warn("Failed to clear empty SAP chunks after delete:", err);
+          });
+        } else {
+          void saveCoilSapChunksToCloud(Array.from(nextSapMap.values()))
+            .then((chunkCount) => setCoilSapChunkCount(chunkCount))
+            .catch((err) => {
+              console.warn("Failed to sync SAP chunks after delete:", err);
+            });
+        }
+      }
+
+      playBeep("success");
+      showToast(
+        isThai
+          ? `ลบ Batch ออกจากสต๊อกจำนวน ${deletedBatches.length.toLocaleString()} รายการเรียบร้อยแล้ว`
+          : `Deleted ${deletedBatches.length.toLocaleString()} batch(es) from stock`,
+        "success"
+      );
+      onLogTransaction?.(
+        `Deleted ${deletedBatches.length} Coil Batch(es) from Stock`,
+        deletedBatches.slice(0, 5).join(", "),
+        "Completed"
+      );
+    } catch (err) {
+      playBeep("error");
+      showToast(
+        isThai
+          ? `ลบ Batch ไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`
+          : `Failed to delete batches: ${err instanceof Error ? err.message : String(err)}`,
+        "error"
+      );
+    } finally {
+      setIsStockManageBusy(false);
+    }
+  };
 
   const handleExportStockExcel = () => {
     const exportRows = filteredStockRows.map((c, i) => ({
@@ -7226,7 +9587,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
 
             {/* STEPS 2, 3, 4: Guided Door -> Row -> Level (Sequential Selection) */}
             <div className="p-2.5 rounded-[6px] bg-[#f7f9fb] dark:bg-[#0c1930] border border-[#d9e0e5] dark:border-[#1e3a5f] space-y-2.5">
-              {/* STEP 2: Select Door (Synced with 3D Warehouse: E7, E8, H9, H10, H7, 05, 21) */}
+              {/* STEP 2: Select Door or Machine-Front Staging Storage */}
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 mb-1.5">
                   <label className="text-[11.5px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 flex-nowrap whitespace-nowrap shrink-0">
@@ -7237,18 +9598,20 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                     <span>
                       {isThai ? (
                         <>
-                          <span className="sm:hidden">เลือกประตู</span>
-                          <span className="hidden sm:inline">เลือกประตูที่วาง (เช่น E7 หรือ E8):</span>
+                          <span className="sm:hidden">เลือกประตู / ฝากวางหน้าเครื่อง</span>
+                          <span className="hidden sm:inline">เลือกประตูที่วาง หรือ Storage ฝากวางหน้าเครื่อง:</span>
                         </>
                       ) : (
-                        "Step 2: Select Door (e.g. E7, E8):"
+                        "Step 2: Select Door or Machine-Front Storage:"
                       )}
                     </span>
                   </label>
                   <span
                     className={`inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded-[4px] border text-[10px] sm:text-[10.5px] font-semibold whitespace-nowrap ${
                       isInboundLocationComplete
-                        ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-600 dark:text-emerald-400"
+                        ? hasSelectedInboundStaging
+                          ? "bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300"
+                          : "bg-emerald-500/15 border-emerald-500/30 text-emerald-600 dark:text-emerald-400"
                         : "bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300"
                     }`}
                   >
@@ -7259,7 +9622,11 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                           ? (
                             <>
                               <span className="sm:hidden">{effectiveInboundLocation}</span>
-                              <span className="hidden sm:inline">พิกัดปัจจุบัน: {effectiveInboundLocation}</span>
+                              <span className="hidden sm:inline">
+                                {hasSelectedInboundStaging
+                                  ? `ฝากวางหน้าเครื่อง: ${effectiveInboundLocation}`
+                                  : `พิกัดปัจจุบัน: ${effectiveInboundLocation}`}
+                              </span>
                             </>
                           )
                           : `Active Slot: ${effectiveInboundLocation}`
@@ -7281,13 +9648,17 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                             </>
                           )
                           : `Door ${inboundBuilding} · Select Row`
+                        : isInboundMachineFrontMode
+                        ? isThai
+                          ? "ฝากวางหน้าเครื่อง · รอเลือกจุดวาง"
+                          : "Machine-Front · Select Spot"
                         : isThai
-                        ? "ยังไม่เลือกประตู"
-                        : "No Door Selected"}
+                        ? "ยังไม่เลือกประตู/จุดวาง"
+                        : "No Location Selected"}
                     </span>
                   </span>
                 </div>
-                <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-7 gap-1.5">
+                <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-8 gap-1.5">
                   {INBOUND_BUILDINGS.map((doorCode) => {
                     const isSelected = hasSelectedInboundDoor && inboundBuilding.toUpperCase() === doorCode;
                     const doorCount = inboundDoorCoilCounts[doorCode] || 0;
@@ -7316,9 +9687,178 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                       </button>
                     );
                   })}
+
+                  {/* Machine-Front Staging Door/Category Button (styled identically to Step 2 Door buttons) */}
+                  {(() => {
+                    const isMachineFrontActive =
+                      isInboundMachineFrontMode || hasSelectedInboundStaging;
+                    return (
+                      <button
+                        type="button"
+                        data-testid="inbound-door-machine-front-btn"
+                        onClick={handleSelectInboundMachineFrontMode}
+                        className={`h-[36px] sm:h-[30px] px-2 rounded-[4px] !text-[11.5px] sm:!text-[11px] font-bold leading-none border transition-colors cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap ${
+                          isMachineFrontActive
+                            ? "bg-amber-600 text-white border-amber-500 shadow-xs ring-1 ring-amber-500/30"
+                            : "bg-white dark:bg-[#111e38] text-slate-700 dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-amber-400"
+                        }`}
+                        title={
+                          isThai
+                            ? "เปิดเลือกจุด Storage ฝากวางหน้าเครื่อง (CL03–CL06, SM01–SM04, ถนน E, ถนน H)"
+                            : "Select Machine-Front Staging Spot (CL03–06, SM01–04, Road E/H)"
+                        }
+                      >
+                        <Layers
+                          size={12}
+                          className={`shrink-0 ${
+                            isMachineFrontActive ? "text-white" : "text-amber-500"
+                          }`}
+                        />
+                        <span className="truncate">
+                          {isThai ? "ฝากวางหน้าเครื่อง" : "Machine-Front"}
+                        </span>
+                        <span
+                          className={`text-[9.5px] px-1 py-0.5 rounded-[3px] font-semibold leading-none shrink-0 ${
+                            isMachineFrontActive
+                              ? "bg-white/25 text-white"
+                              : "bg-slate-100 dark:bg-[#0a1428] text-slate-500 dark:text-slate-400"
+                          }`}
+                        >
+                          {inboundMachineFrontTotalCount}
+                        </span>
+                      </button>
+                    );
+                  })()}
                 </div>
+
+                {/* Machine-Front Staging / Buffer Storage Spots (Expanded ONLY when 'ฝากวางหน้าเครื่อง' Door button is selected) */}
+                {(isInboundMachineFrontMode || hasSelectedInboundStaging) && (
+                  <div
+                    data-testid="inbound-machine-front-storage"
+                    className="mt-2 pt-2 border-t border-dashed border-[#d9e0e5] dark:border-[#1e3a5f] space-y-1.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <span className="text-[10.5px] font-bold text-amber-800 dark:text-amber-300 flex items-center gap-1">
+                        <Layers size={12} className="text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>
+                          {isThai
+                            ? "เลือกจุด Storage ฝากวางหน้าเครื่อง (CL03–CL06, SM01–SM04, ถนน E, ถนน H)"
+                            : "Select Machine-Front Staging Spot (CL03–06, SM01–04, Road E/H)"}
+                        </span>
+                      </span>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                        {isThai
+                          ? "เลือกจุดฝากวางแล้วสแกนรับเข้าได้ทันที"
+                          : "Select a staging spot to scan inbound immediately"}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          {
+                            category: "CL" as const,
+                            titleTh: "เครื่อง CL (4 เครื่อง)",
+                            titleEn: "CL Machines (4)",
+                          },
+                          {
+                            category: "SM" as const,
+                            titleTh: "เครื่อง SM (4 เครื่อง)",
+                            titleEn: "SM Machines (4)",
+                          },
+                          {
+                            category: "ROAD" as const,
+                            titleTh: "ถนนฝากวาง (2 จุด)",
+                            titleEn: "Staging Roads (2)",
+                          },
+                        ]
+                      ).map((grp) => {
+                        const spots = MACHINE_FRONT_STAGING_SPOTS.filter(
+                          (s) => s.category === grp.category
+                        );
+                        return (
+                          <div
+                            key={grp.category}
+                            className="p-1.5 rounded-[4px] bg-white/80 dark:bg-[#111e38]/80 border border-[#e5eaee] dark:border-[#1e3a5f]"
+                          >
+                            <div className="text-[9.5px] font-bold text-[#556b82] dark:text-slate-400 mb-1">
+                              {isThai ? grp.titleTh : grp.titleEn}
+                            </div>
+                            <div
+                              className={`grid gap-1 ${
+                                grp.category === "ROAD"
+                                  ? "grid-cols-2"
+                                  : "grid-cols-2 sm:grid-cols-4 md:grid-cols-2 lg:grid-cols-4"
+                              }`}
+                            >
+                              {spots.map((spot) => {
+                                const isSelected =
+                                  hasSelectedInboundStaging &&
+                                  inboundMachineFrontSpot === spot.code;
+                                const spotCount = inboundStagingSpotCounts[spot.code] || 0;
+                                return (
+                                  <button
+                                    key={spot.id}
+                                    type="button"
+                                    data-testid={`inbound-staging-btn-${spot.id}`}
+                                    onClick={() => handleSelectInboundMachineFrontSpot(spot.code)}
+                                    className={`h-[30px] sm:h-[26px] px-1.5 rounded-[4px] !text-[11px] font-bold leading-none border transition-colors cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap ${
+                                      isSelected
+                                        ? "bg-amber-600 text-white border-amber-500 shadow-xs ring-1 ring-amber-500/30"
+                                        : "bg-[#f8fafc] dark:bg-[#0c1930] text-slate-700 dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-amber-400 hover:bg-amber-50/60 dark:hover:bg-amber-950/25"
+                                    }`}
+                                  >
+                                    <span>{spot.shortLabel}</span>
+                                    <span
+                                      className={`text-[9px] px-1 py-0.5 rounded-[3px] font-mono font-semibold leading-none ${
+                                        isSelected
+                                          ? "bg-white/25 text-white"
+                                          : "bg-slate-200/80 dark:bg-[#152646] text-slate-600 dark:text-slate-300"
+                                      }`}
+                                    >
+                                      {spotCount}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
 
+              {isInboundMachineFrontMode || hasSelectedInboundStaging ? (
+                hasSelectedInboundStaging ? (
+                  <div
+                    data-testid="inbound-staging-ready-banner"
+                    className="pt-2 border-t border-[#e5eaee] dark:border-[#1e3a5f]/80"
+                  >
+                    <div className="px-3 py-2 rounded-[5px] border border-amber-300 dark:border-amber-700/70 bg-amber-50/80 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-[11.5px] font-semibold text-amber-900 dark:text-amber-200">
+                        <CheckCircle2 size={15} className="text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>
+                          {isThai
+                            ? `เลือก Storage ฝากวางหน้าเครื่องแล้ว: ${effectiveInboundLocation} — พร้อมสแกนรับเข้าได้ทันที (ไม่ต้องระบุแถว/ชั้น)`
+                            : `Machine-Front Staging selected: ${effectiveInboundLocation} — ready to scan inbound (no Row/Level required)`}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInboundMachineFrontSpot("");
+                          setInboundLocation("");
+                        }}
+                        className="h-[24px] px-2 rounded-[4px] border border-amber-400/70 dark:border-amber-600/70 bg-white dark:bg-[#111e38] text-[10.5px] font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 cursor-pointer whitespace-nowrap"
+                      >
+                        {isThai ? "ยกเลิกจุดฝากวาง" : "Clear Spot"}
+                      </button>
+                    </div>
+                  </div>
+                ) : null
+              ) : (
+                <>
               {/* STEP 3: Select Row (Revealed only after Door is selected) */}
               <div className="pt-2 border-t border-[#e5eaee] dark:border-[#1e3a5f]/80">
                 <label className="text-[11.5px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 flex-nowrap whitespace-nowrap mb-1.5">
@@ -8002,6 +10542,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                   </>
                 )}
               </div>
+                </>
+              )}
             </div>
           </div>
 
@@ -8082,7 +10624,13 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                             <span className="code font-mono font-bold">{c.batch}</span>
                           </td>
                           <td>
-                            <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-400 font-mono font-bold text-[11px]">
+                            <span
+                              className={`px-2 py-0.5 rounded font-mono font-bold text-[11px] ${
+                                isMachineFrontStagingLocation(c.location)
+                                  ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30"
+                                  : "bg-sky-500/15 text-sky-600 dark:text-sky-400"
+                              }`}
+                            >
                               {c.location}
                             </span>
                           </td>
@@ -8203,8 +10751,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                   </span>
                   <p className="hidden sm:block text-[11px] text-[#556b82] dark:text-slate-400 m-0">
                     {isThai
-                      ? "เลือกเครื่องจักรเพื่อดูรายการ Batch ที่คลังคัดกรองส่งมา ติ๊ก Checkbox เลือก Batch ที่ต้องการใช้งาน (เลือกได้มากกว่าจำนวนเบิกตามแผน) และสแกนจ่ายออกเข้าเครื่อง"
-                      : "Select machine to pick from warehouse-filtered Batches via checkboxes (no quantity limit) and scan to issue coils"}
+                      ? "เลือกเครื่องจักรเพื่อดูรายการ Batch ที่คลังคัดกรองส่งมา ติ๊ก Checkbox หรือสแกน/คีย์รหัส Batch เพื่อเลือกให้ครบตามยอดเบิก และสแกนจ่ายออกเข้าเครื่อง"
+                      : "Select machine to pick from warehouse-filtered Batches via checkboxes or barcode/manual Batch input and scan to issue coils"}
                   </p>
                 </div>
               </div>
@@ -8401,65 +10949,94 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
           </div>
 
           {/* Shop Floor Batch Selection & Issue Table */}
-          <div className="bg-white dark:bg-[#111e38] border border-[#d9e0e5] dark:border-[#1e3a5f] rounded-[6px] p-3 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#e5eaee] dark:border-[#1e3a5f]">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="w-5 h-5 rounded-full bg-indigo-500/20 text-indigo-500 dark:text-indigo-400 text-[11px] font-bold flex items-center justify-center">
-                  2
-                </span>
-                <span className="text-[12.5px] font-bold text-[#1d2d3e] dark:text-slate-100">
-                  {isThai
-                    ? `รายการใบสั่งเบิกหน้างานสำหรับเครื่อง:`
-                    : `Shop Floor Pick Lists for Machine:`}
-                </span>
-                <span className="px-2 py-0.5 rounded-[4px] bg-indigo-500/15 border border-indigo-500/35 text-indigo-600 dark:text-indigo-300 font-mono font-bold text-[11.5px]">
-                  {selectedMachineId}
-                </span>
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  ({machineFilteredOrders.length} {isThai ? "ใบสั่งเบิก" : "Orders"})
-                </span>
-              </div>
+          {(() => {
+            const dismissedCountForMachine = machineFilteredOrders.filter((ord) =>
+              isOperatorOrderDismissed(ord)
+            ).length;
+            const visibleOperatorOrders = showDismissedOperatorOrders
+              ? machineFilteredOrders
+              : machineFilteredOrders.filter((ord) => !isOperatorOrderDismissed(ord));
+            const hasConfirmedScanOrder = machineFilteredOrders.some(
+              (ord) =>
+                !isOperatorOrderDismissed(ord) &&
+                isOrderOfficeConfirmed(ord) &&
+                !isCoilOrderFullyIssued(ord)
+            );
 
-              {machineFilteredOrders.some(
-                (ord) =>
-                  !ord.operatorDismissed &&
-                  !dismissedOperatorOrders.includes(ord.orderNo) &&
-                  isOrderOfficeConfirmed(ord)
-              ) && (
-                <button
-                  type="button"
-                  data-testid="operator-machine-scan-btn"
-                  onClick={() => {
-                    setOperatorBarcodeInput("");
-                    setOperatorScanStatus({
-                      type: "idle",
-                      message: isThai
-                        ? `พร้อมสแกนบาร์โค้ด Batch (10 หลัก) เพื่อจ่ายออกเข้าเครื่อง ${selectedMachineId}`
-                        : `Ready to scan 10-digit Batch for ${selectedMachineId}`,
-                    });
-                    setIsOperatorCameraActive(true);
-                    setIsOperatorScannerOpen(true);
-                  }}
-                  className="h-[30px] px-3 rounded-[4px] !text-[11.5px] font-semibold leading-none flex items-center gap-1.5 transition-colors whitespace-nowrap bg-indigo-600 hover:bg-indigo-500 text-white shadow-xs cursor-pointer"
-                >
-                  <ScanLine size={13} />
-                  <span>
-                    {isThai
-                      ? `สแกนจ่ายเข้าเครื่อง ${selectedMachineId}`
-                      : `Scan Issue to ${selectedMachineId}`}
-                  </span>
-                </button>
-              )}
-            </div>
+            return (
+              <div className="bg-white dark:bg-[#111e38] border border-[#d9e0e5] dark:border-[#1e3a5f] rounded-[6px] p-3 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#e5eaee] dark:border-[#1e3a5f]">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="w-5 h-5 rounded-full bg-indigo-500/20 text-indigo-500 dark:text-indigo-400 text-[11px] font-bold flex items-center justify-center">
+                      2
+                    </span>
+                    <span className="text-[12.5px] font-bold text-[#1d2d3e] dark:text-slate-100">
+                      {isThai
+                        ? `รายการใบสั่งเบิกหน้างานสำหรับเครื่อง:`
+                        : `Shop Floor Pick Lists for Machine:`}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-[4px] bg-indigo-500/15 border border-indigo-500/35 text-indigo-600 dark:text-indigo-300 font-mono font-bold text-[11.5px]">
+                      {selectedMachineId}
+                    </span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      ({visibleOperatorOrders.length} {isThai ? "ใบสั่งเบิก" : "Orders"})
+                    </span>
+                  </div>
 
-            {(() => {
-              const visibleOperatorOrders = machineFilteredOrders.filter(
-                (ord) =>
-                  !ord.operatorDismissed && !dismissedOperatorOrders.includes(ord.orderNo)
-              );
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {dismissedCountForMachine > 0 && (
+                      <button
+                        type="button"
+                        data-testid="operator-toggle-dismissed-btn"
+                        onClick={() => setShowDismissedOperatorOrders((v) => !v)}
+                        className={`h-[30px] px-2.5 rounded-[4px] border !text-[11px] font-semibold leading-none inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                          showDismissedOperatorOrders
+                            ? "bg-slate-700 hover:bg-slate-600 border-slate-700 text-white"
+                            : "bg-slate-50 hover:bg-slate-100 dark:bg-[#0c1930] dark:hover:bg-[#132544] border-[#d9e0e5] dark:border-[#1e3a5f] text-slate-700 dark:text-slate-200"
+                        }`}
+                      >
+                        {showDismissedOperatorOrders ? <EyeOff size={13} /> : <Eye size={13} />}
+                        <span>
+                          {showDismissedOperatorOrders
+                            ? isThai
+                              ? `ซ่อนที่เสร็จแล้ว (${dismissedCountForMachine})`
+                              : `Hide Done (${dismissedCountForMachine})`
+                            : isThai
+                            ? `แสดงที่เสร็จแล้ว (${dismissedCountForMachine})`
+                            : `Show Done (${dismissedCountForMachine})`}
+                        </span>
+                      </button>
+                    )}
 
-              if (machineFilteredOrders.length === 0) {
-                return (
+                    {hasConfirmedScanOrder && (
+                      <button
+                        type="button"
+                        data-testid="operator-machine-scan-btn"
+                        onClick={() => {
+                          setOperatorBarcodeInput("");
+                          setOperatorScanStatus({
+                            type: "idle",
+                            message: isThai
+                              ? `พร้อมสแกนบาร์โค้ด หรือพิมพ์รหัส Batch (10 หลัก) เพื่อจ่ายออกเข้าเครื่อง ${selectedMachineId}`
+                              : `Ready to scan or type 10-digit Batch for ${selectedMachineId}`,
+                          });
+                          setIsOperatorCameraActive(true);
+                          setIsOperatorScannerOpen(true);
+                        }}
+                        className="h-[30px] px-3 rounded-[4px] !text-[11.5px] font-semibold leading-none flex items-center gap-1.5 transition-colors whitespace-nowrap bg-indigo-600 hover:bg-indigo-500 text-white shadow-xs cursor-pointer"
+                      >
+                        <ScanLine size={13} />
+                        <span>
+                          {isThai
+                            ? `สแกนจ่ายเข้าเครื่อง ${selectedMachineId}`
+                            : `Scan Issue to ${selectedMachineId}`}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {machineFilteredOrders.length === 0 ? (
                   <div className="py-10 text-center space-y-1.5">
                     <Cpu size={28} className="mx-auto text-slate-400 opacity-50" />
                     <div className="text-xs font-bold text-slate-500 dark:text-slate-300">
@@ -8473,33 +11050,33 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                         : "Please filter Batches and send to floor in '- Staging' first."}
                     </div>
                   </div>
-                );
-              }
-
-              if (visibleOperatorOrders.length === 0) {
-                return (
+                ) : visibleOperatorOrders.length === 0 ? (
                   <div className="py-8 text-center space-y-2">
                     <CheckCircle2 size={28} className="mx-auto text-emerald-500" />
                     <div className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
                       {isThai
-                        ? `ใบสั่งเบิกของเครื่อง ${selectedMachineId} ถูกจ่ายออกครบและซ่อนไว้แล้ว`
-                        : `All completed orders for ${selectedMachineId} are hidden`}
+                        ? `ใบสั่งเบิกของเครื่อง ${selectedMachineId} ดำเนินการเสร็จสิ้นและซ่อนไว้แล้ว (${dismissedCountForMachine} ใบสั่ง)`
+                        : `All completed orders for ${selectedMachineId} are marked done and hidden (${dismissedCountForMachine})`}
                     </div>
                     <button
                       type="button"
-                      onClick={() => setDismissedOperatorOrders([])}
-                      className="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-100 dark:bg-[#0c1930] border border-slate-300 dark:border-[#1e3a5f] text-slate-700 dark:text-slate-200 cursor-pointer"
+                      data-testid="operator-show-dismissed-empty-btn"
+                      onClick={() => setShowDismissedOperatorOrders(true)}
+                      className="px-3 py-1.5 rounded-[4px] text-xs font-bold bg-slate-100 hover:bg-slate-200/80 dark:bg-[#0c1930] dark:hover:bg-[#132544] border border-slate-300 dark:border-[#1e3a5f] text-slate-700 dark:text-slate-200 cursor-pointer inline-flex items-center gap-1.5"
                     >
-                      {isThai ? "แสดงใบสั่งเบิกทั้งหมดอีกครั้ง" : "Show All Orders"}
+                      <Eye size={13} />
+                      <span>
+                        {isThai
+                          ? `แสดงใบสั่งที่เสร็จแล้ว (${dismissedCountForMachine})`
+                          : `Show Completed Orders (${dismissedCountForMachine})`}
+                      </span>
                     </button>
                   </div>
-                );
-              }
-
-              return (
-                <div className="space-y-4">
-                  {visibleOperatorOrders.map((ord) => {
-                    const ordKey = ord.orderNo.toUpperCase();
+                ) : (
+                  <div className="space-y-4">
+                    {visibleOperatorOrders.map((ord) => {
+                      const ordKey = ord.orderNo.toUpperCase();
+                      const isOrderDismissed = isOperatorOrderDismissed(ord);
                     const excludedSet = new Set(
                       (ord.excludedBatches || []).map((b) => String(b || "").trim().toUpperCase())
                     );
@@ -8516,13 +11093,11 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                     const issuedCount = ord.items.filter(
                       (i) => i.status === "issued"
                     ).length;
-                    const isAllIssued =
-                      ord.items.length > 0 &&
-                      ord.items.every((i) => i.status === "issued");
+                    const isAllIssued = isCoilOrderFullyIssued(ord);
 
                     const isOfficeConfirmed = isOrderOfficeConfirmed(ord);
                     const isFloorLocked =
-                      isOfficeConfirmed || Boolean(floorConfirmedLockedMap[ordKey]);
+                      isOfficeConfirmed || isAllIssued || Boolean(floorConfirmedLockedMap[ordKey]);
                     const effectiveCandidates = getEffectiveFloorCandidateBatches(ord);
 
                     // Build enriched candidate rows sent from Warehouse (- เตรียมเบิก)
@@ -8559,7 +11134,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                         isIssued,
                         isStaged: itemMatch?.status === "staged",
                         isPlanLockedBatch: isPlanLocked,
-                        isLocked: isIssued || isPlanLocked || isFloorLocked,
+                        isLocked: isIssued || isFloorLocked,
                       };
                     });
 
@@ -8595,6 +11170,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                       0
                     );
                     const overPlanCount = Math.max(0, selectedRowsInOrder.length - plannedQty);
+                    const isPlanLimitReached =
+                      plannedQty > 0 && selectedRowsInOrder.length >= plannedQty;
 
                     const hasLegacyActiveItems =
                       !hasFloorCandidates &&
@@ -8617,10 +11194,32 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                         hasFloorCandidates &&
                         (selectedRowsInOrder.length > 0 || savedSelected.length > 0),
                       isFloorLocked,
+                      isAllIssued,
                     });
                     const floorHeaderClasses = getOrderHeaderToneClasses(floorStatusTone);
                     const pairedFloor = pairRowsByStorage(candidateRows);
                     const floorLayout = buildStorageDisplayLayout(pairedFloor);
+                    const floorStorageQuota = resolveOrderStorageQuotaState({
+                      hasStorageE: pairedFloor.storageERows.length > 0,
+                      hasStorageH: pairedFloor.storageHRows.length > 0,
+                      availableECount: pairedFloor.storageERows.length,
+                      availableHCount: pairedFloor.storageHRows.length,
+                      plannedQty,
+                      savedEQuota: ord.storageEQuota,
+                      savedHQuota: ord.storageHQuota,
+                    });
+                    const selectedFloorECount = pairedFloor.storageERows.filter((r) =>
+                      effectiveSelectedSet.has(r.batch)
+                    ).length;
+                    const selectedFloorHCount = pairedFloor.storageHRows.filter((r) =>
+                      effectiveSelectedSet.has(r.batch)
+                    ).length;
+                    const isFloorEQuotaReached =
+                      floorStorageQuota.eQuota !== undefined &&
+                      selectedFloorECount >= floorStorageQuota.eQuota;
+                    const isFloorHQuotaReached =
+                      floorStorageQuota.hQuota !== undefined &&
+                      selectedFloorHCount >= floorStorageQuota.hQuota;
                     const hasFloorRightCol = Boolean(floorLayout.rightColumn);
                     const floorLeftSelectable = (floorLayout.leftColumn?.rows || [])
                       .filter((r) => !r.isLocked)
@@ -8634,6 +11233,18 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                     const isAllFloorRightChecked =
                       floorRightSelectable.length > 0 &&
                       floorRightSelectable.every((b) => effectiveSelectedSet.has(b));
+                    const isFloorLeftColQuotaReached =
+                      floorLayout.leftColumn?.storage === "E"
+                        ? isFloorEQuotaReached
+                        : floorLayout.leftColumn?.storage === "H"
+                        ? isFloorHQuotaReached
+                        : false;
+                    const isFloorRightColQuotaReached =
+                      floorLayout.rightColumn?.storage === "E"
+                        ? isFloorEQuotaReached
+                        : floorLayout.rightColumn?.storage === "H"
+                        ? isFloorHQuotaReached
+                        : false;
 
                     const renderFloorSideCells = (
                       row: (typeof candidateRows)[number] | undefined,
@@ -8659,8 +11270,20 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                       }
 
                       const isChecked = effectiveSelectedSet.has(row.batch);
-                      const isRowDisabled = row.isLocked || isFloorLocked;
-                      const isConfirmedChecked = isChecked && isRowDisabled;
+                      const rowStorageBucket = getRowStorageBucket(row.conditionText);
+                      const isRowStorageQuotaBlocked =
+                        !isChecked &&
+                        !isFloorLocked &&
+                        !row.isLocked &&
+                        ((rowStorageBucket === "E" && isFloorEQuotaReached) ||
+                          (rowStorageBucket === "H" && isFloorHQuotaReached));
+                      const isLimitBlocked =
+                        !isChecked &&
+                        !isFloorLocked &&
+                        !row.isLocked &&
+                        (isPlanLimitReached || isRowStorageQuotaBlocked);
+                      const isRowDisabled = row.isLocked || isFloorLocked || isLimitBlocked;
+                      const isConfirmedChecked = isChecked && (row.isLocked || isFloorLocked);
                       const floorBatchTextTone = getConfirmedBatchTextTone({
                         isConfirmedContext: isOfficeConfirmed,
                         isIssued: Boolean(row.isIssued),
@@ -8672,6 +11295,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                           ? "bg-rose-50/45 dark:bg-rose-950/20 border-b border-rose-200/70 dark:border-rose-900/50 cursor-default"
                           : isConfirmedChecked
                           ? "bg-emerald-50/75 dark:bg-emerald-950/35 border-b border-emerald-200/80 dark:border-emerald-900/60 cursor-default"
+                          : isLimitBlocked
+                          ? "bg-slate-50/90 dark:bg-[#0a1426] border-b border-[#e5eaf0] dark:border-[#162846] cursor-not-allowed opacity-65"
                           : isRowDisabled
                           ? "bg-slate-50/80 dark:bg-[#0b172b] border-b border-[#e5eaf0] dark:border-[#162846] cursor-not-allowed"
                           : isChecked
@@ -8690,6 +11315,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                       return (
                         <>
                           <td
+                            data-floor-batch-key={`${ordKey}::${row.batch}`}
                             onClick={handleClick}
                             className={`px-1.5 py-1.5 text-center align-middle ${cellBg} ${dividerCls} ${checkedEdgeCls}`}
                           >
@@ -8697,7 +11323,19 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                               <span
                                 className="inline-flex items-center justify-center relative"
                                 title={
-                                  isChecked
+                                  isRowStorageQuotaBlocked
+                                    ? isThai
+                                      ? `Storage ${rowStorageBucket} เลือกครบตามโควตาที่กำหนดแล้ว (${
+                                          rowStorageBucket === "E"
+                                            ? `${selectedFloorECount}/${floorStorageQuota.eQuota}`
+                                            : `${selectedFloorHCount}/${floorStorageQuota.hQuota}`
+                                        } ม้วน)`
+                                      : `Storage ${rowStorageBucket} quota reached`
+                                    : isLimitBlocked
+                                    ? isThai
+                                      ? "เลือกครบตามยอดเบิกที่กำหนดแล้ว"
+                                      : "Planned pick quantity reached"
+                                    : isChecked
                                     ? isThai
                                       ? "เลือกและยืนยันแล้ว"
                                       : "Selected & Confirmed"
@@ -8719,7 +11357,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                     <Check size={11} strokeWidth={3} />
                                   </span>
                                 ) : (
-                                  <span className="w-4 h-4 rounded-[3px] bg-white dark:bg-[#0d1a33] border border-slate-300 dark:border-slate-600 inline-flex items-center justify-center" />
+                                  <span className="w-4 h-4 rounded-[3px] bg-slate-100 dark:bg-[#091426] border border-slate-300 dark:border-slate-600 inline-flex items-center justify-center" />
                                 )}
                               </span>
                             ) : (
@@ -8753,9 +11391,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                 {row.batch}
                               </span>
                               {row.isPlanLockedBatch && (
-                                <span className="px-1 py-0.5 rounded bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 text-[9px] font-bold inline-flex items-center gap-0.5 leading-none">
-                                  <Lock size={8} />
-                                  <span>{isThai ? "ตามแผน" : "Plan"}</span>
+                                <span className="px-1 py-0.5 rounded bg-sky-500/15 text-sky-800 dark:text-sky-300 text-[9px] font-bold inline-flex items-center gap-0.5 leading-none">
+                                  <span>{isThai ? "ระบุตามแผน" : "Plan"}</span>
                                 </span>
                               )}
                               {row.isIssued ? (
@@ -8826,42 +11463,100 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                         data-testid={`floor-order-card-${ord.orderNo}`}
                         data-office-confirmed={isOfficeConfirmed ? "true" : "false"}
                         data-floor-locked={isFloorLocked ? "true" : "false"}
+                        data-fully-issued={isAllIssued ? "true" : "false"}
                         data-status-tone={floorStatusTone}
-                        className={`rounded-[6px] border overflow-hidden bg-white dark:bg-[#0d1a33] ${floorHeaderClasses.cardBorder}`}
+                        className={`rounded-[6px] border overflow-hidden transition-colors ${
+                          isAllIssued
+                            ? "bg-slate-100/85 dark:bg-slate-900/70 opacity-85"
+                            : "bg-white dark:bg-[#0d1a33]"
+                        } ${floorHeaderClasses.cardBorder}`}
                       >
                         {/* Mobile Compact Status Strip (matching - เตรียมเบิก) */}
                         <div
-                          className={`sm:hidden w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left border-b ${floorHeaderClasses.theadBorder} ${floorHeaderClasses.mobileStripBg}`}
+                          className={`sm:hidden w-full border-b ${floorHeaderClasses.theadBorder} ${floorHeaderClasses.mobileStripBg}`}
                         >
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span
-                              className={`font-mono text-[11px] font-bold truncate ${floorHeaderClasses.orderNoText}`}
-                            >
-                              {floorPlanRow.orderNo}
-                            </span>
-                            {ord.isTemporary && (
-                              <span className="px-1 py-0.5 rounded-[3px] bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[8.5px] font-bold leading-none shrink-0">
-                                TEMP
+                          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-left">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={`font-mono text-[11px] font-bold truncate ${floorHeaderClasses.orderNoText}`}
+                              >
+                                {floorPlanRow.orderNo}
                               </span>
-                            )}
+                              <span
+                                data-testid={`floor-order-shift-mobile-${ord.orderNo}`}
+                                title={
+                                  floorPlanRow.whStatus
+                                    ? `WH: ${floorPlanRow.whStatus}`
+                                    : isThai
+                                    ? "WH: ว่าง (กะเช้า)"
+                                    : "WH: Blank (Day Shift)"
+                                }
+                                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-[3px] text-[8.5px] font-bold leading-none shrink-0 border ${
+                                  floorPlanRow.shift.isNightShift
+                                    ? "bg-indigo-600/15 border-indigo-500/45 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                                    : "bg-amber-400/20 border-amber-500/45 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200"
+                                }`}
+                              >
+                                {floorPlanRow.shift.isNightShift ? (
+                                  <Moon size={8} />
+                                ) : (
+                                  <Sun size={8} />
+                                )}
+                                <span>
+                                  {isThai
+                                    ? floorPlanRow.shift.labelTh
+                                    : floorPlanRow.shift.labelEn}
+                                </span>
+                              </span>
+                              {ord.isTemporary && (
+                                <span className="px-1 py-0.5 rounded-[3px] bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[8.5px] font-bold leading-none shrink-0">
+                                  TEMP
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0 tabular-nums text-[10px] font-semibold">
+                              <span className="text-slate-700 dark:text-slate-200">
+                                {floorPlanRow.qty} {isThai ? "ม้วน" : "c"}
+                              </span>
+                              <span className="text-slate-500 dark:text-slate-400">
+                                {(floorPlanRow.weightKg / 1000).toFixed(1)}T
+                              </span>
+                              {isAllIssued ? (
+                                isOrderDismissed ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRestoreDismissedOrder(ord)}
+                                    className="px-1.5 py-0.5 rounded-[3px] border border-slate-400 bg-white dark:bg-[#0d1a33] text-slate-600 dark:text-slate-200 text-[9px] font-bold leading-none cursor-pointer"
+                                  >
+                                    {isThai ? "นำกลับมาแสดง" : "Restore"}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    data-testid={`operator-order-done-mobile-btn-${ord.orderNo}`}
+                                    onClick={() => void handleDismissCompletedOrder(ord)}
+                                    className="px-2 py-0.5 rounded-[3px] bg-emerald-600 hover:bg-emerald-500 text-white text-[9.5px] font-bold leading-none inline-flex items-center gap-0.5 cursor-pointer"
+                                  >
+                                    <CheckCircle2 size={10} />
+                                    <span>{isThai ? "เสร็จแล้ว" : "Done"}</span>
+                                  </button>
+                                )
+                              ) : isOfficeConfirmed ? (
+                                <span className="px-1.5 py-0.5 rounded-[3px] bg-emerald-600 text-white text-[9px] font-bold leading-none">
+                                  {isThai ? "ยืนยันแล้ว" : "OK"}
+                                </span>
+                              ) : isFloorLocked ? (
+                                <span className="px-1.5 py-0.5 rounded-[3px] bg-slate-500/20 text-slate-600 dark:text-slate-300 text-[9px] font-bold leading-none">
+                                  {isThai ? "ล็อก" : "Locked"}
+                                </span>
+                              ) : null}
+                            </div>
                           </div>
-                          <div className="flex items-center gap-1.5 shrink-0 tabular-nums text-[10px] font-semibold">
-                            <span className="text-slate-700 dark:text-slate-200">
-                              {floorPlanRow.qty} {isThai ? "ม้วน" : "c"}
-                            </span>
-                            <span className="text-slate-500 dark:text-slate-400">
-                              {(floorPlanRow.weightKg / 1000).toFixed(1)}T
-                            </span>
-                            {isOfficeConfirmed ? (
-                              <span className="px-1.5 py-0.5 rounded-[3px] bg-emerald-600 text-white text-[9px] font-bold leading-none">
-                                {isThai ? "ยืนยันแล้ว" : "OK"}
-                              </span>
-                            ) : isFloorLocked ? (
-                              <span className="px-1.5 py-0.5 rounded-[3px] bg-slate-500/20 text-slate-600 dark:text-slate-300 text-[9px] font-bold leading-none">
-                                {isThai ? "ล็อก" : "Locked"}
-                              </span>
-                            ) : null}
-                          </div>
+                          {floorPlanRow.remark && (
+                            <div className="px-2.5 pb-1.5 text-[10px] font-bold text-red-600 dark:text-red-400 leading-snug break-words">
+                              {isThai ? "หมายเหตุ:" : "Note:"} {floorPlanRow.remark}
+                            </div>
+                          )}
                         </div>
 
                         {/* Per-Order 13-Column Header Table (matching - เตรียมเบิก) */}
@@ -8916,7 +11611,13 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                               </tr>
                             </thead>
                             <tbody>
-                              <tr className="bg-white dark:bg-[#0d1a33]">
+                              <tr
+                                className={
+                                  isAllIssued
+                                    ? "bg-slate-100/80 dark:bg-slate-900/65 text-slate-500 dark:text-slate-400"
+                                    : "bg-white dark:bg-[#0d1a33]"
+                                }
+                              >
                                 <td className="!px-2 !py-1.5 !text-left whitespace-nowrap align-middle">
                                   <div className="flex items-center gap-1">
                                     {hasLegacyActiveItems && (
@@ -8933,11 +11634,37 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                       </button>
                                     )}
                                     <div>
-                                      <div className="flex items-center gap-1">
+                                      <div className="flex items-center gap-1 flex-wrap">
                                         <span
                                           className={`font-mono font-bold ${floorHeaderClasses.orderNoText}`}
                                         >
                                           {floorPlanRow.orderNo}
+                                        </span>
+                                        <span
+                                          data-testid={`floor-order-shift-${ord.orderNo}`}
+                                          title={
+                                            floorPlanRow.whStatus
+                                              ? `WH: ${floorPlanRow.whStatus}`
+                                              : isThai
+                                              ? "WH: ว่าง (กะเช้า)"
+                                              : "WH: Blank (Day Shift)"
+                                          }
+                                          className={`inline-flex items-center gap-0.5 rounded-[3px] border px-1.5 py-0.5 text-[9px] font-bold leading-none ${
+                                            floorPlanRow.shift.isNightShift
+                                              ? "bg-indigo-600/15 border-indigo-500/45 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                                              : "bg-amber-400/20 border-amber-500/45 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200"
+                                          }`}
+                                        >
+                                          {floorPlanRow.shift.isNightShift ? (
+                                            <Moon size={8.5} />
+                                          ) : (
+                                            <Sun size={8.5} />
+                                          )}
+                                          <span>
+                                            {isThai
+                                              ? floorPlanRow.shift.labelTh
+                                              : floorPlanRow.shift.labelEn}
+                                          </span>
                                         </span>
                                         {ord.isTemporary && (
                                           <span className="inline-flex items-center gap-0.5 rounded-[3px] border border-amber-400/50 bg-amber-500/15 px-1 py-0.5 text-[9px] font-bold leading-none text-amber-700 dark:text-amber-300">
@@ -8946,7 +11673,15 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                         )}
                                       </div>
                                       <div className="mt-0.5 flex flex-wrap items-center gap-1">
-                                        {isOfficeConfirmed && (
+                                        {isAllIssued ? (
+                                          <span
+                                            data-testid={`floor-fully-issued-badge-${ord.orderNo}`}
+                                            className="inline-flex items-center gap-0.5 rounded-[3px] bg-slate-600 px-1.5 py-0.5 text-[9px] font-bold leading-none text-white"
+                                          >
+                                            <CheckCircle2 size={9} />
+                                            <span>{isThai ? "จ่ายครบแล้ว" : "Fully Issued"}</span>
+                                          </span>
+                                        ) : isOfficeConfirmed ? (
                                           <span
                                             data-testid={`floor-office-confirmed-badge-${ord.orderNo}`}
                                             className="inline-flex items-center gap-0.5 rounded-[3px] bg-emerald-600 px-1.5 py-0.5 text-[9px] font-bold leading-none text-white"
@@ -8958,15 +11693,14 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                                 : `Confirmed (${candidateRows.length})`}
                                             </span>
                                           </span>
-                                        )}
-                                        {!isOfficeConfirmed && isFloorLocked && (
+                                        ) : isFloorLocked ? (
                                           <span className="inline-flex items-center gap-0.5 rounded-[3px] bg-slate-200 dark:bg-slate-700 px-1.5 py-0.5 text-[9px] font-bold leading-none text-slate-700 dark:text-slate-200">
                                             <Lock size={9} />
                                             <span>
                                               {isThai ? "ยืนยันแล้ว (ล็อก)" : "Locked"}
                                             </span>
                                           </span>
-                                        )}
+                                        ) : null}
                                         <span className="text-[9px] font-semibold text-amber-700 dark:text-amber-300">
                                           {isThai
                                             ? `พร้อมจ่าย ${readyToReceiveCount}`
@@ -9040,7 +11774,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                 </td>
                                 <td className="!px-1.5 !py-1.5 !text-center whitespace-nowrap align-middle">
                                   <div className="inline-flex items-center justify-center gap-1">
-                                    {isOfficeConfirmed && (
+                                    {isOfficeConfirmed && !isAllIssued && (
                                       <button
                                         type="button"
                                         data-testid={`operator-order-scan-btn-${ord.orderNo}`}
@@ -9062,16 +11796,33 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                         <span>{isThai ? "สแกนจ่าย" : "Scan"}</span>
                                       </button>
                                     )}
-                                    {isAllIssued && (
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDismissCompletedOrder(ord)}
-                                        className="h-[23px] px-2 rounded-[4px] bg-emerald-600 hover:bg-emerald-500 text-white !text-[10px] font-semibold leading-none inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                                      >
-                                        <CheckCircle2 size={11} />
-                                        <span>{isThai ? "เสร็จสิ้น" : "Done"}</span>
-                                      </button>
-                                    )}
+                                    {isAllIssued &&
+                                      (isOrderDismissed ? (
+                                        <button
+                                          type="button"
+                                          data-testid={`operator-order-restore-btn-${ord.orderNo}`}
+                                          onClick={() => void handleRestoreDismissedOrder(ord)}
+                                          className="h-[23px] px-2.5 rounded-[4px] border border-slate-400/80 bg-white hover:bg-slate-100 dark:bg-[#0d1a33] dark:hover:bg-[#132544] text-slate-700 dark:text-slate-200 !text-[10px] font-semibold leading-none inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                                        >
+                                          <RotateCcw size={10} />
+                                          <span>{isThai ? "นำกลับมาแสดง" : "Restore"}</span>
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          data-testid={`operator-order-done-btn-${ord.orderNo}`}
+                                          onClick={() => void handleDismissCompletedOrder(ord)}
+                                          className="h-[23px] px-2.5 rounded-[4px] bg-emerald-600 hover:bg-emerald-500 text-white !text-[10.5px] font-bold leading-none inline-flex items-center gap-1 shadow-xs cursor-pointer transition-colors whitespace-nowrap"
+                                          title={
+                                            isThai
+                                              ? "ยืนยันเสร็จสิ้นและซ่อนใบสั่งนี้ออกจากรายการ"
+                                              : "Mark order as done and hide from list"
+                                          }
+                                        >
+                                          <CheckCircle2 size={11} />
+                                          <span>{isThai ? "เสร็จแล้ว" : "Done"}</span>
+                                        </button>
+                                      ))}
                                     {!isOfficeConfirmed && !isAllIssued && (
                                       <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
                                         {candidateRows.length} Batch
@@ -9083,6 +11834,17 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                             </tbody>
                           </table>
                         </div>
+                        {floorPlanRow.remark && (
+                          <div
+                            data-testid={`floor-order-remark-${ord.orderNo}`}
+                            className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 border-t border-red-200/70 dark:border-red-900/45 bg-red-50/45 dark:bg-red-950/20 text-[11px] font-bold text-red-600 dark:text-red-400"
+                          >
+                            <AlertTriangle size={11} className="shrink-0" />
+                            <span>
+                              {isThai ? "หมายเหตุ:" : "Remark:"} {floorPlanRow.remark}
+                            </span>
+                          </div>
+                        )}
 
                         {/* Shop Floor Side-by-Side Storage E / H Table (NO Condition Text column) */}
                         {hasFloorCandidates ? (
@@ -9090,18 +11852,43 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                             {(() => {
                               const showFloorLeftMeta =
                                 overPlanCount > 0 ||
+                                (!isFloorLocked && isPlanLimitReached) ||
                                 (!isFloorLocked && !floorValidation.isValid) ||
                                 (isFloorLocked && !isOfficeConfirmed);
                               const showFloorRightActions = !isOfficeConfirmed;
                               if (!showFloorLeftMeta && !showFloorRightActions) return null;
+                              const isOverPlanBlocked = overPlanCount > 0;
                               return (
                                 <div className="px-3 py-1.5 bg-white dark:bg-[#0d1a33] border-b border-[#e2e8f0] dark:border-[#1e3a5f] flex flex-wrap items-center justify-between gap-2 text-[11px]">
                                   <div className="flex flex-wrap items-center gap-2">
+                                    {!isFloorLocked &&
+                                      isPlanLimitReached &&
+                                      overPlanCount === 0 && (
+                                        <span
+                                          data-testid={`floor-limit-reached-${ord.orderNo}`}
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] text-[10.5px] font-bold bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300"
+                                        >
+                                          <CheckCircle2 size={11} />
+                                          <span>
+                                            {isThai
+                                              ? `เลือกครบตามยอดเบิกแล้ว (${selectedRowsInOrder.length}/${plannedQty} ม้วน${
+                                                  selectedTotalWeightKg > 0
+                                                    ? ` · ${selectedTotalWeightKg.toLocaleString()} kg`
+                                                    : ""
+                                                })`
+                                              : `Plan limit reached (${selectedRowsInOrder.length}/${plannedQty}${
+                                                  selectedTotalWeightKg > 0
+                                                    ? ` · ${selectedTotalWeightKg.toLocaleString()} kg`
+                                                    : ""
+                                                })`}
+                                          </span>
+                                        </span>
+                                      )}
                                     {overPlanCount > 0 && (
-                                      <span className="px-2 py-0.5 rounded-[3px] text-[10.5px] font-bold bg-sky-500/15 text-sky-700 dark:text-sky-300">
+                                      <span className="px-2 py-0.5 rounded-[3px] text-[10.5px] font-bold bg-rose-500/15 border border-rose-500/35 text-rose-700 dark:text-rose-300">
                                         {isThai
-                                          ? `เกินยอด +${overPlanCount} ม้วน (อนุญาต)`
-                                          : `+${overPlanCount} Over`}
+                                          ? `เกินยอดเบิก +${overPlanCount} ม้วน (กรุณาลดให้ตรงตามยอดเบิก)`
+                                          : `+${overPlanCount} Over Plan (Blocked)`}
                                       </span>
                                     )}
                                     {!isFloorLocked && !floorValidation.isValid && (
@@ -9150,7 +11937,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                                   handleToggleAllFloorSelectBatches(
                                                     ord,
                                                     selectableCandidateBatches,
-                                                    false
+                                                    false,
+                                                    true
                                                   )
                                                 }
                                                 className="h-[24px] px-2 rounded-[4px] border border-slate-300 dark:border-[#1e3a5f] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 !text-[10.5px] font-semibold cursor-pointer"
@@ -9165,7 +11953,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                               handleConfirmFloorSelectedBatches(ord, candidateRows)
                                             }
                                             className={`h-[25px] px-3 rounded-[4px] !text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-                                              !floorValidation.isValid
+                                              !floorValidation.isValid || isOverPlanBlocked
                                                 ? "bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-600"
                                                 : isDirtySelection
                                                 ? "bg-emerald-600 hover:bg-emerald-500 text-white shadow-xs"
@@ -9214,7 +12002,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                 </colgroup>
                                 <thead>
                                   {floorLayout.leftColumn && (
-                                    <tr className="h-[28px]">
+                                    <tr className="h-[30px]">
                                       <th
                                         colSpan={4}
                                         data-testid={`floor-storage-header-${ord.orderNo}-left`}
@@ -9224,7 +12012,52 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                             : "text-amber-800 dark:text-amber-300 border-b-amber-500/80"
                                         }`}
                                       >
-                                        {floorLayout.leftColumn.label}
+                                        {(() => {
+                                          const stg = floorLayout.leftColumn.storage;
+                                          const stgQuota =
+                                            stg === "E"
+                                              ? floorStorageQuota.eQuota
+                                              : floorStorageQuota.hQuota;
+                                          const stgSelected =
+                                            stg === "E"
+                                              ? selectedFloorECount
+                                              : selectedFloorHCount;
+                                          const isStgFull =
+                                            stgQuota !== undefined && stgSelected >= stgQuota;
+                                          return (
+                                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                                              <span>
+                                                {`Storage ${stg}`}
+                                                {stgQuota !== undefined && (
+                                                  <span className="ml-1 font-bold">
+                                                    {isThai
+                                                      ? `(จำนวนม้วนที่เบิก ${stgQuota})`
+                                                      : `(Quota ${stgQuota})`}
+                                                  </span>
+                                                )}
+                                                <span className="ml-1.5 text-[10px] font-normal opacity-75">
+                                                  {floorLayout.mode === "single_balanced"
+                                                    ? `· 1–${floorLayout.leftColumn.rows.length} / ${floorLayout.leftColumn.totalInStorage}`
+                                                    : `· ${floorLayout.leftColumn.totalInStorage} Batch`}
+                                                </span>
+                                              </span>
+                                              {!isOfficeConfirmed && stgQuota !== undefined && (
+                                                <span
+                                                  data-testid={`floor-storage-progress-${ord.orderNo}-${stg}`}
+                                                  className={`px-1.5 py-0.5 rounded-[3px] text-[9.5px] font-bold leading-none tabular-nums ${
+                                                    isStgFull
+                                                      ? "bg-emerald-600 text-white"
+                                                      : "bg-slate-200/80 dark:bg-slate-700/80 text-slate-700 dark:text-slate-200"
+                                                  }`}
+                                                >
+                                                  {isThai
+                                                    ? `เลือก ${stgSelected}/${stgQuota}`
+                                                    : `${stgSelected}/${stgQuota}`}
+                                                </span>
+                                              )}
+                                            </div>
+                                          );
+                                        })()}
                                       </th>
                                       {floorLayout.rightColumn && (
                                         <th
@@ -9236,7 +12069,55 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                               : "text-amber-800 dark:text-amber-300 border-b-amber-500/80"
                                           }`}
                                         >
-                                          {floorLayout.rightColumn.label}
+                                          {(() => {
+                                            const stg = floorLayout.rightColumn.storage;
+                                            const stgQuota =
+                                              stg === "E"
+                                                ? floorStorageQuota.eQuota
+                                                : floorStorageQuota.hQuota;
+                                            const stgSelected =
+                                              stg === "E"
+                                                ? selectedFloorECount
+                                                : selectedFloorHCount;
+                                            const isStgFull =
+                                              stgQuota !== undefined && stgSelected >= stgQuota;
+                                            return (
+                                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                                <span>
+                                                  {`Storage ${stg}`}
+                                                  {floorLayout.mode === "both" &&
+                                                    stgQuota !== undefined && (
+                                                      <span className="ml-1 font-bold">
+                                                        {isThai
+                                                          ? `(จำนวนม้วนที่เบิก ${stgQuota})`
+                                                          : `(Quota ${stgQuota})`}
+                                                      </span>
+                                                    )}
+                                                  <span className="ml-1.5 text-[10px] font-normal opacity-75">
+                                                    {floorLayout.mode === "single_balanced"
+                                                      ? `· ${(floorLayout.leftColumn?.rows.length || 0) + 1}–${floorLayout.rightColumn.totalInStorage} / ${floorLayout.rightColumn.totalInStorage}`
+                                                      : `· ${floorLayout.rightColumn.totalInStorage} Batch`}
+                                                  </span>
+                                                </span>
+                                                {!isOfficeConfirmed &&
+                                                  floorLayout.mode === "both" &&
+                                                  stgQuota !== undefined && (
+                                                    <span
+                                                      data-testid={`floor-storage-progress-${ord.orderNo}-${stg}`}
+                                                      className={`px-1.5 py-0.5 rounded-[3px] text-[9.5px] font-bold leading-none tabular-nums ${
+                                                        isStgFull
+                                                          ? "bg-emerald-600 text-white"
+                                                          : "bg-slate-200/80 dark:bg-slate-700/80 text-slate-700 dark:text-slate-200"
+                                                      }`}
+                                                    >
+                                                      {isThai
+                                                        ? `เลือก ${stgSelected}/${stgQuota}`
+                                                        : `${stgSelected}/${stgQuota}`}
+                                                    </span>
+                                                  )}
+                                              </div>
+                                            );
+                                          })()}
                                         </th>
                                       )}
                                     </tr>
@@ -9244,13 +12125,17 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                   <tr className="text-[10px] font-semibold text-slate-600 dark:text-slate-300">
                                     <th
                                       className={`sticky ${
-                                        floorLayout.leftColumn ? "top-[28px]" : "top-0"
+                                        floorLayout.leftColumn ? "top-[30px]" : "top-0"
                                       } z-10 px-1.5 py-1.5 text-center bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f]`}
                                     >
                                       {!isFloorLocked && floorLeftSelectable.length > 0 ? (
                                         <input
                                           type="checkbox"
                                           checked={isAllFloorLeftChecked}
+                                          disabled={
+                                            !isAllFloorLeftChecked &&
+                                            (isPlanLimitReached || isFloorLeftColQuotaReached)
+                                          }
                                           onChange={(e) =>
                                             handleToggleAllFloorSelectBatches(
                                               ord,
@@ -9259,11 +12144,16 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                             )
                                           }
                                           title={
-                                            isThai
+                                            !isAllFloorLeftChecked &&
+                                            (isPlanLimitReached || isFloorLeftColQuotaReached)
+                                              ? isThai
+                                                ? "เลือกครบตามโควตา/ยอดเบิกแล้ว"
+                                                : "Quota/plan limit reached"
+                                              : isThai
                                               ? `เลือก/ยกเลิก ${floorLayout.leftColumn?.label || "ทั้งหมด"}`
                                               : `Select all ${floorLayout.leftColumn?.label || ""}`
                                           }
-                                          className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer align-middle"
+                                          className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 align-middle"
                                         />
                                       ) : (
                                         <span
@@ -9280,21 +12170,21 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                     </th>
                                     <th
                                       className={`sticky ${
-                                        floorLayout.leftColumn ? "top-[28px]" : "top-0"
+                                        floorLayout.leftColumn ? "top-[30px]" : "top-0"
                                       } z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap`}
                                     >
                                       Batch
                                     </th>
                                     <th
                                       className={`sticky ${
-                                        floorLayout.leftColumn ? "top-[28px]" : "top-0"
+                                        floorLayout.leftColumn ? "top-[30px]" : "top-0"
                                       } z-10 px-2 py-1.5 text-right bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap`}
                                     >
                                       {isThai ? "น้ำหนัก" : "Weight"}
                                     </th>
                                     <th
                                       className={`sticky ${
-                                        floorLayout.leftColumn ? "top-[28px]" : "top-0"
+                                        floorLayout.leftColumn ? "top-[30px]" : "top-0"
                                       } z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap`}
                                     >
                                       Layout
@@ -9302,11 +12192,15 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
 
                                     {hasFloorRightCol && (
                                       <>
-                                        <th className="sticky top-[28px] z-10 px-1.5 py-1.5 text-center bg-[#f1f5f9] dark:bg-[#112442] border-l-[3px] border-solid border-l-slate-400 dark:border-l-slate-500 border-b border-[#d9e0e5] dark:border-[#1e3a5f]">
+                                        <th className="sticky top-[30px] z-10 px-1.5 py-1.5 text-center bg-[#f1f5f9] dark:bg-[#112442] border-l-[3px] border-solid border-l-slate-400 dark:border-l-slate-500 border-b border-[#d9e0e5] dark:border-[#1e3a5f]">
                                           {!isFloorLocked && floorRightSelectable.length > 0 ? (
                                             <input
                                               type="checkbox"
                                               checked={isAllFloorRightChecked}
+                                              disabled={
+                                                !isAllFloorRightChecked &&
+                                                (isPlanLimitReached || isFloorRightColQuotaReached)
+                                              }
                                               onChange={(e) =>
                                                 handleToggleAllFloorSelectBatches(
                                                   ord,
@@ -9315,11 +12209,16 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                                 )
                                               }
                                               title={
-                                                isThai
+                                                !isAllFloorRightChecked &&
+                                                (isPlanLimitReached || isFloorRightColQuotaReached)
+                                                  ? isThai
+                                                    ? "เลือกครบตามโควตา/ยอดเบิกแล้ว"
+                                                    : "Quota/plan limit reached"
+                                                  : isThai
                                                   ? `เลือก/ยกเลิก ${floorLayout.rightColumn?.label || "ทั้งหมด"}`
                                                   : `Select all ${floorLayout.rightColumn?.label || ""}`
                                               }
-                                              className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer align-middle"
+                                              className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 align-middle"
                                             />
                                           ) : (
                                             <span
@@ -9334,13 +12233,13 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                             </span>
                                           )}
                                         </th>
-                                        <th className="sticky top-[28px] z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
+                                        <th className="sticky top-[30px] z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
                                           Batch
                                         </th>
-                                        <th className="sticky top-[28px] z-10 px-2 py-1.5 text-right bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
+                                        <th className="sticky top-[30px] z-10 px-2 py-1.5 text-right bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
                                           {isThai ? "น้ำหนัก" : "Weight"}
                                         </th>
-                                        <th className="sticky top-[28px] z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
+                                        <th className="sticky top-[30px] z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
                                           Layout
                                         </th>
                                       </>
@@ -9375,8 +12274,15 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                       </tr>
                                       {pairedFloor.otherRows.map((row) => {
                                         const isChecked = effectiveSelectedSet.has(row.batch);
-                                        const isRowDisabled = row.isLocked || isFloorLocked;
-                                        const isConfirmedChecked = isChecked && isRowDisabled;
+                                        const isLimitBlocked =
+                                          !isChecked &&
+                                          !isFloorLocked &&
+                                          !row.isLocked &&
+                                          isPlanLimitReached;
+                                        const isRowDisabled =
+                                          row.isLocked || isFloorLocked || isLimitBlocked;
+                                        const isConfirmedChecked =
+                                          isChecked && (row.isLocked || isFloorLocked);
                                         const otherFloorBatchTextTone = getConfirmedBatchTextTone({
                                           isConfirmedContext: isOfficeConfirmed,
                                           isIssued: Boolean(row.isIssued),
@@ -9388,6 +12294,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                         return (
                                           <tr
                                             key={`${ordKey}-floor-other-${row.batch}`}
+                                            data-floor-batch-key={`${ordKey}::${row.batch}`}
                                             onClick={handleOtherClick}
                                             className={`border-b border-[#e5eaf0] dark:border-[#182d4d] ${
                                               otherFloorBatchTextTone === "green"
@@ -9396,6 +12303,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                                 ? "bg-rose-50/45 dark:bg-rose-950/20 cursor-default"
                                                 : isConfirmedChecked
                                                 ? "bg-emerald-50/75 dark:bg-emerald-950/35 cursor-default"
+                                                : isLimitBlocked
+                                                ? "bg-slate-50/90 dark:bg-[#0a1426] cursor-not-allowed opacity-65"
                                                 : isRowDisabled
                                                 ? "bg-slate-50/80 dark:bg-[#0b172b] cursor-not-allowed"
                                                 : isChecked
@@ -9413,7 +12322,16 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                               }`}
                                             >
                                               {isRowDisabled ? (
-                                                <span className="inline-flex items-center justify-center relative">
+                                                <span
+                                                  className="inline-flex items-center justify-center relative"
+                                                  title={
+                                                    isLimitBlocked
+                                                      ? isThai
+                                                        ? "เลือกครบตามยอดเบิกที่กำหนดแล้ว"
+                                                        : "Planned pick quantity reached"
+                                                      : undefined
+                                                  }
+                                                >
                                                   <input
                                                     type="checkbox"
                                                     checked={isChecked}
@@ -9427,7 +12345,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                                       <Check size={11} strokeWidth={3} />
                                                     </span>
                                                   ) : (
-                                                    <span className="w-4 h-4 rounded-[3px] bg-white dark:bg-[#0d1a33] border border-slate-300 dark:border-slate-600 inline-flex items-center justify-center" />
+                                                    <span className="w-4 h-4 rounded-[3px] bg-slate-100 dark:bg-[#091426] border border-slate-300 dark:border-slate-600 inline-flex items-center justify-center" />
                                                   )}
                                                 </span>
                                               ) : (
@@ -9441,21 +12359,28 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                               )}
                                             </td>
                                             <td className="px-2 py-1.5 font-mono font-bold">
-                                              <span
-                                                className={
-                                                  otherFloorBatchTextTone === "green"
-                                                    ? "text-emerald-700 dark:text-emerald-300"
-                                                    : otherFloorBatchTextTone === "red"
-                                                    ? "text-rose-600 dark:text-rose-400"
-                                                    : isChecked
-                                                    ? "text-emerald-800 dark:text-emerald-200"
-                                                    : isRowDisabled
-                                                    ? "text-slate-500 dark:text-slate-400"
-                                                    : "text-slate-800 dark:text-slate-100"
-                                                }
-                                              >
-                                                {row.batch}
-                                              </span>
+                                              <div className="flex items-center gap-1 flex-wrap">
+                                                <span
+                                                  className={
+                                                    otherFloorBatchTextTone === "green"
+                                                      ? "text-emerald-700 dark:text-emerald-300"
+                                                      : otherFloorBatchTextTone === "red"
+                                                      ? "text-rose-600 dark:text-rose-400"
+                                                      : isChecked
+                                                      ? "text-emerald-800 dark:text-emerald-200"
+                                                      : isRowDisabled
+                                                      ? "text-slate-500 dark:text-slate-400"
+                                                      : "text-slate-800 dark:text-slate-100"
+                                                  }
+                                                >
+                                                  {row.batch}
+                                                </span>
+                                                {row.isPlanLockedBatch && (
+                                                  <span className="px-1 py-0.5 rounded bg-sky-500/15 text-sky-800 dark:text-sky-300 text-[9px] font-bold inline-flex items-center leading-none">
+                                                    {isThai ? "ระบุตามแผน" : "Plan"}
+                                                  </span>
+                                                )}
+                                              </div>
                                             </td>
                                             <td
                                               className={`px-2 py-1.5 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
@@ -9655,9 +12580,10 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                     );
                   })}
                 </div>
-              );
-            })()}
-          </div>
+              )}
+            </div>
+          );
+        })()}
 
           {/* Issue History Table */}
           <div className="bg-white dark:bg-[#111e38] border border-[#d9e0e5] dark:border-[#1e3a5f] rounded-[6px] overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
@@ -9812,8 +12738,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                   onClick={() => {
                     setImportMachineId(selectedMachineId);
                     setImportOrderNo("");
-                    setRawTableText("");
-                    setImportError("");
+                    handleClearImportTable();
                     setIsImportModalOpen(true);
                   }}
                   className="hidden sm:flex h-[28px] px-2.5 rounded-[4px] !text-[11px] font-semibold leading-none bg-emerald-600 hover:bg-emerald-500 text-white shadow-xs items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
@@ -9996,7 +12921,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
               {(() => {
                 const pendingOfficeConfirmOrdersCount = machineFilteredOrders.filter(
                   (o) =>
-                    getPendingOfficeConfirmBatches(o).length > 0 && !isOrderOfficeConfirmed(o)
+                    hasFloorSubmittedOrderToOffice(o) && !isOrderOfficeConfirmed(o)
                 ).length;
                 const hasPendingConfirm = pendingOfficeConfirmOrdersCount > 0;
                 const hasSentToFloor = machineFilteredOrders.some((o) => o.sentToFloor);
@@ -10317,20 +13242,34 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
 
                       const pendingConfirmBatches = getPendingOfficeConfirmBatches(ord);
                       const isOfficeConfirmed = isOrderOfficeConfirmed(ord);
+                      const isAllIssued = isCoilOrderFullyIssued(ord);
                       const isPlanBatchOrder = allPlanLocked;
+                      const hasPlanSpecifiedBatch = hasOrderPlanSpecifiedBatch(ord);
+                      const isFloorSubmittedBack = hasFloorSubmittedOrderToOffice(ord);
+                      const isPlanOrderWaitingFloorSubmit =
+                        hasPlanSpecifiedBatch &&
+                        !isOfficeConfirmed &&
+                        !isAllIssued &&
+                        !isFloorSubmittedBack;
                       const isUnlockedConfirmed = Boolean(unlockedConfirmedOrdersMap[ordKey]);
                       const isOrderLockedByConfirm =
-                        !isPlanBatchOrder &&
-                        isOfficeConfirmed &&
+                        (isOfficeConfirmed || isAllIssued) && !isUnlockedConfirmed;
+                      const isOrderLockedBySentToFloor =
+                        Boolean(ord.sentToFloor) &&
+                        !isOrderLockedByConfirm &&
+                        !isUnlockedConfirmed;
+                      const isOrderLockedForBatchEdit =
+                        (Boolean(ord.sentToFloor) || isOfficeConfirmed || isAllIssued) &&
                         !isUnlockedConfirmed;
                       const isExpandedLocked =
-                        isPlanBatchOrder || isOrderLockedByConfirm;
+                        isPlanBatchOrder || isOrderLockedForBatchEdit;
                       const isResendOrUpdateMode =
-                        isOfficeConfirmed || Boolean(ord.sentToFloor);
+                        isOfficeConfirmed || isAllIssued || Boolean(ord.sentToFloor);
+                      const stagingQuotaState = getStagingStorageQuotaForOrder(ord);
                       const isSendToFloorDisabled =
                         rows.length === 0 ||
-                        (isResendOrUpdateMode &&
-                          (isPlanBatchOrder || !isUnlockedConfirmed));
+                        stagingQuotaState.isInvalid ||
+                        (isResendOrUpdateMode && !isUnlockedConfirmed);
                       const officeConfirmedSet = new Set(
                         (ord.officeConfirmedBatches || []).map((b) => b.trim().toUpperCase())
                       );
@@ -10373,6 +13312,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                         isOfficeConfirmed,
                         isSentToFloor: Boolean(ord.sentToFloor),
                         pendingConfirmCount,
+                        isAllIssued,
                       });
                       const stagingHeaderClasses = getOrderHeaderToneClasses(stagingStatusTone);
 
@@ -10380,53 +13320,96 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                         <div
                           key={ord.orderNo}
                           data-testid={`picklist-order-card-${ord.orderNo}`}
+                          data-fully-issued={isAllIssued ? "true" : "false"}
                           data-status-tone={stagingStatusTone}
-                          className={`overflow-hidden rounded-[6px] border bg-white dark:bg-[#0d1a33] transition-colors ${stagingHeaderClasses.cardBorder}`}
+                          className={`overflow-hidden rounded-[6px] border transition-colors ${
+                            isAllIssued
+                              ? "bg-slate-100/85 dark:bg-slate-900/70 opacity-85"
+                              : "bg-white dark:bg-[#0d1a33]"
+                          } ${stagingHeaderClasses.cardBorder}`}
                         >
                           {/* Mobile Compact Status Strip per Pick List Order */}
                           <button
                             type="button"
                             onClick={toggleExpanded}
-                            className={`sm:hidden w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left border-b ${stagingHeaderClasses.theadBorder} ${stagingHeaderClasses.mobileStripBg}`}
+                            className={`sm:hidden w-full text-left border-b ${stagingHeaderClasses.theadBorder} ${stagingHeaderClasses.mobileStripBg}`}
                           >
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              {isExpanded ? (
-                                <ChevronDown size={13} className="text-slate-500 shrink-0" />
-                              ) : (
-                                <ChevronRight size={13} className="text-slate-500 shrink-0" />
-                              )}
-                              <span
-                                className={`font-mono text-[11px] font-bold truncate ${stagingHeaderClasses.orderNoText}`}
-                              >
-                                {planRow.orderNo}
-                              </span>
-                              {ord.isTemporary && (
-                                <span className="px-1 py-0.5 rounded-[3px] bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[8.5px] font-bold leading-none shrink-0">
-                                  TEMP
+                            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                {isExpanded ? (
+                                  <ChevronDown size={13} className="text-slate-500 shrink-0" />
+                                ) : (
+                                  <ChevronRight size={13} className="text-slate-500 shrink-0" />
+                                )}
+                                <span
+                                  className={`font-mono text-[11px] font-bold truncate ${stagingHeaderClasses.orderNoText}`}
+                                >
+                                  {planRow.orderNo}
                                 </span>
-                              )}
+                                <span
+                                  data-testid={`staging-order-shift-mobile-${ord.orderNo}`}
+                                  title={
+                                    planRow.whStatus
+                                      ? `WH: ${planRow.whStatus}`
+                                      : isThai
+                                      ? "WH: ว่าง (กะเช้า)"
+                                      : "WH: Blank (Day Shift)"
+                                  }
+                                  className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-[3px] text-[8.5px] font-bold leading-none shrink-0 border ${
+                                    planRow.shift.isNightShift
+                                      ? "bg-indigo-600/15 border-indigo-500/45 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                                      : "bg-amber-400/20 border-amber-500/45 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200"
+                                  }`}
+                                >
+                                  {planRow.shift.isNightShift ? (
+                                    <Moon size={8} />
+                                  ) : (
+                                    <Sun size={8} />
+                                  )}
+                                  <span>
+                                    {isThai ? planRow.shift.labelTh : planRow.shift.labelEn}
+                                  </span>
+                                </span>
+                                {ord.isTemporary && (
+                                  <span className="px-1 py-0.5 rounded-[3px] bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[8.5px] font-bold leading-none shrink-0">
+                                    TEMP
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0 tabular-nums text-[10px] font-semibold">
+                                <span className="text-slate-700 dark:text-slate-200">
+                                  {planRow.qty} {isThai ? "ม้วน" : "c"}
+                                </span>
+                                <span className="text-slate-500 dark:text-slate-400">
+                                  {(planRow.weightKg / 1000).toFixed(1)}T
+                                </span>
+                                {isAllIssued ? (
+                                  <span
+                                    data-testid={`staging-fully-issued-mobile-badge-${ord.orderNo}`}
+                                    className="px-1.5 py-0.5 rounded-[3px] bg-slate-600 text-white text-[9px] font-bold leading-none"
+                                  >
+                                    {isThai ? "จ่ายครบแล้ว" : "Issued"}
+                                  </span>
+                                ) : isOfficeConfirmed ? (
+                                  <span className="px-1.5 py-0.5 rounded-[3px] bg-emerald-600 text-white text-[9px] font-bold leading-none">
+                                    {isThai ? `ยืนยัน ${confirmedCount}` : `OK ${confirmedCount}`}
+                                  </span>
+                                ) : pendingConfirmCount > 0 ? (
+                                  <span className="px-1.5 py-0.5 rounded-[3px] bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[9px] font-bold leading-none">
+                                    {isThai ? `รอ ${pendingConfirmCount}` : `Pend ${pendingConfirmCount}`}
+                                  </span>
+                                ) : ord.sentToFloor ? (
+                                  <span className="px-1.5 py-0.5 rounded-[3px] bg-sky-500/20 text-sky-700 dark:text-sky-300 text-[9px] font-bold leading-none">
+                                    {isThai ? `ส่ง ${sentBatchCount}` : `Sent ${sentBatchCount}`}
+                                  </span>
+                                ) : null}
+                              </div>
                             </div>
-                            <div className="flex items-center gap-1.5 shrink-0 tabular-nums text-[10px] font-semibold">
-                              <span className="text-slate-700 dark:text-slate-200">
-                                {planRow.qty} {isThai ? "ม้วน" : "c"}
-                              </span>
-                              <span className="text-slate-500 dark:text-slate-400">
-                                {(planRow.weightKg / 1000).toFixed(1)}T
-                              </span>
-                              {isOfficeConfirmed ? (
-                                <span className="px-1.5 py-0.5 rounded-[3px] bg-emerald-600 text-white text-[9px] font-bold leading-none">
-                                  {isThai ? `ยืนยัน ${confirmedCount}` : `OK ${confirmedCount}`}
-                                </span>
-                              ) : pendingConfirmCount > 0 ? (
-                                <span className="px-1.5 py-0.5 rounded-[3px] bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[9px] font-bold leading-none">
-                                  {isThai ? `รอ ${pendingConfirmCount}` : `Pend ${pendingConfirmCount}`}
-                                </span>
-                              ) : ord.sentToFloor ? (
-                                <span className="px-1.5 py-0.5 rounded-[3px] bg-sky-500/20 text-sky-700 dark:text-sky-300 text-[9px] font-bold leading-none">
-                                  {isThai ? `ส่ง ${sentBatchCount}` : `Sent ${sentBatchCount}`}
-                                </span>
-                              ) : null}
-                            </div>
+                            {planRow.remark && (
+                              <div className="px-2.5 pb-1.5 text-[10px] font-bold text-red-600 dark:text-red-400 leading-snug break-words">
+                                {isThai ? "หมายเหตุ:" : "Note:"} {planRow.remark}
+                              </div>
+                            )}
                           </button>
 
                           {/* Per-Order 13-Column Table with Header Row on EVERY Order */}
@@ -10484,7 +13467,11 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                 <tr
                                   onClick={toggleExpanded}
                                   className={`cursor-pointer transition-colors ${
-                                    isExpanded
+                                    isAllIssued
+                                      ? isExpanded
+                                        ? "bg-slate-200/80 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300"
+                                        : "bg-slate-100/80 hover:bg-slate-200/70 dark:bg-slate-900/65 dark:hover:bg-slate-800/75 text-slate-500 dark:text-slate-400"
+                                      : isExpanded
                                       ? "bg-blue-50/75 dark:bg-[#13284a]"
                                       : "bg-white hover:bg-[#f5faff] dark:bg-[#0d1a33] dark:hover:bg-[#152544]"
                                   }`}
@@ -10513,11 +13500,37 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                         )}
                                       </button>
                                       <div>
-                                        <div className="flex items-center gap-1">
+                                        <div className="flex items-center gap-1 flex-wrap">
                                           <span
                                             className={`font-mono font-bold ${stagingHeaderClasses.orderNoText}`}
                                           >
                                             {planRow.orderNo}
+                                          </span>
+                                          <span
+                                            data-testid={`staging-order-shift-${ord.orderNo}`}
+                                            title={
+                                              planRow.whStatus
+                                                ? `WH: ${planRow.whStatus}`
+                                                : isThai
+                                                ? "WH: ว่าง (กะเช้า)"
+                                                : "WH: Blank (Day Shift)"
+                                            }
+                                            className={`inline-flex items-center gap-0.5 rounded-[3px] border px-1.5 py-0.5 text-[9px] font-bold leading-none ${
+                                              planRow.shift.isNightShift
+                                                ? "bg-indigo-600/15 border-indigo-500/45 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                                                : "bg-amber-400/20 border-amber-500/45 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200"
+                                            }`}
+                                          >
+                                            {planRow.shift.isNightShift ? (
+                                              <Moon size={8.5} />
+                                            ) : (
+                                              <Sun size={8.5} />
+                                            )}
+                                            <span>
+                                              {isThai
+                                                ? planRow.shift.labelTh
+                                                : planRow.shift.labelEn}
+                                            </span>
                                           </span>
                                           {ord.isTemporary && (
                                             <span className="inline-flex items-center gap-0.5 rounded-[3px] border border-amber-400/50 bg-amber-500/15 px-1 py-0.5 text-[9px] font-bold leading-none text-amber-700 dark:text-amber-300">
@@ -10526,12 +13539,25 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                             </span>
                                           )}
                                         </div>
-                                        {(ord.sentToFloor ||
+                                        {(isAllIssued ||
+                                          ord.sentToFloor ||
                                           pendingConfirmCount > 0 ||
+                                          isPlanOrderWaitingFloorSubmit ||
                                           isOfficeConfirmed ||
                                           ord.matchedOrderNo) && (
                                           <div className="mt-0.5 flex flex-wrap items-center gap-1">
-                                            {isOfficeConfirmed ? (
+                                            {isAllIssued ? (
+                                              <span
+                                                data-testid={`staging-fully-issued-badge-${ord.orderNo}`}
+                                                className="inline-flex items-center gap-0.5 rounded-[3px] bg-slate-600 px-1.5 py-0.5 text-[9px] font-bold leading-none text-white"
+                                              >
+                                                <CheckCircle2 size={9} />
+                                                <span>
+                                                  {isThai ? "จ่ายครบแล้ว" : "Fully Issued"}
+                                                </span>
+                                                {isOrderLockedByConfirm && <Lock size={8} />}
+                                              </span>
+                                            ) : isOfficeConfirmed ? (
                                               <span
                                                 title={
                                                   ord.officeConfirmedAt
@@ -10543,9 +13569,12 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                                 className="inline-flex items-center gap-0.5 rounded-[3px] bg-emerald-600 px-1.5 py-0.5 text-[9px] font-bold leading-none text-white"
                                               >
                                                 <ShieldCheck size={9} />
-                                                {isThai
-                                                  ? `Office ยืนยันแล้ว (${confirmedCount})`
-                                                  : `Confirmed (${confirmedCount})`}
+                                                <span>
+                                                  {isThai
+                                                    ? `Office ยืนยันแล้ว (${confirmedCount})`
+                                                    : `Confirmed (${confirmedCount})`}
+                                                </span>
+                                                {isOrderLockedByConfirm && <Lock size={8} />}
                                               </span>
                                             ) : (
                                               <>
@@ -10557,7 +13586,24 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                                       : `Sent (${sentBatchCount})`}
                                                   </span>
                                                 )}
-                                                {pendingConfirmCount > 0 && (
+                                                {isPlanOrderWaitingFloorSubmit ? (
+                                                  <span
+                                                    data-testid={`plan-wait-floor-badge-${ord.orderNo}`}
+                                                    title={
+                                                      isThai
+                                                        ? 'ใบสั่งระบุ Batch ต้องให้หน้างานกด "ยืนยันส่งกลับ Office" ก่อน จึงจะยืนยัน Batch กลับหน้างานได้'
+                                                        : 'Plan-specified Batch order must be submitted by Shop Floor to Office first'
+                                                    }
+                                                    className="inline-flex items-center gap-0.5 rounded-[3px] bg-amber-500/20 border border-amber-500/40 px-1.5 py-0.5 text-[9px] font-bold leading-none text-amber-800 dark:text-amber-200"
+                                                  >
+                                                    <Clock size={8} />
+                                                    <span>
+                                                      {isThai
+                                                        ? "รอหน้างานยืนยันส่งกลับ Office ก่อน"
+                                                        : "Awaiting Floor Submit to Office"}
+                                                    </span>
+                                                  </span>
+                                                ) : pendingConfirmCount > 0 ? (
                                                   <span
                                                     title={
                                                       isThai
@@ -10570,7 +13616,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                                       ? `รอยืนยัน (${pendingConfirmCount})`
                                                       : `Pending (${pendingConfirmCount})`}
                                                   </span>
-                                                )}
+                                                ) : null}
                                               </>
                                             )}
                                             {ord.matchedOrderNo && (
@@ -10673,7 +13719,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                     onClick={(e) => e.stopPropagation()}
                                   >
                                     <div className="inline-flex items-center justify-center gap-1">
-                                      {pendingConfirmCount > 0 && !isOfficeConfirmed && (
+                                      {isFloorSubmittedBack && !isOfficeConfirmed ? (
                                         <button
                                           type="button"
                                           data-testid={`office-confirm-btn-${ord.orderNo}`}
@@ -10692,7 +13738,24 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                               : `Confirm (${pendingConfirmCount})`}
                                           </span>
                                         </button>
-                                      )}
+                                      ) : isPlanOrderWaitingFloorSubmit ? (
+                                        <button
+                                          type="button"
+                                          disabled
+                                          data-testid={`office-confirm-locked-btn-${ord.orderNo}`}
+                                          title={
+                                            isThai
+                                              ? 'รอหน้างานกด "ยืนยันส่งกลับ Office" ในหน้าจ่ายออกก่อน'
+                                              : 'Waiting for Shop Floor to confirm back to Office first'
+                                          }
+                                          className="h-[23px] px-2 rounded-[4px] bg-slate-200 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-400 dark:text-slate-500 !text-[10px] font-bold leading-none inline-flex items-center gap-1 cursor-not-allowed whitespace-nowrap"
+                                        >
+                                          <Lock size={10} />
+                                          <span>
+                                            {isThai ? "ยืนยันกลับหน้างาน" : "Confirm"}
+                                          </span>
+                                        </button>
+                                      ) : null}
                                       <button
                                         type="button"
                                         onClick={toggleExpanded}
@@ -10709,27 +13772,74 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                       >
                                         <span>Batch ({rows.length})</span>
                                       </button>
+                                      {isOrderLockedByConfirm ? (
+                                        <button
+                                          type="button"
+                                          data-testid={`row-unlock-edit-btn-${ord.orderNo}`}
+                                          onClick={() =>
+                                            void handleRequestUnlockConfirmedOrder(ord)
+                                          }
+                                          aria-label={
+                                            isThai
+                                              ? `ปลดล็อกแก้ไขใบสั่งผลิต ${ord.orderNo}`
+                                              : `Unlock edit order ${ord.orderNo}`
+                                          }
+                                          title={
+                                            isThai
+                                              ? "ยืนยันปลดล็อกเพื่อกลับมาเลือกหรือแก้ไข Batch ของใบสั่งนี้"
+                                              : "Confirm unlock to edit Batches or details"
+                                          }
+                                          className="h-[23px] px-2 rounded-[4px] !text-[10px] font-bold leading-none border border-amber-500/60 bg-amber-500/15 hover:bg-amber-500/25 text-amber-900 dark:text-amber-200 inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
+                                        >
+                                          <Pencil size={10} />
+                                          <span>
+                                            {isThai ? "แก้ไข (ปลดล็อก)" : "Unlock Edit"}
+                                          </span>
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          data-testid={`row-edit-order-btn-${ord.orderNo}`}
+                                          onClick={() => handleOpenEditOrder(ord, plannedCoilQty)}
+                                          aria-label={
+                                            isThai
+                                              ? `แก้ไขใบสั่งผลิต ${ord.orderNo}`
+                                              : `Edit order ${ord.orderNo}`
+                                          }
+                                          title={
+                                            isThai
+                                              ? "แก้ไขรายละเอียดใบสั่งผลิตและรายการ Batch"
+                                              : "Edit order details and Batches"
+                                          }
+                                          className="h-[23px] px-1.5 rounded-[4px] !text-[10px] font-semibold leading-none border border-slate-300 dark:border-[#2c466e] bg-white hover:bg-slate-100 dark:bg-[#13223e] dark:hover:bg-[#1a2f55] text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
+                                        >
+                                          <Pencil size={10} />
+                                          <span>{isThai ? "แก้ไข" : "Edit"}</span>
+                                        </button>
+                                      )}
                                       <button
                                         type="button"
-                                        onClick={() => handleOpenEditOrder(ord, plannedCoilQty)}
-                                        aria-label={
-                                          isThai
-                                            ? `แก้ไขใบสั่งผลิต ${ord.orderNo}`
-                                            : `Edit order ${ord.orderNo}`
-                                        }
-                                        title={
-                                          isThai
-                                            ? "แก้ไขรายละเอียดใบสั่งผลิต"
-                                            : "Edit order details"
-                                        }
-                                        className="h-[23px] px-1.5 rounded-[4px] !text-[10px] font-semibold leading-none border border-slate-300 dark:border-[#2c466e] bg-white hover:bg-slate-100 dark:bg-[#13223e] dark:hover:bg-[#1a2f55] text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
-                                      >
-                                        <Pencil size={10} />
-                                        <span>{isThai ? "แก้ไข" : "Edit"}</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
+                                        onClick={async () => {
+                                          if (isAllIssued) {
+                                            const res = await Swal.fire({
+                                              title: isThai
+                                                ? `ใบสั่ง ${ord.orderNo} จ่ายครบแล้ว`
+                                                : `Order ${ord.orderNo} Already Fully Issued`,
+                                              text: isThai
+                                                ? "ใบสั่งผลิตนี้สแกนจ่ายออกครบทุกม้วนแล้ว เพื่อป้องกันการสแกนซ้ำ ต้องการเปิดสแกนบาร์โค้ดอีกครั้งใช่หรือไม่?"
+                                                : "This order has already been fully issued. Confirm to open scanner again?",
+                                              icon: "warning",
+                                              showCancelButton: true,
+                                              confirmButtonText: isThai
+                                                ? "ยืนยันเปิดสแกน"
+                                                : "Confirm Open Scanner",
+                                              cancelButtonText: isThai ? "ยกเลิก" : "Cancel",
+                                              confirmButtonColor: "#d97706",
+                                              cancelButtonColor: "#64748b",
+                                              reverseButtons: true,
+                                            });
+                                            if (!res.isConfirmed) return;
+                                          }
                                           setSelectedOrderNo(ord.orderNo);
                                           setOutboundBarcodeInput("");
                                           setOutboundScanStatus({
@@ -10746,8 +13856,20 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                             ? `สแกนบาร์โค้ด Order ${ord.orderNo}`
                                             : `Scan barcode for ${ord.orderNo}`
                                         }
-                                        title={isThai ? "สแกนบาร์โค้ด" : "Scan"}
-                                        className="inline-flex h-[23px] w-[23px] items-center justify-center rounded-[4px] bg-blue-600 hover:bg-blue-500 text-white cursor-pointer transition-colors"
+                                        title={
+                                          isAllIssued
+                                            ? isThai
+                                              ? "ใบสั่งนี้จ่ายครบแล้ว (ต้องยืนยันก่อนเปิดสแกนซ้ำ)"
+                                              : "Fully issued (confirmation required to re-scan)"
+                                            : isThai
+                                            ? "สแกนบาร์โค้ด"
+                                            : "Scan"
+                                        }
+                                        className={`inline-flex h-[23px] w-[23px] items-center justify-center rounded-[4px] cursor-pointer transition-colors ${
+                                          isAllIssued
+                                            ? "bg-slate-400 hover:bg-slate-500 text-white"
+                                            : "bg-blue-600 hover:bg-blue-500 text-white"
+                                        }`}
                                       >
                                         <ScanLine size={11} />
                                       </button>
@@ -10770,6 +13892,17 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                               </tbody>
                             </table>
                           </div>
+                          {planRow.remark && (
+                            <div
+                              data-testid={`staging-order-remark-${ord.orderNo}`}
+                              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 border-t border-red-200/70 dark:border-red-900/45 bg-red-50/45 dark:bg-red-950/20 text-[11px] font-bold text-red-600 dark:text-red-400"
+                            >
+                              <AlertTriangle size={11} className="shrink-0" />
+                              <span>
+                                {isThai ? "หมายเหตุ:" : "Remark:"} {planRow.remark}
+                              </span>
+                            </div>
+                          )}
 
                           {/* Expandable Per-Order Batch Selection Sub-Panel */}
                           {isExpanded && (
@@ -10795,14 +13928,16 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                           : `Usable Stock Batches — ${ord.orderNo} (${rows.length} Batches)`}
                                       </span>
                                     )}
-                                    {!allPlanLocked && selectedToDelete.length === 0 && (
-                                      <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                                        {isThai
-                                          ? "· ติ๊ก Checkbox ที่ไม่ต้องการ แล้วกดปุ่ม ลบ Batch ที่เลือก ก่อนส่งให้หน้างาน"
-                                          : "· Check unwanted rows, delete them, then send remaining Batches to Shop Floor"}
-                                      </span>
-                                    )}
-                                    {selectedToDelete.length > 0 && (
+                                    {!allPlanLocked &&
+                                      !isExpandedLocked &&
+                                      selectedToDelete.length === 0 && (
+                                        <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                                          {isThai
+                                            ? "· ติ๊ก Checkbox ที่ไม่ต้องการ แล้วกดปุ่ม ลบ Batch ที่เลือก ก่อนส่งให้หน้างาน"
+                                            : "· Check unwanted rows, delete them, then send remaining Batches to Shop Floor"}
+                                        </span>
+                                      )}
+                                    {!isExpandedLocked && selectedToDelete.length > 0 && (
                                       <span className="px-2 py-0.5 rounded-[3px] text-[10.5px] font-bold bg-rose-500/15 text-rose-600 dark:text-rose-300">
                                         {isThai
                                           ? `ติ๊กเตรียมลบ ${selectedToDelete.length} Batch`
@@ -10846,48 +13981,64 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                         : `Floor Picked (${floorPickedRowsCount})`}
                                     </span>
                                   </button>
-                                  {isPlanBatchOrder ? null : isOrderLockedByConfirm ||
-                                    (Boolean(ord.sentToFloor) && !isUnlockedConfirmed) ? (
+                                  {isPlanOrderWaitingFloorSubmit && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] bg-amber-500/15 border border-amber-500/35 text-amber-800 dark:text-amber-200 text-[10.5px] font-semibold">
+                                      <Clock size={10} />
+                                      <span>
+                                        {isThai
+                                          ? "รอหน้างานยืนยันส่งกลับ Office ก่อน"
+                                          : "Waiting for Floor Submit to Office"}
+                                      </span>
+                                    </span>
+                                  )}
+                                  {isOrderLockedForBatchEdit ? (
                                     <>
-                                      {isOrderLockedByConfirm && (
-                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] bg-emerald-500/12 border border-emerald-500/30 text-emerald-800 dark:text-emerald-200 text-[10.5px] font-semibold">
+                                      <span
+                                        data-testid={`staging-locked-badge-${ord.orderNo}`}
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[3px] text-[10.5px] font-semibold border ${
+                                          isOrderLockedByConfirm
+                                            ? "bg-emerald-500/12 border-emerald-500/30 text-emerald-800 dark:text-emerald-200"
+                                            : "bg-sky-500/12 border-sky-500/30 text-sky-800 dark:text-sky-200"
+                                        }`}
+                                      >
+                                        {isOrderLockedByConfirm ? (
                                           <ShieldCheck size={10} />
-                                          <span>
-                                            {isThai
+                                        ) : (
+                                          <Lock size={10} />
+                                        )}
+                                        <span>
+                                          {isOrderLockedByConfirm
+                                            ? isThai
                                               ? 'ยืนยันส่งให้จ่ายออกแล้ว (ล็อก) — กด "แก้ไข" เพื่อปลดล็อก'
-                                              : 'Confirmed for Issue (Locked) — Click "Edit" to unlock'}
-                                          </span>
+                                              : 'Confirmed for Issue (Locked) — Click "Edit" to unlock'
+                                            : isThai
+                                            ? 'ส่งให้หน้างานแล้ว (ล็อกเลือก/ลบ Batch) — กด "แก้ไข" เพื่อปลดล็อก'
+                                            : 'Sent to Floor (Locked) — Click "Edit" to unlock'}
                                         </span>
-                                      )}
+                                      </span>
                                       <button
                                         type="button"
                                         data-testid={`staging-unlock-btn-${ord.orderNo}`}
                                         onClick={() => {
-                                          setUnlockedConfirmedOrdersMap((prev) => ({
-                                            ...prev,
-                                            [ordKey]: true,
-                                          }));
-                                          if (isOrderLockedByConfirm) {
-                                            setFloorOrderLocked(ordKey, false);
-                                          }
-                                          showToast(
-                                            isThai
-                                              ? `ปลดล็อกแก้ไข Batch สำหรับ Order ${ord.orderNo} แล้ว สามารถเลือกเปลี่ยนหรือส่ง Batch ใหม่ให้หน้างานได้`
-                                              : `Unlocked batch editing for Order ${ord.orderNo}`,
-                                            "info"
-                                          );
+                                          void handleRequestUnlockConfirmedOrder(ord);
                                         }}
                                         className="h-[24px] px-2.5 rounded-[4px] border border-amber-500/60 bg-amber-500/15 hover:bg-amber-500/25 text-amber-900 dark:text-amber-200 !text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                                       >
                                         <Pencil size={10} />
-                                        <span>{isThai ? "แก้ไข" : "Edit"}</span>
+                                        <span>
+                                          {isThai ? "แก้ไข (ปลดล็อก)" : "Unlock Edit"}
+                                        </span>
                                       </button>
                                     </>
-                                  ) : isOfficeConfirmed || Boolean(ord.sentToFloor) ? (
+                                  ) : isOfficeConfirmed || isAllIssued || Boolean(ord.sentToFloor) ? (
                                     <button
                                       type="button"
                                       data-testid={`staging-relock-btn-${ord.orderNo}`}
                                       onClick={() => {
+                                        setPendingDeleteBatchesByOrder((prev) => ({
+                                          ...prev,
+                                          [ordKey]: [],
+                                        }));
                                         setUnlockedConfirmedOrdersMap((prev) => {
                                           const next = { ...prev };
                                           delete next[ordKey];
@@ -10900,9 +14051,9 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                       <span>{isThai ? "ล็อกกลับ" : "Re-lock"}</span>
                                     </button>
                                   ) : null}
-                                  {!isPlanBatchOrder && (
+                                  {!isPlanBatchOrder && !isExpandedLocked && (
                                     <>
-                                      {selectedToDelete.length > 0 && !isExpandedLocked && (
+                                      {selectedToDelete.length > 0 && (
                                         <button
                                           type="button"
                                           onClick={() =>
@@ -10918,7 +14069,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                       )}
                                       <button
                                         type="button"
-                                        disabled={isExpandedLocked || selectedToDelete.length === 0}
+                                        data-testid={`staging-delete-batches-btn-${ord.orderNo}`}
+                                        disabled={selectedToDelete.length === 0}
                                         onClick={() =>
                                           handleConfirmExcludeSelectedBatches(
                                             ord,
@@ -10926,7 +14078,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                           )
                                         }
                                         className={`h-[24px] px-2.5 rounded-[4px] !text-[10.5px] font-bold inline-flex items-center gap-1 transition-colors whitespace-nowrap ${
-                                          !isExpandedLocked && selectedToDelete.length > 0
+                                          selectedToDelete.length > 0
                                             ? "bg-rose-600 hover:bg-rose-500 text-white shadow-xs cursor-pointer"
                                             : "bg-slate-200 dark:bg-slate-800 text-slate-400 cursor-not-allowed"
                                         }`}
@@ -10940,14 +14092,13 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                       </button>
                                     </>
                                   )}
-                                  {!isPlanBatchOrder && excludedCount > 0 && (
+                                  {!isPlanBatchOrder && !isExpandedLocked && excludedCount > 0 && (
                                     <button
                                       type="button"
-                                      disabled={isExpandedLocked}
                                       onClick={() =>
                                         handleRestoreExcludedBatchesForOrder(ord)
                                       }
-                                      className="h-[24px] px-2 rounded-[4px] bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-700 dark:text-amber-300 !text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                                      className="h-[24px] px-2 rounded-[4px] bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-700 dark:text-amber-300 !text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer"
                                     >
                                       <RotateCcw size={10} />
                                       <span>
@@ -10986,6 +14137,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                   batches: string[],
                                   checked: boolean
                                 ) => {
+                                  if (isExpandedLocked) return;
                                   const batchSet = new Set(batches);
                                   setPendingDeleteBatchesByOrder((prev) => {
                                     const current = prev[ordKey] || [];
@@ -11086,10 +14238,14 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                                 ? isThai
                                                   ? 'ระบุ Batch ในใบสั่งผลิตแล้ว — แก้ไขได้ที่ปุ่ม "แก้ไข" ของใบสั่งผลิต'
                                                   : 'Plan Batch specified — edit via order "Edit" button'
-                                                : isConfirmedByOffice
+                                                : isOrderLockedByConfirm
                                                 ? isThai
                                                   ? 'ยืนยันส่งให้จ่ายออกแล้ว (ล็อก) — กดปุ่ม "แก้ไข" เพื่อปลดล็อก'
                                                   : 'Confirmed for Issue (Locked) — click "Edit" to unlock'
+                                                : isOrderLockedBySentToFloor
+                                                ? isThai
+                                                  ? 'ส่งให้หน้างานแล้ว (ล็อก) — กดปุ่ม "แก้ไข" เพื่อปลดล็อก'
+                                                  : 'Sent to Floor (Locked) — click "Edit" to unlock'
                                                 : isThai
                                                 ? 'ล็อกไว้จนกว่าจะกดปุ่ม "แก้ไข" เพื่อปลดล็อก'
                                                 : 'Locked until "Edit" is clicked'
@@ -11228,131 +14384,309 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                 };
 
                                 return (
-                                  <div className="max-h-72 overflow-auto bg-white dark:bg-[#0d1a33]">
-                                    <table
-                                      data-testid={`staging-batch-table-${ord.orderNo}`}
-                                      data-storage-mode={stagingLayout.mode}
-                                      className={`${
-                                        hasStagingRightCol
-                                          ? "!w-full min-w-[1160px]"
-                                          : "!w-full sm:!w-1/2 min-w-[580px] sm:!border-r sm:border-[#d9e0e5] dark:sm:border-[#1e3a5f]"
-                                      } table-fixed border-collapse text-[11px]`}
-                                    >
-                                      <colgroup>
-                                        <col className="w-[36px]" />
-                                        <col className="w-[164px]" />
-                                        <col className="w-[84px]" />
-                                        <col className="w-[74px]" />
-                                        <col />
-                                        {hasStagingRightCol && (
-                                          <>
-                                            <col className="w-[36px]" />
-                                            <col className="w-[164px]" />
-                                            <col className="w-[84px]" />
-                                            <col className="w-[74px]" />
-                                            <col />
-                                          </>
-                                        )}
-                                      </colgroup>
-                                      <thead>
-                                        {stagingLayout.leftColumn && (
-                                          <tr className="h-[28px]">
-                                            <th
-                                              colSpan={5}
-                                              data-testid={`staging-storage-header-${ord.orderNo}-left`}
-                                              className={`sticky top-0 z-20 px-2.5 py-1 text-left text-[11px] font-bold bg-[#f8fafc] dark:bg-[#0f1f3a] border-b-2 ${
-                                                stagingLayout.leftColumn.storage === "E"
-                                                  ? "text-sky-800 dark:text-sky-300 border-b-sky-500/80"
-                                                  : "text-amber-800 dark:text-amber-300 border-b-amber-500/80"
-                                              }`}
-                                            >
-                                              {stagingLayout.leftColumn.label}
-                                            </th>
-                                            {stagingLayout.rightColumn && (
+                                  <div>
+                                    {stagingQuotaState.isInvalid && (
+                                      <div
+                                        data-testid={`staging-storage-quota-error-${ord.orderNo}`}
+                                        className="px-3 py-1.5 bg-rose-50 dark:bg-rose-950/45 border-b border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-[11px] font-bold flex items-center gap-1.5"
+                                      >
+                                        <AlertTriangle size={12} className="shrink-0" />
+                                        <span>
+                                          {isThai
+                                            ? stagingQuotaState.errorMessageTh
+                                            : stagingQuotaState.errorMessageEn}
+                                        </span>
+                                      </div>
+                                    )}
+                                    <div className="max-h-72 overflow-auto bg-white dark:bg-[#0d1a33]">
+                                      <table
+                                        data-testid={`staging-batch-table-${ord.orderNo}`}
+                                        data-storage-mode={stagingLayout.mode}
+                                        className={`${
+                                          hasStagingRightCol
+                                            ? "!w-full min-w-[1160px]"
+                                            : "!w-full sm:!w-1/2 min-w-[580px] sm:!border-r sm:border-[#d9e0e5] dark:sm:border-[#1e3a5f]"
+                                        } table-fixed border-collapse text-[11px]`}
+                                      >
+                                        <colgroup>
+                                          <col className="w-[36px]" />
+                                          <col className="w-[164px]" />
+                                          <col className="w-[84px]" />
+                                          <col className="w-[74px]" />
+                                          <col />
+                                          {hasStagingRightCol && (
+                                            <>
+                                              <col className="w-[36px]" />
+                                              <col className="w-[164px]" />
+                                              <col className="w-[84px]" />
+                                              <col className="w-[74px]" />
+                                              <col />
+                                            </>
+                                          )}
+                                        </colgroup>
+                                        <thead>
+                                          {stagingLayout.leftColumn && (
+                                            <tr className="h-[34px]">
                                               <th
                                                 colSpan={5}
-                                                data-testid={`staging-storage-header-${ord.orderNo}-right`}
-                                                className={`sticky top-0 z-20 px-2.5 py-1 text-left text-[11px] font-bold bg-[#f8fafc] dark:bg-[#0f1f3a] border-l-[3px] border-solid border-l-slate-400 dark:border-l-slate-500 border-b-2 ${
-                                                  stagingLayout.rightColumn.storage === "E"
+                                                data-testid={`staging-storage-header-${ord.orderNo}-left`}
+                                                className={`sticky top-0 z-20 px-2.5 py-1 text-left text-[11px] font-bold bg-[#f8fafc] dark:bg-[#0f1f3a] border-b-2 ${
+                                                  stagingLayout.leftColumn.storage === "E"
                                                     ? "text-sky-800 dark:text-sky-300 border-b-sky-500/80"
                                                     : "text-amber-800 dark:text-amber-300 border-b-amber-500/80"
                                                 }`}
                                               >
-                                                {stagingLayout.rightColumn.label}
+                                                {(() => {
+                                                  const stg = stagingLayout.leftColumn.storage;
+                                                  const isBoth = stagingLayout.mode === "both";
+                                                  const isSingleEditable = Boolean(
+                                                    singleStorageQuotaEditMap[ordKey]
+                                                  );
+                                                  const displayVal =
+                                                    stg === "E"
+                                                      ? stagingQuotaState.eDisplayValue
+                                                      : stagingQuotaState.hDisplayValue;
+                                                  const numericQuota =
+                                                    stg === "E"
+                                                      ? stagingQuotaState.eQuota
+                                                      : stagingQuotaState.hQuota;
+                                                  const showInput =
+                                                    (isBoth || isSingleEditable) && !isExpandedLocked;
+
+                                                  return (
+                                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                                      <div className="inline-flex items-center gap-1 flex-wrap">
+                                                        <span>{`Storage ${stg}`}</span>
+                                                        {showInput ? (
+                                                          <span className="inline-flex items-center gap-1 font-semibold">
+                                                            <span>
+                                                              {isThai
+                                                                ? "(จำนวนม้วนที่เบิก"
+                                                                : "(Pick Qty"}
+                                                            </span>
+                                                            <input
+                                                              type="number"
+                                                              step={1}
+                                                              min={0}
+                                                              max={plannedCoilQty}
+                                                              data-testid={`staging-storage-quota-${stg}-${ord.orderNo}`}
+                                                              value={displayVal}
+                                                              onClick={(e) => e.stopPropagation()}
+                                                              onChange={(e) => {
+                                                                const val = e.target.value;
+                                                                setStorageQuotaDraftByOrder(
+                                                                  (prev) => ({
+                                                                    ...prev,
+                                                                    [ordKey]: {
+                                                                      ...prev[ordKey],
+                                                                      [stg === "E" ? "e" : "h"]:
+                                                                        val,
+                                                                    },
+                                                                  })
+                                                                );
+                                                              }}
+                                                              className={`w-[52px] h-[22px] px-1.5 rounded-[3px] border text-center font-mono text-[11px] font-bold tabular-nums focus:outline-none focus:ring-1 ${
+                                                                stagingQuotaState.isInvalid
+                                                                  ? "border-rose-500 bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-200 focus:ring-rose-500"
+                                                                  : "border-slate-300 dark:border-slate-600 bg-white dark:bg-[#0d1a33] text-slate-800 dark:text-slate-100 focus:ring-sky-500"
+                                                              }`}
+                                                            />
+                                                            <span>)</span>
+                                                          </span>
+                                                        ) : (
+                                                          <span className="inline-flex items-center gap-1">
+                                                            <span>
+                                                              {isThai
+                                                                ? `(จำนวนม้วนที่เบิก ${numericQuota ?? plannedCoilQty})`
+                                                                : `(Pick Qty ${numericQuota ?? plannedCoilQty})`}
+                                                            </span>
+                                                            {!isBoth && !isExpandedLocked && (
+                                                              <button
+                                                                type="button"
+                                                                onClick={(e) => {
+                                                                  e.stopPropagation();
+                                                                  setSingleStorageQuotaEditMap(
+                                                                    (prev) => ({
+                                                                      ...prev,
+                                                                      [ordKey]: true,
+                                                                    })
+                                                                  );
+                                                                }}
+                                                                title={
+                                                                  isThai
+                                                                    ? "แก้ไขจำนวนม้วนที่เบิก"
+                                                                    : "Edit pick quota"
+                                                                }
+                                                                className="p-0.5 rounded hover:bg-slate-200/80 dark:hover:bg-slate-700/80 text-slate-500 dark:text-slate-400 cursor-pointer"
+                                                              >
+                                                                <Pencil size={10} />
+                                                              </button>
+                                                            )}
+                                                          </span>
+                                                        )}
+                                                      </div>
+                                                      <span className="text-[10px] font-normal opacity-75">
+                                                        {stagingLayout.mode === "single_balanced"
+                                                          ? `1–${stagingLayout.leftColumn.rows.length} / ${stagingLayout.leftColumn.totalInStorage} Batch`
+                                                          : `${stagingLayout.leftColumn.totalInStorage} Batch`}
+                                                      </span>
+                                                    </div>
+                                                  );
+                                                })()}
                                               </th>
-                                            )}
-                                          </tr>
-                                        )}
-                                        <tr className="text-[10px] font-semibold text-slate-600 dark:text-slate-300">
-                                          {/* Left column sub-headers */}
-                                          <th
-                                            className={`sticky ${
-                                              stagingLayout.leftColumn ? "top-[28px]" : "top-0"
-                                            } z-10 px-1.5 py-1.5 text-center bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f]`}
-                                          >
-                                            {!isExpandedLocked &&
-                                            leftRemovableBatches.length > 0 ? (
-                                              <input
-                                                type="checkbox"
-                                                checked={isAllLeftRemovableChecked}
-                                                onChange={(e) =>
-                                                  toggleSideBatches(
-                                                    leftRemovableBatches,
-                                                    e.target.checked
-                                                  )
-                                                }
-                                                title={
-                                                  isThai
-                                                    ? `เลือก/ยกเลิก ${stagingLayout.leftColumn?.label || "ทั้งหมด"}`
-                                                    : `Select all ${stagingLayout.leftColumn?.label || ""}`
-                                                }
-                                                className="w-3.5 h-3.5 accent-rose-600 cursor-pointer align-middle"
-                                              />
-                                            ) : (
-                                              <span
-                                                className={
-                                                  isExpandedLocked &&
-                                                  (stagingLayout.leftColumn?.rows.length || 0) > 0
-                                                    ? "text-emerald-600 dark:text-emerald-400 font-bold"
-                                                    : "text-slate-400"
-                                                }
-                                              >
-                                                {isExpandedLocked ? "✓" : "-"}
-                                              </span>
-                                            )}
-                                          </th>
-                                          <th
-                                            className={`sticky ${
-                                              stagingLayout.leftColumn ? "top-[28px]" : "top-0"
-                                            } z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap`}
-                                          >
-                                            Batch
-                                          </th>
-                                          <th
-                                            className={`sticky ${
-                                              stagingLayout.leftColumn ? "top-[28px]" : "top-0"
-                                            } z-10 px-2 py-1.5 text-right bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap`}
-                                          >
-                                            {isThai ? "น้ำหนัก" : "Weight"}
-                                          </th>
-                                          <th
-                                            className={`sticky ${
-                                              stagingLayout.leftColumn ? "top-[28px]" : "top-0"
-                                            } z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap`}
-                                          >
-                                            Layout
-                                          </th>
-                                          <th
-                                            className={`sticky ${
-                                              stagingLayout.leftColumn ? "top-[28px]" : "top-0"
-                                            } z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap`}
-                                          >
-                                            {isThai ? "(Text) สภาพสินค้า" : "Condition Text"}
-                                          </th>
-                                          {/* Right column sub-headers */}
-                                          {hasStagingRightCol && (
-                                            <>
-                                              <th className="sticky top-[28px] z-10 px-1.5 py-1.5 text-center bg-[#f1f5f9] dark:bg-[#112442] border-l-[3px] border-solid border-l-slate-400 dark:border-l-slate-500 border-b border-[#d9e0e5] dark:border-[#1e3a5f]">
+                                              {stagingLayout.rightColumn && (
+                                                <th
+                                                  colSpan={5}
+                                                  data-testid={`staging-storage-header-${ord.orderNo}-right`}
+                                                  className={`sticky top-0 z-20 px-2.5 py-1 text-left text-[11px] font-bold bg-[#f8fafc] dark:bg-[#0f1f3a] border-l-[3px] border-solid border-l-slate-400 dark:border-l-slate-500 border-b-2 ${
+                                                    stagingLayout.rightColumn.storage === "E"
+                                                      ? "text-sky-800 dark:text-sky-300 border-b-sky-500/80"
+                                                      : "text-amber-800 dark:text-amber-300 border-b-amber-500/80"
+                                                  }`}
+                                                >
+                                                  {(() => {
+                                                    const stg = stagingLayout.rightColumn.storage;
+                                                    const isBoth = stagingLayout.mode === "both";
+                                                    const displayVal =
+                                                      stg === "E"
+                                                        ? stagingQuotaState.eDisplayValue
+                                                        : stagingQuotaState.hDisplayValue;
+                                                    const numericQuota =
+                                                      stg === "E"
+                                                        ? stagingQuotaState.eQuota
+                                                        : stagingQuotaState.hQuota;
+                                                    return (
+                                                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                                                        <div className="inline-flex items-center gap-1 flex-wrap">
+                                                          <span>{`Storage ${stg}`}</span>
+                                                          {isBoth && !isExpandedLocked ? (
+                                                            <span className="inline-flex items-center gap-1 font-semibold">
+                                                              <span>
+                                                                {isThai
+                                                                  ? "(จำนวนม้วนที่เบิก"
+                                                                  : "(Pick Qty"}
+                                                              </span>
+                                                              <input
+                                                                type="number"
+                                                                step={1}
+                                                                min={0}
+                                                                max={plannedCoilQty}
+                                                                data-testid={`staging-storage-quota-${stg}-${ord.orderNo}`}
+                                                                value={displayVal}
+                                                                onClick={(e) =>
+                                                                  e.stopPropagation()
+                                                                }
+                                                                onChange={(e) => {
+                                                                  const val = e.target.value;
+                                                                  setStorageQuotaDraftByOrder(
+                                                                    (prev) => ({
+                                                                      ...prev,
+                                                                      [ordKey]: {
+                                                                        ...prev[ordKey],
+                                                                        [stg === "E" ? "e" : "h"]:
+                                                                          val,
+                                                                      },
+                                                                    })
+                                                                  );
+                                                                }}
+                                                                className={`w-[52px] h-[22px] px-1.5 rounded-[3px] border text-center font-mono text-[11px] font-bold tabular-nums focus:outline-none focus:ring-1 ${
+                                                                  stagingQuotaState.isInvalid
+                                                                    ? "border-rose-500 bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-200 focus:ring-rose-500"
+                                                                    : "border-slate-300 dark:border-slate-600 bg-white dark:bg-[#0d1a33] text-slate-800 dark:text-slate-100 focus:ring-amber-500"
+                                                                }`}
+                                                              />
+                                                              <span>)</span>
+                                                            </span>
+                                                          ) : isBoth ? (
+                                                            <span>
+                                                              {isThai
+                                                                ? `(จำนวนม้วนที่เบิก ${numericQuota ?? 0})`
+                                                                : `(Pick Qty ${numericQuota ?? 0})`}
+                                                            </span>
+                                                          ) : null}
+                                                        </div>
+                                                        <span className="text-[10px] font-normal opacity-75">
+                                                          {stagingLayout.mode === "single_balanced"
+                                                            ? `${(stagingLayout.leftColumn?.rows.length || 0) + 1}–${stagingLayout.rightColumn.totalInStorage} / ${stagingLayout.rightColumn.totalInStorage} Batch`
+                                                            : `${stagingLayout.rightColumn.totalInStorage} Batch`}
+                                                        </span>
+                                                      </div>
+                                                    );
+                                                  })()}
+                                                </th>
+                                              )}
+                                            </tr>
+                                          )}
+                                          <tr className="text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                                            {/* Left column sub-headers */}
+                                            <th
+                                              className={`sticky ${
+                                                stagingLayout.leftColumn ? "top-[34px]" : "top-0"
+                                              } z-10 px-1.5 py-1.5 text-center bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f]`}
+                                            >
+                                              {!isExpandedLocked &&
+                                              leftRemovableBatches.length > 0 ? (
+                                                <input
+                                                  type="checkbox"
+                                                  checked={isAllLeftRemovableChecked}
+                                                  onChange={(e) =>
+                                                    toggleSideBatches(
+                                                      leftRemovableBatches,
+                                                      e.target.checked
+                                                    )
+                                                  }
+                                                  title={
+                                                    isThai
+                                                      ? `เลือก/ยกเลิก ${stagingLayout.leftColumn?.label || "ทั้งหมด"}`
+                                                      : `Select all ${stagingLayout.leftColumn?.label || ""}`
+                                                  }
+                                                  className="w-3.5 h-3.5 accent-rose-600 cursor-pointer align-middle"
+                                                />
+                                              ) : (
+                                                <span
+                                                  className={
+                                                    isExpandedLocked &&
+                                                    (stagingLayout.leftColumn?.rows.length || 0) > 0
+                                                      ? "text-emerald-600 dark:text-emerald-400 font-bold"
+                                                      : "text-slate-400"
+                                                  }
+                                                >
+                                                  {isExpandedLocked ? "✓" : "-"}
+                                                </span>
+                                              )}
+                                            </th>
+                                            <th
+                                              className={`sticky ${
+                                                stagingLayout.leftColumn ? "top-[34px]" : "top-0"
+                                              } z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap`}
+                                            >
+                                              Batch
+                                            </th>
+                                            <th
+                                              className={`sticky ${
+                                                stagingLayout.leftColumn ? "top-[34px]" : "top-0"
+                                              } z-10 px-2 py-1.5 text-right bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap`}
+                                            >
+                                              {isThai ? "น้ำหนัก" : "Weight"}
+                                            </th>
+                                            <th
+                                              className={`sticky ${
+                                                stagingLayout.leftColumn ? "top-[34px]" : "top-0"
+                                              } z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap`}
+                                            >
+                                              Layout
+                                            </th>
+                                            <th
+                                              className={`sticky ${
+                                                stagingLayout.leftColumn ? "top-[34px]" : "top-0"
+                                              } z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap`}
+                                            >
+                                              {isThai ? "(Text) สภาพสินค้า" : "Condition Text"}
+                                            </th>
+                                            {/* Right column sub-headers */}
+                                            {hasStagingRightCol && (
+                                              <>
+                                                <th className="sticky top-[34px] z-10 px-1.5 py-1.5 text-center bg-[#f1f5f9] dark:bg-[#112442] border-l-[3px] border-solid border-l-slate-400 dark:border-l-slate-500 border-b border-[#d9e0e5] dark:border-[#1e3a5f]">
                                                 {!isExpandedLocked &&
                                                 rightRemovableBatches.length > 0 ? (
                                                   <input
@@ -11385,16 +14719,16 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                                   </span>
                                                 )}
                                               </th>
-                                              <th className="sticky top-[28px] z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
+                                              <th className="sticky top-[34px] z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
                                                 Batch
                                               </th>
-                                              <th className="sticky top-[28px] z-10 px-2 py-1.5 text-right bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
+                                              <th className="sticky top-[34px] z-10 px-2 py-1.5 text-right bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
                                                 {isThai ? "น้ำหนัก" : "Weight"}
                                               </th>
-                                              <th className="sticky top-[28px] z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
+                                              <th className="sticky top-[34px] z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
                                                 Layout
                                               </th>
-                                              <th className="sticky top-[28px] z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
+                                              <th className="sticky top-[34px] z-10 px-2 py-1.5 text-left bg-[#f1f5f9] dark:bg-[#112442] border-b border-[#d9e0e5] dark:border-[#1e3a5f] whitespace-nowrap">
                                                 {isThai ? "(Text) สภาพสินค้า" : "Condition Text"}
                                               </th>
                                             </>
@@ -11593,6 +14927,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                         )}
                                       </tbody>
                                     </table>
+                                    </div>
                                   </div>
                                 );
                               })()}
@@ -11600,17 +14935,51 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                               {/* Per-Order Footer Action Bar */}
                               <div className="px-3 py-2 bg-[#f7f9fb] dark:bg-[#0c1930] border-t border-[#d9e0e5] dark:border-[#1e3a5f] flex flex-wrap items-center justify-between gap-2">
                                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                  {isOfficeConfirmed ? (
+                                  {isAllIssued ? (
+                                    <span className="font-semibold text-slate-600 dark:text-slate-300 inline-flex items-center gap-1">
+                                      <CheckCircle2 size={12} className="shrink-0" />
+                                      <span>
+                                        {isThai
+                                          ? `จ่ายออกครบตามแผนแล้ว — ล็อกป้องกันจ่ายซ้ำ (${
+                                              isOrderLockedByConfirm
+                                                ? 'กดปุ่ม "แก้ไข (ปลดล็อก)" หากต้องการแก้ไข'
+                                                : "ปลดล็อกแก้ไขอยู่"
+                                            })`
+                                          : `Fully Issued — Locked against duplicate issue (${
+                                              isOrderLockedByConfirm
+                                                ? 'Click "Unlock Edit" if changes are needed'
+                                                : "Unlocked"
+                                            })`}
+                                      </span>
+                                    </span>
+                                  ) : isOfficeConfirmed ? (
                                     <span className="font-semibold text-emerald-700 dark:text-emerald-300">
                                       {isThai
                                         ? `Office ยืนยันส่งกลับหน้างานแล้ว (${confirmedCount} Batch) เมื่อ ${
                                             ord.officeConfirmedAt || "-"
-                                          } · หน้าจ่ายออกแสดงเฉพาะ Batch ที่ยืนยัน`
-                                        : `Office confirmed ${confirmedCount} Batch(es) back to Shop Floor at ${
+                                          } · ${
+                                            isOrderLockedByConfirm
+                                              ? 'ล็อกการแก้ไข (กดปุ่ม "แก้ไข" เพื่อปลดล็อก)'
+                                              : "ปลดล็อกแก้ไขอยู่"
+                                          }`
+                                        : `Office confirmed ${confirmedCount} Batch(es) at ${
                                             ord.officeConfirmedAt || "-"
+                                          } · ${
+                                            isOrderLockedByConfirm
+                                              ? 'Locked (Click "Edit" to unlock)'
+                                              : "Unlocked for editing"
                                           }`}
                                     </span>
-                                  ) : pendingConfirmCount > 0 ? (
+                                  ) : isPlanOrderWaitingFloorSubmit ? (
+                                    <span className="font-semibold text-amber-700 dark:text-amber-300 inline-flex items-center gap-1">
+                                      <Clock size={12} className="shrink-0" />
+                                      <span>
+                                        {isThai
+                                          ? 'ใบสั่งระบุ Batch — รอหน้างานยืนยันส่งกลับ Office ก่อน จึงจะปลดล็อกปุ่ม "ยืนยัน Batch กลับหน้างาน" ได้'
+                                          : 'Plan-specified Batch — waiting for Shop Floor to confirm back to Office before unlocking Confirm'}
+                                      </span>
+                                    </span>
+                                  ) : isFloorSubmittedBack ? (
                                     <span className="font-semibold text-teal-700 dark:text-teal-300">
                                       {isThai
                                         ? `หน้างานส่ง Batch กลับมาแล้ว ${pendingConfirmCount} Batch — กดปุ่มยืนยันเพื่อส่งกลับไปหน้าจ่ายออกให้เหลือเฉพาะ ${pendingConfirmCount} Batch นี้`
@@ -11637,29 +15006,58 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   <button
                                     type="button"
+                                    disabled={isOrderLockedByConfirm || stagingQuotaState.isInvalid}
                                     onClick={() => handleSaveOutboundDraft(ord.orderNo)}
-                                    className="h-[26px] px-2.5 rounded-[4px] !text-[11px] font-semibold leading-none bg-white hover:bg-[#e8eef3] dark:bg-[#111e38] dark:hover:bg-[#162a4a] text-slate-700 dark:text-slate-200 border border-[#b9c9d2] dark:border-[#1e3a5f] flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
+                                    className="h-[26px] px-2.5 rounded-[4px] !text-[11px] font-semibold leading-none bg-white hover:bg-[#e8eef3] dark:bg-[#111e38] dark:hover:bg-[#162a4a] text-slate-700 dark:text-slate-200 border border-[#b9c9d2] dark:border-[#1e3a5f] flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
                                   >
                                     <Save size={11} className="text-blue-500" />
                                     <span>{isThai ? "บันทึกพักไว้" : "Save Draft"}</span>
                                   </button>
-                                  {pendingConfirmCount > 0 && (
+                                  {(isOfficeConfirmed ||
+                                    isFloorSubmittedBack ||
+                                    isPlanOrderWaitingFloorSubmit) && (
                                     <button
                                       type="button"
                                       data-testid={`office-confirm-footer-btn-${ord.orderNo}`}
+                                      disabled={
+                                        isOrderLockedByConfirm || isPlanOrderWaitingFloorSubmit
+                                      }
+                                      title={
+                                        isPlanOrderWaitingFloorSubmit
+                                          ? isThai
+                                            ? 'รอหน้างานกด "ยืนยันส่งกลับ Office" ในหน้าจ่ายออกก่อน'
+                                            : "Waiting for Shop Floor submission to Office first"
+                                          : isOrderLockedByConfirm
+                                          ? isThai
+                                            ? 'ยืนยันแล้ว (ล็อก) — กดปุ่ม "แก้ไข" เพื่อปลดล็อกก่อน'
+                                            : 'Confirmed (Locked) — Click "Edit" to unlock first'
+                                          : undefined
+                                      }
                                       onClick={() => handleOfficeConfirmOrderToFloor(ord)}
-                                      className={`h-[26px] px-3 rounded-[4px] !text-[11px] font-bold leading-none flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-                                        isOfficeConfirmed
-                                          ? "bg-emerald-600/15 border border-emerald-500/45 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-600/25"
-                                          : "bg-teal-600 hover:bg-teal-500 text-white shadow-xs"
+                                      className={`h-[26px] px-3 rounded-[4px] !text-[11px] font-bold leading-none flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                                        isPlanOrderWaitingFloorSubmit
+                                          ? "bg-slate-200 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-400 dark:text-slate-500 cursor-not-allowed"
+                                          : isOrderLockedByConfirm
+                                          ? "bg-emerald-600/15 border border-emerald-500/45 text-emerald-700 dark:text-emerald-300 cursor-not-allowed opacity-85"
+                                          : isOfficeConfirmed
+                                          ? "bg-emerald-600/15 border border-emerald-500/45 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-600/25 cursor-pointer"
+                                          : "bg-teal-600 hover:bg-teal-500 text-white shadow-xs cursor-pointer"
                                       }`}
                                     >
-                                      <ShieldCheck size={12} />
+                                      {isPlanOrderWaitingFloorSubmit || isOrderLockedByConfirm ? (
+                                        <Lock size={11} />
+                                      ) : (
+                                        <ShieldCheck size={12} />
+                                      )}
                                       <span>
                                         {isOfficeConfirmed
                                           ? isThai
                                             ? `Office ยืนยันแล้ว (${confirmedCount} Batch)`
                                             : `Office Confirmed (${confirmedCount})`
+                                          : isPlanOrderWaitingFloorSubmit
+                                          ? isThai
+                                            ? "ยืนยัน Batch กลับหน้างาน (รอหน้างานส่งกลับ)"
+                                            : "Confirm Back to Floor (Waiting Floor)"
                                           : isThai
                                           ? `ยืนยัน Batch กลับหน้างาน (${pendingConfirmCount} Batch)`
                                           : `Confirm Back to Floor (${pendingConfirmCount})`}
@@ -11672,14 +15070,14 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                                     disabled={isSendToFloorDisabled}
                                     onClick={() => handleSendOrderToFloor(ord)}
                                     title={
-                                      isSendToFloorDisabled && isResendOrUpdateMode
-                                        ? isPlanBatchOrder
-                                          ? isThai
-                                            ? 'ระบุ Batch ในใบสั่งผลิตแล้ว — แก้ไขได้ที่ปุ่ม "แก้ไข" ของใบสั่งผลิต'
-                                            : 'Plan Batch specified — edit via order "Edit" button'
-                                          : isThai
-                                          ? 'กดปุ่ม "แก้ไข" ด้านบนเพื่อปลดล็อกก่อนส่งหรืออัปเดต Batch'
-                                          : 'Click "Edit" above to unlock before resending/updating'
+                                      stagingQuotaState.isInvalid
+                                        ? isThai
+                                          ? stagingQuotaState.errorMessageTh || undefined
+                                          : stagingQuotaState.errorMessageEn || undefined
+                                        : isSendToFloorDisabled && isResendOrUpdateMode
+                                        ? isThai
+                                          ? 'กดปุ่ม "แก้ไข" เพื่อปลดล็อกก่อนส่งหรืออัปเดต Batch'
+                                          : 'Click "Edit" to unlock before resending/updating'
                                         : undefined
                                     }
                                     className={`h-[26px] px-3 rounded-[4px] !text-[11px] font-bold leading-none flex items-center gap-1.5 transition-colors whitespace-nowrap ${
@@ -12099,142 +15497,456 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
               )}
 
               {/* Step 2: Target Layout Input (Method 1) + Confirm Button */}
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-end">
-                <div className="sm:col-span-8">
-                  <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
-                    {isThai ? "2. เลือกหรือพิมพ์ Layout ปลายทาง" : "2. Target Layout Bay"}
-                  </label>
-                  <div className="flex items-center gap-1.5 sm:gap-1">
-                    <input
-                      ref={relocateTargetInputRef}
-                      data-testid="relocate-target-input"
-                      type="text"
-                      readOnly={!hasSelectedForRelocate}
-                      value={relocateTargetLocation}
-                      onClick={() => {
-                        if (!hasSelectedForRelocate) {
-                          warnSelectRelocateBatchFirst();
-                        }
-                      }}
-                      onChange={(e) => {
-                        if (!hasSelectedForRelocate) {
-                          warnSelectRelocateBatchFirst();
-                          return;
-                        }
-                        setRelocateMethod("scan_input");
-                        setRelocateTargetLocation(e.target.value.toUpperCase());
-                      }}
-                      placeholder={
-                        !hasSelectedForRelocate
-                          ? isThai
-                            ? "เลือก Batch ในตารางด้านล่างก่อน..."
-                            : "Select Batch below first..."
-                          : isThai
-                          ? "ระบุ Layout ปลายทาง..."
-                          : "Enter target Layout..."
-                      }
-                      className={`flex-1 min-w-0 h-[38px] sm:h-[28px] px-2.5 sm:px-2 rounded-[4px] !text-[13px] sm:!text-[11px] font-mono font-bold border text-[#1d2d3e] dark:text-slate-100 placeholder:font-normal placeholder:text-slate-400 focus:outline-none ${
-                        !hasSelectedForRelocate
-                          ? "border-slate-300 dark:border-[#1e3a5f] bg-slate-50 dark:bg-[#0a162b] opacity-70 cursor-not-allowed"
-                          : isTargetLocInvalid
-                          ? "border-red-500 bg-white dark:bg-[#0c1930] text-red-600 dark:text-red-400"
-                          : "border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] focus:border-[#087eaf] dark:focus:border-[#38bdf8]"
-                      }`}
-                    />
-                    <button
-                      type="button"
-                      data-testid="relocate-scan-location-btn"
-                      onClick={() => {
-                        if (!hasSelectedForRelocate) {
-                          warnSelectRelocateBatchFirst();
-                          return;
-                        }
-                        setRelocateMethod("scan_input");
-                        setRelocateCameraTarget("location");
-                        setIsCameraOpen(true);
-                      }}
-                      className={`h-[38px] sm:h-[28px] px-2.5 sm:px-2 rounded-[4px] !text-[12px] sm:!text-[11px] font-semibold leading-none text-white inline-flex items-center justify-center gap-1 shrink-0 whitespace-nowrap shadow-xs ${
-                        !hasSelectedForRelocate
-                          ? "bg-[#087eaf]/50 cursor-not-allowed"
-                          : "bg-[#087eaf] hover:bg-[#075985] active:scale-[0.98] cursor-pointer"
-                      }`}
-                      title={
-                        !hasSelectedForRelocate
-                          ? isThai
-                            ? "กรุณาเลือก Batch ก่อนสแกน Layout ปลายทาง"
-                            : "Select a Batch before scanning target Layout"
-                          : isThai
-                          ? "เปิดกล้องสแกนบาร์โค้ด Layout ปลายทาง"
-                          : "Open camera to scan target Layout"
-                      }
-                    >
-                      <Camera size={14} className="sm:w-3 sm:h-3" />
-                      <span>{isThai ? "สแกน" : "Scan"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="relocate-pick-location-btn"
-                      onClick={openRelocatePickerModal}
-                      className={`h-[38px] sm:h-[28px] px-2.5 sm:px-2 rounded-[4px] !text-[12px] sm:!text-[11px] font-semibold leading-none border inline-flex items-center justify-center gap-1 shrink-0 whitespace-nowrap ${
-                        !hasSelectedForRelocate
-                          ? "border-slate-300 dark:border-[#1e3a5f] bg-slate-50 dark:bg-[#0d1b33]/60 text-slate-400 dark:text-slate-500 cursor-not-allowed"
-                          : "border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0d1b33] text-[#075985] dark:text-[#38bdf8] hover:border-[#087eaf] hover:bg-[#edf7fb] dark:hover:bg-[#152b4f] active:scale-[0.98] cursor-pointer"
-                      }`}
-                      title={
-                        !hasSelectedForRelocate
-                          ? isThai
-                            ? "กรุณาเลือก Batch ก่อนกดเลือกพิกัดปลายทาง"
-                            : "Select a Batch before picking target location"
-                          : isThai
-                          ? "เปิดป๊อปอัพเลือก อาคาร → ประตู → แถว → ชั้น → ลำดับ"
-                          : "Open guided location picker"
-                      }
-                    >
-                      <Building2 size={14} className="sm:w-3 sm:h-3" />
-                      <span>{isThai ? "เลือกพิกัด" : "Pick"}</span>
-                    </button>
-                  </div>
-                </div>
-                <div className="sm:col-span-4">
-                  <button
-                    type="button"
-                    onClick={() => handleConfirmRelocate()}
-                    className="w-full h-[40px] sm:h-[28px] px-3 sm:px-2.5 rounded-[4px] !text-[12.5px] sm:!text-[11px] font-semibold leading-none bg-purple-600 hover:bg-purple-500 text-white cursor-pointer inline-flex items-center justify-center gap-1 whitespace-nowrap shadow-xs"
-                  >
-                    <ArrowRightLeft size={13} className="shrink-0 sm:w-3 sm:h-3" />
-                    <span className="truncate">
-                      {isThai
-                        ? trimmedTargetLoc
-                          ? `ยืนยันย้าย (${selectedRelocateBatches.length} ม้วน → ${trimmedTargetLoc})`
-                          : `ยืนยันย้าย Layout (${selectedRelocateBatches.length} ม้วน)`
-                        : `Confirm Relocate (${selectedRelocateBatches.length})`}
-                    </span>
-                  </button>
-                </div>
-              </div>
-              {!hasSelectedForRelocate && (
-                <p
-                  data-testid="relocate-step2-guard"
-                  className="-mt-1 text-[10.5px] font-medium text-amber-700 dark:text-amber-300 flex items-center gap-1"
-                >
-                  <AlertTriangle size={11} className="shrink-0" />
-                  <span>
-                    {isThai
-                      ? "กรุณาติ๊กเลือก Checkbox ของ Batch ในตารางด้านล่างอย่างน้อย 1 ม้วนก่อนระบุพิกัดย้าย"
-                      : "Select at least 1 Batch checkbox in the table below before choosing a target Layout."}
-                  </span>
-                </p>
-              )}
-              {relocatePlacementValidation && !relocatePlacementValidation.valid && (
-                <p className="-mt-1 text-[10px] font-bold text-red-600 dark:text-red-400 flex items-start gap-1">
-                  <AlertTriangle size={11} className="shrink-0 mt-0.5" />
-                  <span>
-                    {isThai
-                      ? relocatePlacementValidation.reasonTh
-                      : relocatePlacementValidation.reasonEn}
-                  </span>
-                </p>
-              )}
+              {(() => {
+                const canConfirmRelocate =
+                  hasSelectedForRelocate && Boolean(trimmedTargetLoc) && !isTargetLocInvalid;
+                const normalizedTargetStaging = normalizeMachineFrontStagingLocation(trimmedTargetLoc);
+                return (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-end">
+                      <div className="sm:col-span-8">
+                        <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
+                          {isThai
+                            ? "2. เลือกหรือพิมพ์ Layout ปลายทาง / Storage ฝากวางหน้าเครื่อง"
+                            : "2. Target Layout Bay / Machine-Front Storage"}
+                        </label>
+                        <div className="flex items-center gap-1.5 sm:gap-1">
+                          <input
+                            ref={relocateTargetInputRef}
+                            data-testid="relocate-target-input"
+                            type="text"
+                            readOnly={!hasSelectedForRelocate}
+                            value={relocateTargetLocation}
+                            onClick={() => {
+                              if (!hasSelectedForRelocate) {
+                                warnSelectRelocateBatchFirst();
+                              }
+                            }}
+                            onChange={(e) => {
+                              if (!hasSelectedForRelocate) {
+                                warnSelectRelocateBatchFirst();
+                                return;
+                              }
+                              setRelocateMethod("scan_input");
+                              setRelocateTargetLocation(e.target.value.toUpperCase());
+                            }}
+                            placeholder={
+                              !hasSelectedForRelocate
+                                ? isThai
+                                  ? "เลือก Batch ในตารางด้านล่างก่อน..."
+                                  : "Select Batch below first..."
+                                : isThai
+                                ? "ระบุพิกัดปลายทาง หรือเลือกจุดฝากวางหน้าเครื่องด้านล่าง..."
+                                : "Enter target Layout or pick Machine-Front spot below..."
+                            }
+                            className={`flex-1 min-w-0 h-[38px] sm:h-[28px] px-2.5 sm:px-2 rounded-[4px] !text-[13px] sm:!text-[11px] font-mono font-bold border text-[#1d2d3e] dark:text-slate-100 placeholder:font-normal placeholder:text-slate-400 focus:outline-none ${
+                              !hasSelectedForRelocate
+                                ? "border-slate-300 dark:border-[#1e3a5f] bg-slate-50 dark:bg-[#0a162b] opacity-70 cursor-not-allowed"
+                                : isTargetLocInvalid
+                                ? "border-red-500 bg-white dark:bg-[#0c1930] text-red-600 dark:text-red-400"
+                                : "border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] focus:border-[#087eaf] dark:focus:border-[#38bdf8]"
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            data-testid="relocate-scan-location-btn"
+                            onClick={() => {
+                              if (!hasSelectedForRelocate) {
+                                warnSelectRelocateBatchFirst();
+                                return;
+                              }
+                              setRelocateMethod("scan_input");
+                              setRelocateCameraTarget("location");
+                              setIsCameraOpen(true);
+                            }}
+                            className={`h-[38px] sm:h-[28px] px-2.5 sm:px-2 rounded-[4px] !text-[12px] sm:!text-[11px] font-semibold leading-none text-white inline-flex items-center justify-center gap-1 shrink-0 whitespace-nowrap shadow-xs ${
+                              !hasSelectedForRelocate
+                                ? "bg-[#087eaf]/50 cursor-not-allowed"
+                                : "bg-[#087eaf] hover:bg-[#075985] active:scale-[0.98] cursor-pointer"
+                            }`}
+                            title={
+                              !hasSelectedForRelocate
+                                ? isThai
+                                  ? "กรุณาเลือก Batch ก่อนสแกน Layout ปลายทาง"
+                                  : "Select a Batch before scanning target Layout"
+                                : isThai
+                                ? "เปิดกล้องสแกนบาร์โค้ด Layout ปลายทาง"
+                                : "Open camera to scan target Layout"
+                            }
+                          >
+                            <Camera size={14} className="sm:w-3 sm:h-3" />
+                            <span>{isThai ? "สแกน" : "Scan"}</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="relocate-pick-location-btn"
+                            onClick={openRelocatePickerModal}
+                            className={`h-[38px] sm:h-[28px] px-2.5 sm:px-2 rounded-[4px] !text-[12px] sm:!text-[11px] font-semibold leading-none border inline-flex items-center justify-center gap-1 shrink-0 whitespace-nowrap ${
+                              !hasSelectedForRelocate
+                                ? "border-slate-300 dark:border-[#1e3a5f] bg-slate-50 dark:bg-[#0d1b33]/60 text-slate-400 dark:text-slate-500 cursor-not-allowed"
+                                : "border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0d1b33] text-[#075985] dark:text-[#38bdf8] hover:border-[#087eaf] hover:bg-[#edf7fb] dark:hover:bg-[#152b4f] active:scale-[0.98] cursor-pointer"
+                            }`}
+                            title={
+                              !hasSelectedForRelocate
+                                ? isThai
+                                  ? "กรุณาเลือก Batch ก่อนกดเลือกพิกัดปลายทาง"
+                                  : "Select a Batch before picking target location"
+                                : isThai
+                                ? "เปิดป๊อปอัพเลือก อาคาร → ประตู → แถว → ชั้น → ลำดับ หรือ ฝากวางหน้าเครื่อง"
+                                : "Open guided location picker"
+                            }
+                          >
+                            <Building2 size={14} className="sm:w-3 sm:h-3" />
+                            <span>{isThai ? "เลือกพิกัด" : "Pick"}</span>
+                          </button>
+                        </div>
+                      </div>
+                      <div className="sm:col-span-4">
+                        <button
+                          type="button"
+                          data-testid="relocate-confirm-btn"
+                          disabled={!canConfirmRelocate}
+                          onClick={() => handleConfirmRelocate()}
+                          title={
+                            !hasSelectedForRelocate
+                              ? isThai
+                                ? "กรุณาเลือก Batch ที่ต้องการย้ายก่อน"
+                                : "Select at least 1 Batch first"
+                              : !trimmedTargetLoc
+                              ? isThai
+                                ? "กรุณาเลือกพิกัดปลายทางก่อนยืนยันย้าย Layout"
+                                : "Please select a destination coordinate first"
+                              : isTargetLocInvalid
+                              ? isThai
+                                ? "พิกัดปลายทางไม่ผ่านเงื่อนไขการวาง"
+                                : "Target coordinate fails placement validation"
+                              : undefined
+                          }
+                          className={`w-full h-[40px] sm:h-[28px] px-3 sm:px-2.5 rounded-[4px] !text-[12.5px] sm:!text-[11px] font-semibold leading-none inline-flex items-center justify-center gap-1 whitespace-nowrap shadow-xs transition-colors ${
+                            canConfirmRelocate
+                              ? "bg-purple-600 hover:bg-purple-500 text-white cursor-pointer"
+                              : "bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-300 dark:border-slate-700 cursor-not-allowed"
+                          }`}
+                        >
+                          {canConfirmRelocate ? (
+                            <ArrowRightLeft size={13} className="shrink-0 sm:w-3 sm:h-3" />
+                          ) : (
+                            <Lock size={12} className="shrink-0" />
+                          )}
+                          <span className="truncate">
+                            {isThai
+                              ? trimmedTargetLoc
+                                ? `ยืนยันย้าย (${selectedRelocateBatches.length} ม้วน → ${trimmedTargetLoc})`
+                                : `ยืนยันย้าย Layout (${selectedRelocateBatches.length} ม้วน)`
+                              : `Confirm Relocate (${selectedRelocateBatches.length})`}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Step 2 Door & Machine-Front Staging Selector (Matching Inbound Step 2 Door Buttons) */}
+                    {(() => {
+                      const activeRelocateTargetDoor =
+                        trimmedTargetLoc && !normalizedTargetStaging
+                          ? parseCoilLocationTo3D(trimmedTargetLoc).door
+                          : "";
+                      const isRelocateMachineFrontActive =
+                        isRelocateMachineFrontOpen || Boolean(normalizedTargetStaging);
+                      const relocateStagingTotalCount =
+                        relocateOccupancyCounts.stagingTotal || 0;
+                      return (
+                        <div className="p-2 rounded-[5px] border border-[#e5eaee] dark:border-[#1e3a5f] bg-[#f7f9fb] dark:bg-[#0c1930]/80 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-1">
+                            <span className="text-[10.5px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1">
+                              <Building2 size={12} className="text-purple-500 shrink-0" />
+                              <span>
+                                {isThai
+                                  ? "เลือกประตูปลายทาง หรือ ฝากวางหน้าเครื่อง:"
+                                  : "Select Destination Door or Machine-Front Storage:"}
+                              </span>
+                            </span>
+                            {normalizedTargetStaging && (
+                              <button
+                                type="button"
+                                onClick={() => setRelocateTargetLocation("")}
+                                className="text-[10px] font-semibold text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 cursor-pointer"
+                              >
+                                {isThai ? "ล้างพิกัดปลายทาง" : "Clear Target"}
+                              </button>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-8 gap-1.5">
+                            {INBOUND_BUILDINGS.map((doorCode) => {
+                              const isDoorSelected =
+                                !isRelocateMachineFrontActive &&
+                                activeRelocateTargetDoor === doorCode;
+                              const doorCount = inboundDoorCoilCounts[doorCode] || 0;
+                              return (
+                                <button
+                                  key={doorCode}
+                                  type="button"
+                                  data-testid={`relocate-door-btn-${doorCode}`}
+                                  onClick={() => {
+                                    if (!hasSelectedForRelocate) {
+                                      warnSelectRelocateBatchFirst();
+                                      return;
+                                    }
+                                    const matchedGroup = BUILDING_GROUPS.find((g) =>
+                                      g.doors.includes(doorCode)
+                                    );
+                                    setIsRelocateMachineFrontOpen(false);
+                                    setRelocateMethod("guided_popup");
+                                    setRelocatePickerGroup(matchedGroup?.id || "");
+                                    setRelocatePickerStagingSpot("");
+                                    setRelocatePickerDoor(doorCode);
+                                    setRelocatePickerRow(null);
+                                    setRelocatePickerLevel(null);
+                                    setRelocatePickerSeq(null);
+                                    setIsRelocatePickerOpen(true);
+                                  }}
+                                  className={`h-[34px] sm:h-[28px] px-2 rounded-[4px] !text-[11.5px] sm:!text-[11px] font-bold leading-none border transition-colors flex items-center justify-center gap-1 ${
+                                    !hasSelectedForRelocate
+                                      ? "bg-slate-100/70 dark:bg-[#0a162b] text-slate-400 dark:text-slate-500 border-slate-200 dark:border-[#1e3a5f] cursor-not-allowed"
+                                      : isDoorSelected
+                                      ? "bg-purple-600 text-white border-purple-500 shadow-xs ring-1 ring-purple-500/30 cursor-pointer"
+                                      : "bg-white dark:bg-[#111e38] text-slate-700 dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-purple-400 cursor-pointer"
+                                  }`}
+                                >
+                                  <MapPin
+                                    size={11}
+                                    className={
+                                      !hasSelectedForRelocate
+                                        ? "text-slate-400"
+                                        : isDoorSelected
+                                        ? "text-white"
+                                        : "text-purple-500"
+                                    }
+                                  />
+                                  <span>{doorCode}</span>
+                                  <span
+                                    className={`text-[9.5px] px-1 py-0.5 rounded-[3px] font-semibold leading-none ${
+                                      isDoorSelected
+                                        ? "bg-white/20 text-white"
+                                        : "bg-slate-100 dark:bg-[#0a1428] text-slate-500 dark:text-slate-400"
+                                    }`}
+                                  >
+                                    {doorCount}
+                                  </span>
+                                </button>
+                              );
+                            })}
+
+                            {/* Machine-Front Staging Door/Category Button */}
+                            <button
+                              type="button"
+                              data-testid="relocate-door-machine-front-btn"
+                              onClick={() => {
+                                if (!hasSelectedForRelocate) {
+                                  warnSelectRelocateBatchFirst();
+                                  return;
+                                }
+                                if (isRelocateMachineFrontOpen && !normalizedTargetStaging) {
+                                  setIsRelocateMachineFrontOpen(false);
+                                } else {
+                                  setIsRelocateMachineFrontOpen(true);
+                                }
+                              }}
+                              className={`h-[34px] sm:h-[28px] px-2 rounded-[4px] !text-[11px] font-bold leading-none border transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
+                                !hasSelectedForRelocate
+                                  ? "bg-slate-100/70 dark:bg-[#0a162b] text-slate-400 dark:text-slate-500 border-slate-200 dark:border-[#1e3a5f] cursor-not-allowed"
+                                  : isRelocateMachineFrontActive
+                                  ? "bg-amber-600 text-white border-amber-500 shadow-xs ring-1 ring-amber-500/30 cursor-pointer"
+                                  : "bg-white dark:bg-[#111e38] text-slate-700 dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-amber-400 cursor-pointer"
+                              }`}
+                              title={
+                                isThai
+                                  ? "เปิดเลือกจุด Storage ฝากวางหน้าเครื่อง (CL03–CL06, SM01–SM04, ถนน E, ถนน H)"
+                                  : "Select Machine-Front Staging Spot (CL03–06, SM01–04, Road E/H)"
+                              }
+                            >
+                              <Layers
+                                size={11}
+                                className={`shrink-0 ${
+                                  !hasSelectedForRelocate
+                                    ? "text-slate-400"
+                                    : isRelocateMachineFrontActive
+                                    ? "text-white"
+                                    : "text-amber-500"
+                                }`}
+                              />
+                              <span className="truncate">
+                                {isThai ? "ฝากวางหน้าเครื่อง" : "Machine-Front"}
+                              </span>
+                              <span
+                                className={`text-[9.5px] px-1 py-0.5 rounded-[3px] font-semibold leading-none shrink-0 ${
+                                  isRelocateMachineFrontActive
+                                    ? "bg-white/25 text-white"
+                                    : "bg-slate-100 dark:bg-[#0a1428] text-slate-500 dark:text-slate-400"
+                                }`}
+                              >
+                                {relocateStagingTotalCount}
+                              </span>
+                            </button>
+                          </div>
+
+                          {/* Machine-Front Staging Spots (Expanded ONLY when 'ฝากวางหน้าเครื่อง' Door button is clicked) */}
+                          {isRelocateMachineFrontActive && (
+                            <div
+                              data-testid="relocate-machine-front-storage"
+                              className="pt-2 border-t border-dashed border-[#d9e0e5] dark:border-[#1e3a5f] space-y-1.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1">
+                                <span className="text-[10.5px] font-bold text-amber-800 dark:text-amber-300 flex items-center gap-1">
+                                  <Layers
+                                    size={11}
+                                    className="text-amber-600 dark:text-amber-400 shrink-0"
+                                  />
+                                  <span>
+                                    {isThai
+                                      ? "เลือกจุด Storage ฝากวางหน้าเครื่อง (CL03–CL06, SM01–SM04, ถนน E, ถนน H):"
+                                      : "Select Machine-Front Staging Spot:"}
+                                  </span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (normalizedTargetStaging) {
+                                      setRelocateTargetLocation("");
+                                    }
+                                    setIsRelocateMachineFrontOpen(false);
+                                  }}
+                                  className="text-[10px] font-semibold text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+                                >
+                                  {isThai ? "ซ่อนรายการ" : "Hide"}
+                                </button>
+                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-3 gap-1.5">
+                                {(
+                                  [
+                                    {
+                                      category: "CL" as const,
+                                      titleTh: "เครื่อง CL (4 เครื่อง)",
+                                      titleEn: "CL Machines (4)",
+                                    },
+                                    {
+                                      category: "SM" as const,
+                                      titleTh: "เครื่อง SM (4 เครื่อง)",
+                                      titleEn: "SM Machines (4)",
+                                    },
+                                    {
+                                      category: "ROAD" as const,
+                                      titleTh: "ถนนฝากวาง (2 จุด)",
+                                      titleEn: "Staging Roads (2)",
+                                    },
+                                  ]
+                                ).map((grp) => {
+                                  const spots = MACHINE_FRONT_STAGING_SPOTS.filter(
+                                    (s) => s.category === grp.category
+                                  );
+                                  return (
+                                    <div
+                                      key={grp.category}
+                                      className="p-1.5 rounded-[4px] bg-white/80 dark:bg-[#111e38]/80 border border-[#e5eaee] dark:border-[#1e3a5f]"
+                                    >
+                                      <div className="text-[9.5px] font-bold text-[#556b82] dark:text-slate-400 mb-1">
+                                        {isThai ? grp.titleTh : grp.titleEn}
+                                      </div>
+                                      <div
+                                        className={`grid gap-1 ${
+                                          grp.category === "ROAD"
+                                            ? "grid-cols-2"
+                                            : "grid-cols-2 sm:grid-cols-4 md:grid-cols-2 lg:grid-cols-4"
+                                        }`}
+                                      >
+                                        {spots.map((spot) => {
+                                          const isSpotSelected =
+                                            normalizedTargetStaging === spot.code;
+                                          const spotCount =
+                                            relocateOccupancyCounts.byStagingSpot[spot.code] || 0;
+                                          return (
+                                            <button
+                                              key={spot.id}
+                                              type="button"
+                                              data-testid={`relocate-staging-btn-${spot.id}`}
+                                              onClick={() => {
+                                                if (!hasSelectedForRelocate) {
+                                                  warnSelectRelocateBatchFirst();
+                                                  return;
+                                                }
+                                                setRelocateMethod("scan_input");
+                                                setRelocateTargetLocation(spot.code);
+                                              }}
+                                              className={`h-[30px] sm:h-[26px] px-1.5 rounded-[4px] !text-[11px] font-bold leading-none border transition-colors flex items-center justify-center gap-1 whitespace-nowrap ${
+                                                !hasSelectedForRelocate
+                                                  ? "bg-slate-100/70 dark:bg-[#0a162b] text-slate-400 dark:text-slate-500 border-slate-200 dark:border-[#1e3a5f] cursor-not-allowed"
+                                                  : isSpotSelected
+                                                  ? "bg-amber-600 text-white border-amber-500 shadow-xs ring-1 ring-amber-500/30 cursor-pointer"
+                                                  : "bg-[#f8fafc] dark:bg-[#0c1930] text-slate-700 dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-amber-400 hover:bg-amber-50/70 dark:hover:bg-amber-950/30 cursor-pointer"
+                                              }`}
+                                            >
+                                              <span>{spot.shortLabel}</span>
+                                              <span
+                                                className={`text-[9px] font-mono px-1 py-0.5 rounded-[3px] leading-none ${
+                                                  isSpotSelected
+                                                    ? "bg-white/25 text-white"
+                                                    : "bg-slate-200/80 dark:bg-[#152646] text-slate-600 dark:text-slate-300"
+                                                }`}
+                                              >
+                                                {spotCount}
+                                              </span>
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {!hasSelectedForRelocate && (
+                      <p
+                        data-testid="relocate-step2-guard"
+                        className="-mt-1 text-[10.5px] font-medium text-amber-700 dark:text-amber-300 flex items-center gap-1"
+                      >
+                        <AlertTriangle size={11} className="shrink-0" />
+                        <span>
+                          {isThai
+                            ? "กรุณาติ๊กเลือก Checkbox ของ Batch ในตารางด้านล่างอย่างน้อย 1 ม้วนก่อนระบุพิกัดย้าย"
+                            : "Select at least 1 Batch checkbox in the table below before choosing a target Layout."}
+                        </span>
+                      </p>
+                    )}
+                    {hasSelectedForRelocate && !trimmedTargetLoc && (
+                      <p
+                        data-testid="relocate-target-required-guard"
+                        className="-mt-1 text-[10.5px] font-semibold text-amber-700 dark:text-amber-300 flex items-center gap-1"
+                      >
+                        <AlertTriangle size={11} className="shrink-0" />
+                        <span>
+                          {isThai
+                            ? "กรุณาเลือกพิกัดปลายทาง หรือจุดฝากวางหน้าเครื่องก่อนยืนยันย้าย Layout"
+                            : "Please select a destination coordinate or Machine-Front spot before confirming."}
+                        </span>
+                      </p>
+                    )}
+                    {relocatePlacementValidation && !relocatePlacementValidation.valid && (
+                      <p className="-mt-1 text-[10px] font-bold text-red-600 dark:text-red-400 flex items-start gap-1">
+                        <AlertTriangle size={11} className="shrink-0 mt-0.5" />
+                        <span>
+                          {isThai
+                            ? relocatePlacementValidation.reasonTh
+                            : relocatePlacementValidation.reasonEn}
+                        </span>
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
             </form>
 
             {/* Selectable Stock Coils for Relocation (20 items/page, Flush Compact SAP Fiori Table) */}
@@ -12304,7 +16016,13 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                             {Number(c.weightKg).toLocaleString()} kg
                           </td>
                           <td className="!px-2.5 !py-1.5 !text-[11px] whitespace-nowrap">
-                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-[3px] border border-[#b9d9eb] bg-[#edf7fb] text-[#075985] dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-300 font-mono text-[10.5px] font-bold leading-none">
+                            <span
+                              className={`inline-flex items-center px-1.5 py-0.5 rounded-[3px] border font-mono text-[10.5px] font-bold leading-none ${
+                                isMachineFrontStagingLocation(c.location)
+                                  ? "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                                  : "border-[#b9d9eb] bg-[#edf7fb] text-[#075985] dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-300"
+                              }`}
+                            >
                               {c.location}
                             </span>
                           </td>
@@ -12607,11 +16325,20 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                   className="field min-w-0 w-full sm:w-auto !h-[28px] sm:!h-[30px] !min-h-[28px] sm:!min-h-[30px] !px-1.5 sm:!px-2.5 !py-0 !rounded-[4px] !text-[10.5px] sm:!text-[11.5px] font-medium border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-cyan-500"
                 >
                   <option value="ALL">{isThai ? "ทุก Layout Bay" : "All Layout Bays"}</option>
-                  {layoutZones.map((z) => (
-                    <option key={z.id} value={z.bayCode}>
-                      {z.bayCode}
-                    </option>
-                  ))}
+                  <optgroup label={isThai ? "คลังจัดเก็บ (Layout Bay)" : "Warehouse Layout Bays"}>
+                    {layoutZones.map((z) => (
+                      <option key={z.id} value={z.bayCode}>
+                        {z.bayCode}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label={isThai ? "Storage ฝากวางหน้าเครื่อง" : "Machine-Front Staging"}>
+                    {MACHINE_FRONT_STAGING_SPOTS.map((spot) => (
+                      <option key={spot.id} value={spot.code}>
+                        {isThai ? spot.labelTh : spot.labelEn}
+                      </option>
+                    ))}
+                  </optgroup>
                 </select>
 
                 <select
@@ -12652,6 +16379,33 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
 
               <button
                 type="button"
+                data-testid="stock-manage-mode-btn"
+                onClick={toggleStockManageMode}
+                className={`inline-flex h-[30px] px-2.5 rounded-[4px] !text-[11px] font-semibold leading-none items-center gap-1.5 cursor-pointer whitespace-nowrap border transition-colors ${
+                  isStockManageMode
+                    ? "bg-[#087eaf] hover:bg-[#075985] text-white border-[#087eaf] shadow-xs"
+                    : "bg-[#edf7fb] hover:bg-[#dceff8] dark:bg-[#0d1b33] dark:hover:bg-[#152b4f] text-[#075985] dark:text-[#38bdf8] border-[#9ecce2] dark:border-[#1e3a5f]"
+                }`}
+                title={
+                  isThai
+                    ? "เข้าสู่โหมดจัดการข้อมูลสต๊อก (แก้ไข Batch, เปลี่ยน Layout, ลบรายการที่เลือก)"
+                    : "Toggle Stock Data Management mode (Edit Batch, Update Layout, Delete)"
+                }
+              >
+                {isStockManageMode ? <X size={12} /> : <Settings2 size={12} />}
+                <span>
+                  {isStockManageMode
+                    ? isThai
+                      ? "ออกจากโหมดจัดการ"
+                      : "Exit Manage Mode"
+                    : isThai
+                    ? "จัดการข้อมูล"
+                    : "Manage Data"}
+                </span>
+              </button>
+
+              <button
+                type="button"
                 onClick={handleExportStockExcel}
                 className="hidden sm:inline-flex h-[30px] px-2.5 rounded-[4px] !text-[11px] font-semibold leading-none bg-emerald-600 hover:bg-emerald-500 text-white items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
@@ -12660,139 +16414,372 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
               </button>
             </div>
 
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead>
-                  <tr>
-                    <th>Batch / Barcode</th>
-                    <th>Coil No. / Heat</th>
-                    <th>{isThai ? "เกรด" : "Grade"}</th>
-                    <th>{isThai ? "หนา x กว้าง (mm)" : "Spec (mm)"}</th>
-                    <th>{isThai ? "ผู้ผลิต / SLoc" : "Mill / SLoc"}</th>
-                    <th>{isThai ? "Unrestricted / ชั่งจริง" : "Weight (kg)"}</th>
-                    <th>{isThai ? "สภาพสินค้า / การใช้งาน" : "Condition / Usage"}</th>
-                    <th>Layout</th>
-                    <th>{isThai ? "สถานะ" : "Status"}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(() => {
-                    const totalStockPages = Math.max(1, Math.ceil(filteredStockRows.length / STOCK_PAGE_SIZE));
-                    const safeStockPage = Math.min(Math.max(1, stockPage), totalStockPages);
-                    const startIdx = (safeStockPage - 1) * STOCK_PAGE_SIZE;
-                    return filteredStockRows.slice(startIdx, startIdx + STOCK_PAGE_SIZE);
-                  })().map((c) => {
-                    const formattedThick = formatSapThickness(c.certThickness);
-                    const formattedTarget = formatSapThickness(c.targetThickness);
-                    const formattedWidth = formatSapWidth(c.width);
-                    const hasThick = formattedThick !== "-";
-                    const hasWidth = formattedWidth !== "-";
-                    const specDisplay =
-                      hasThick && hasWidth
-                        ? `${formattedThick} x ${formattedWidth}`
-                        : hasThick
-                        ? formattedThick
-                        : hasWidth
-                        ? formattedWidth
-                        : "-";
-                    const weightNum = Number(c.weightKg) || 0;
-                    const actualNum = Number(c.actualWeightKg) || 0;
-                    const layoutDisplay = c.location && c.location.trim() && c.location !== "-" ? c.location : "-";
-                    return (
-                      <tr key={c.id}>
-                        <td>
-                          <span className="code font-mono font-bold">{c.batch}</span>
-                          {c.materialNo && (
-                            <div className="text-[10px] font-mono text-slate-400 mt-0.5">{c.materialNo}</div>
-                          )}
-                        </td>
-                        <td className="font-mono">
-                          <div>{c.coilNo || "-"}</div>
-                          {c.heatNo && (
-                            <div className="text-[10px] text-slate-400">Heat: {c.heatNo}</div>
-                          )}
-                        </td>
-                        <td className="font-bold">{c.grade || "-"}</td>
-                        <td className="font-mono">
-                          <div>{specDisplay}</div>
-                          {formattedTarget !== "-" && formattedTarget !== formattedThick && (
-                            <div className="text-[10px] text-slate-400">
-                              {isThai ? `เป้าหมาย ${formattedTarget}` : `Target ${formattedTarget}`}
-                            </div>
-                          )}
-                        </td>
-                        <td>
-                          <div className="font-semibold">{c.manufacturer || "-"}</div>
-                          {c.storageLocation && c.storageLocation !== "-" && (
-                            <div className="text-[10px] font-mono text-slate-400">{c.storageLocation}</div>
-                          )}
-                        </td>
-                        <td className="font-mono">
-                          <div className="font-bold">
-                            {weightNum > 0 ? `${weightNum.toLocaleString()} kg` : "0"}
-                          </div>
-                          {actualNum > 0 && actualNum !== weightNum && (
-                            <div className="text-[10px] text-slate-400">
-                              {isThai ? `ชั่งจริง ${actualNum.toLocaleString()}` : `Act ${actualNum.toLocaleString()}`}
-                            </div>
-                          )}
-                        </td>
-                        <td>
-                          <div className="font-mono text-[11px] text-slate-700 dark:text-slate-200">
-                            {c.conditionText || "-"}
-                          </div>
-                          {c.usageType && (
-                            <div className="text-[10px] font-mono text-cyan-600 dark:text-cyan-400 mt-0.5">
-                              {c.usageType}
-                            </div>
-                          )}
-                        </td>
-                        <td>
-                          <span
-                            className={`px-2 py-0.5 rounded font-mono font-bold ${
-                              layoutDisplay !== "-"
-                                ? "bg-sky-500/20 text-sky-400"
-                                : "bg-slate-500/15 text-slate-400"
-                            }`}
-                          >
-                            {layoutDisplay}
+            {(() => {
+              const totalStockPages = Math.max(
+                1,
+                Math.ceil(filteredStockRows.length / STOCK_PAGE_SIZE)
+              );
+              const safeStockPage = Math.min(Math.max(1, stockPage), totalStockPages);
+              const startIdx = (safeStockPage - 1) * STOCK_PAGE_SIZE;
+              const pagedStockRows = filteredStockRows.slice(
+                startIdx,
+                startIdx + STOCK_PAGE_SIZE
+              );
+              const selectedStockSet = new Set(selectedStockBatches);
+              const pageKeys = pagedStockRows
+                .map((r) => String(r.batch || "").trim().toUpperCase())
+                .filter(Boolean);
+              const isCurrentPageAllSelected =
+                pageKeys.length > 0 && pageKeys.every((k) => selectedStockSet.has(k));
+
+              return (
+                <>
+                  {/* Manage Data Bulk Action Bar */}
+                  {isStockManageMode && (
+                    <div
+                      data-testid="stock-manage-toolbar"
+                      className="px-2.5 py-2 bg-[#edf7fb]/90 dark:bg-[#0c1d38] border-t border-b border-[#b9d9eb] dark:border-[#1e3a5f] flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 px-2 py-1 rounded-[4px] bg-[#087eaf] text-white text-[11px] font-bold leading-none tabular-nums">
+                          <Settings2 size={11} />
+                          <span>
+                            {isThai
+                              ? `โหมดจัดการข้อมูล · เลือกแล้ว ${selectedStockBatches.length.toLocaleString()} รายการ`
+                              : `Manage Mode · ${selectedStockBatches.length.toLocaleString()} selected`}
                           </span>
-                        </td>
-                        <td>
-                          {(() => {
-                            const displayStatus = resolveCoilStockDisplayStatus(c);
-                            const badgeClass =
-                              displayStatus === "available"
-                                ? "bg-emerald-500/20 text-emerald-600 dark:text-emerald-400"
-                                : displayStatus === "pending_inbound"
-                                ? "bg-sky-500/20 text-sky-600 dark:text-sky-300"
-                                : displayStatus === "waiting_sap"
-                                ? "bg-orange-500/20 text-orange-600 dark:text-orange-300"
-                                : displayStatus === "staged"
-                                ? "bg-amber-500/20 text-amber-600 dark:text-amber-400"
-                                : "bg-slate-500/20 text-slate-500 dark:text-slate-400";
-                            return (
-                              <span
-                                className={`px-2 py-0.5 rounded text-[10.5px] font-bold whitespace-nowrap ${badgeClass}`}
-                              >
-                                {getCoilStockDisplayStatusLabel(c, isThai)}
-                              </span>
-                            );
-                          })()}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {filteredStockRows.length === 0 && (
-                    <tr>
-                      <td colSpan={9} className="text-center py-8 text-slate-400">
-                        {isThai ? "ไม่พบรายการสต๊อกเหล็กม้วนที่ค้นหา" : "No matching coil stock records."}
-                      </td>
-                    </tr>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSelectStockPage(pagedStockRows)}
+                          className="h-[26px] px-2 rounded-[4px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#111e38] text-[10.5px] font-semibold text-[#1d2d3e] dark:text-slate-200 hover:border-[#087eaf] cursor-pointer whitespace-nowrap"
+                        >
+                          {isCurrentPageAllSelected
+                            ? isThai
+                              ? "ยกเลิกหน้านี้"
+                              : "Unselect Page"
+                            : isThai
+                            ? `เลือกทั้งหน้า (${pagedStockRows.length})`
+                            : `Select Page (${pagedStockRows.length})`}
+                        </button>
+                        {filteredStockRows.length > pagedStockRows.length && (
+                          <button
+                            type="button"
+                            onClick={handleSelectAllFilteredStock}
+                            className="h-[26px] px-2 rounded-[4px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#111e38] text-[10.5px] font-semibold text-[#1d2d3e] dark:text-slate-200 hover:border-[#087eaf] cursor-pointer whitespace-nowrap"
+                          >
+                            {isThai
+                              ? `เลือกทั้งหมด (${filteredStockRows.length.toLocaleString()})`
+                              : `Select All (${filteredStockRows.length.toLocaleString()})`}
+                          </button>
+                        )}
+                        {selectedStockBatches.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedStockBatches([])}
+                            className="h-[26px] px-2 rounded-[4px] border border-slate-300 dark:border-slate-700 bg-white/80 dark:bg-[#0d1b33] text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 hover:text-rose-600 cursor-pointer whitespace-nowrap"
+                          >
+                            {isThai ? "ยกเลิกการเลือก" : "Clear"}
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="stock-manage-edit-btn"
+                          disabled={selectedStockRecords.length !== 1 || isStockManageBusy}
+                          onClick={() => {
+                            if (selectedStockRecords.length === 1) {
+                              openStockEditModal(selectedStockRecords[0]);
+                            }
+                          }}
+                          title={
+                            selectedStockRecords.length !== 1
+                              ? isThai
+                                ? "กรุณาเลือก 1 Batch เพื่อแก้ไขข้อมูล"
+                                : "Select exactly 1 Batch to edit"
+                              : undefined
+                          }
+                          className="h-[28px] px-2.5 rounded-[4px] !text-[11px] font-semibold leading-none bg-[#087eaf] hover:bg-[#075985] disabled:opacity-45 disabled:cursor-not-allowed text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shadow-xs"
+                        >
+                          <Pencil size={12} />
+                          <span>{isThai ? "แก้ไข Batch / ข้อมูล" : "Edit Batch"}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="stock-manage-layout-btn"
+                          disabled={selectedStockBatches.length === 0 || isStockManageBusy}
+                          onClick={() => openStockLayoutModal(selectedStockBatches)}
+                          className="h-[28px] px-2.5 rounded-[4px] !text-[11px] font-semibold leading-none bg-purple-600 hover:bg-purple-500 disabled:opacity-45 disabled:cursor-not-allowed text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shadow-xs"
+                        >
+                          <MapPin size={12} />
+                          <span>
+                            {isThai
+                              ? `แก้ไข Layout${selectedStockBatches.length > 0 ? ` (${selectedStockBatches.length})` : ""}`
+                              : `Update Layout${selectedStockBatches.length > 0 ? ` (${selectedStockBatches.length})` : ""}`}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="stock-manage-delete-btn"
+                          disabled={selectedStockRecords.length === 0 || isStockManageBusy}
+                          onClick={() => void handleDeleteSelectedStockBatches()}
+                          className="h-[28px] px-2.5 rounded-[4px] !text-[11px] font-semibold leading-none bg-rose-600 hover:bg-rose-500 disabled:opacity-45 disabled:cursor-not-allowed text-white inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shadow-xs"
+                        >
+                          <Trash2 size={12} />
+                          <span>
+                            {isThai
+                              ? `ลบ Batch ที่เลือก${selectedStockRecords.length > 0 ? ` (${selectedStockRecords.length})` : ""}`
+                              : `Delete Selected${selectedStockRecords.length > 0 ? ` (${selectedStockRecords.length})` : ""}`}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={toggleStockManageMode}
+                          className="h-[28px] px-2.5 rounded-[4px] !text-[11px] font-semibold leading-none border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#111e38] text-[#32363a] dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#152646] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                        >
+                          <X size={12} />
+                          <span>{isThai ? "ปิดโหมดจัดการ" : "Done"}</span>
+                        </button>
+                      </div>
+                    </div>
                   )}
-                </tbody>
-              </table>
-            </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr>
+                          {isStockManageMode && (
+                            <th className="w-9 text-center">
+                              <input
+                                type="checkbox"
+                                aria-label={isThai ? "เลือกทั้งหมดในหน้านี้" : "Select all on page"}
+                                checked={isCurrentPageAllSelected}
+                                onChange={() => handleToggleSelectStockPage(pagedStockRows)}
+                                className="h-3.5 w-3.5 accent-[#087eaf] cursor-pointer"
+                              />
+                            </th>
+                          )}
+                          <th>Batch / Barcode</th>
+                          <th>Coil No. / Heat</th>
+                          <th>{isThai ? "เกรด" : "Grade"}</th>
+                          <th>{isThai ? "หนา x กว้าง (mm)" : "Spec (mm)"}</th>
+                          <th>{isThai ? "ผู้ผลิต / SLoc" : "Mill / SLoc"}</th>
+                          <th>{isThai ? "Unrestricted / ชั่งจริง" : "Weight (kg)"}</th>
+                          <th>{isThai ? "สภาพสินค้า / การใช้งาน" : "Condition / Usage"}</th>
+                          <th>Layout</th>
+                          <th>{isThai ? "สถานะ" : "Status"}</th>
+                          {isStockManageMode && (
+                            <th className="text-center whitespace-nowrap">
+                              {isThai ? "จัดการ" : "Actions"}
+                            </th>
+                          )}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {pagedStockRows.map((c) => {
+                          const batchKey = String(c.batch || "").trim().toUpperCase();
+                          const isRowSelected = selectedStockSet.has(batchKey);
+                          const formattedThick = formatSapThickness(c.certThickness);
+                          const formattedTarget = formatSapThickness(c.targetThickness);
+                          const formattedWidth = formatSapWidth(c.width);
+                          const hasThick = formattedThick !== "-";
+                          const hasWidth = formattedWidth !== "-";
+                          const specDisplay =
+                            hasThick && hasWidth
+                              ? `${formattedThick} x ${formattedWidth}`
+                              : hasThick
+                              ? formattedThick
+                              : hasWidth
+                              ? formattedWidth
+                              : "-";
+                          const weightNum = Number(c.weightKg) || 0;
+                          const actualNum = Number(c.actualWeightKg) || 0;
+                          const layoutDisplay =
+                            c.location && c.location.trim() && c.location !== "-" ? c.location : "-";
+                          const isMachineFrontLoc = isMachineFrontStagingLocation(layoutDisplay);
+                          return (
+                            <tr
+                              key={c.id}
+                              onClick={
+                                isStockManageMode
+                                  ? () => toggleStockBatchSelection(batchKey)
+                                  : undefined
+                              }
+                              className={
+                                isStockManageMode
+                                  ? `cursor-pointer transition-colors ${
+                                      isRowSelected
+                                        ? "bg-[#edf7fb]/90 dark:bg-sky-950/35"
+                                        : "hover:bg-[#f5faff] dark:hover:bg-[#152544]"
+                                    }`
+                                  : undefined
+                              }
+                            >
+                              {isStockManageMode && (
+                                <td className="text-center">
+                                  <input
+                                    type="checkbox"
+                                    data-testid={`stock-row-checkbox-${batchKey}`}
+                                    aria-label={`${isThai ? "เลือก Batch" : "Select Batch"} ${batchKey}`}
+                                    checked={isRowSelected}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={() => toggleStockBatchSelection(batchKey)}
+                                    className="h-3.5 w-3.5 accent-[#087eaf] cursor-pointer"
+                                  />
+                                </td>
+                              )}
+                              <td>
+                                <span className="code font-mono font-bold">{c.batch}</span>
+                                {c.materialNo && (
+                                  <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                                    {c.materialNo}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="font-mono">
+                                <div>{c.coilNo || "-"}</div>
+                                {c.heatNo && (
+                                  <div className="text-[10px] text-slate-400">Heat: {c.heatNo}</div>
+                                )}
+                              </td>
+                              <td className="font-bold">{c.grade || "-"}</td>
+                              <td className="font-mono">
+                                <div>{specDisplay}</div>
+                                {formattedTarget !== "-" && formattedTarget !== formattedThick && (
+                                  <div className="text-[10px] text-slate-400">
+                                    {isThai
+                                      ? `เป้าหมาย ${formattedTarget}`
+                                      : `Target ${formattedTarget}`}
+                                  </div>
+                                )}
+                              </td>
+                              <td>
+                                <div className="font-semibold">{c.manufacturer || "-"}</div>
+                                {c.storageLocation && c.storageLocation !== "-" && (
+                                  <div className="text-[10px] font-mono text-slate-400">
+                                    {c.storageLocation}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="font-mono">
+                                <div className="font-bold">
+                                  {weightNum > 0 ? `${weightNum.toLocaleString()} kg` : "0"}
+                                </div>
+                                {actualNum > 0 && actualNum !== weightNum && (
+                                  <div className="text-[10px] text-slate-400">
+                                    {isThai
+                                      ? `ชั่งจริง ${actualNum.toLocaleString()}`
+                                      : `Act ${actualNum.toLocaleString()}`}
+                                  </div>
+                                )}
+                              </td>
+                              <td>
+                                <div className="font-mono text-[11px] text-slate-700 dark:text-slate-200">
+                                  {c.conditionText || "-"}
+                                </div>
+                                {c.usageType && (
+                                  <div className="text-[10px] font-mono text-cyan-600 dark:text-cyan-400 mt-0.5">
+                                    {c.usageType}
+                                  </div>
+                                )}
+                              </td>
+                              <td>
+                                <span
+                                  className={`px-2 py-0.5 rounded font-mono font-bold whitespace-nowrap ${
+                                    isMachineFrontLoc
+                                      ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30"
+                                      : layoutDisplay !== "-"
+                                      ? "bg-sky-500/20 text-sky-600 dark:text-sky-400"
+                                      : "bg-slate-500/15 text-slate-400"
+                                  }`}
+                                >
+                                  {layoutDisplay}
+                                </span>
+                              </td>
+                              <td>
+                                {(() => {
+                                  const displayStatus = resolveCoilStockDisplayStatus(c);
+                                  const badgeClass =
+                                    displayStatus === "available"
+                                      ? "bg-emerald-500/20 text-emerald-600 dark:text-emerald-400"
+                                      : displayStatus === "pending_inbound"
+                                      ? "bg-sky-500/20 text-sky-600 dark:text-sky-300"
+                                      : displayStatus === "waiting_sap"
+                                      ? "bg-orange-500/20 text-orange-600 dark:text-orange-300"
+                                      : displayStatus === "staged"
+                                      ? "bg-amber-500/20 text-amber-600 dark:text-amber-400"
+                                      : "bg-slate-500/20 text-slate-500 dark:text-slate-400";
+                                  return (
+                                    <span
+                                      className={`px-2 py-0.5 rounded text-[10.5px] font-bold whitespace-nowrap ${badgeClass}`}
+                                    >
+                                      {getCoilStockDisplayStatusLabel(c, isThai)}
+                                    </span>
+                                  );
+                                })()}
+                              </td>
+                              {isStockManageMode && (
+                                <td
+                                  className="text-center whitespace-nowrap"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={isStockManageBusy}
+                                      onClick={() => openStockEditModal(c)}
+                                      title={isThai ? "แก้ไข Batch / ข้อมูล" : "Edit Batch / Details"}
+                                      className="h-[24px] w-[24px] rounded-[4px] border border-[#b9d9eb] dark:border-sky-800 bg-[#edf7fb] dark:bg-sky-950/40 text-[#075985] dark:text-sky-300 hover:bg-[#dceff8] inline-flex items-center justify-center cursor-pointer"
+                                    >
+                                      <Pencil size={11} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isStockManageBusy}
+                                      onClick={() => openStockLayoutModal([batchKey])}
+                                      title={isThai ? "แก้ไข Layout" : "Update Layout"}
+                                      className="h-[24px] w-[24px] rounded-[4px] border border-purple-300 dark:border-purple-800 bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 hover:bg-purple-100 inline-flex items-center justify-center cursor-pointer"
+                                    >
+                                      <MapPin size={11} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isStockManageBusy}
+                                      onClick={() => void handleDeleteSelectedStockBatches([c])}
+                                      title={isThai ? "ลบ Batch นี้" : "Delete Batch"}
+                                      className="h-[24px] w-[24px] rounded-[4px] border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 hover:bg-rose-100 inline-flex items-center justify-center cursor-pointer"
+                                    >
+                                      <Trash2 size={11} />
+                                    </button>
+                                  </div>
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })}
+                        {filteredStockRows.length === 0 && (
+                          <tr>
+                            <td
+                              colSpan={isStockManageMode ? 11 : 9}
+                              className="text-center py-8 text-slate-400"
+                            >
+                              {isThai
+                                ? "ไม่พบรายการสต๊อกเหล็กม้วนที่ค้นหา"
+                                : "No matching coil stock records."}
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              );
+            })()}
 
             {filteredStockRows.length > 0 && (() => {
               const totalStockPages = Math.max(1, Math.ceil(filteredStockRows.length / STOCK_PAGE_SIZE));
@@ -12874,6 +16861,596 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                 </div>
               );
             })()}
+          </div>
+        </div>
+      )}
+
+      {/* Stock Manage Modal 1: Edit Batch / Stock Fields */}
+      {stockEditTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/75 backdrop-blur-sm"
+          onMouseDown={() => {
+            if (!isStockManageBusy) setStockEditTarget(null);
+          }}
+        >
+          <form
+            data-testid="stock-edit-modal"
+            onSubmit={handleSaveStockEdit}
+            onMouseDown={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl rounded-[8px] border bg-white dark:bg-[#111e38] border-[#d9e0e5] dark:border-[#1e3a5f] shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+          >
+            <div className="px-4 py-2.5 border-b flex items-center justify-between bg-[#f7f9fb] dark:bg-[#0d1b33] border-[#d9e0e5] dark:border-[#1e3a5f]">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/50 text-[#087eaf] dark:text-[#38bdf8] border border-[#b9d9eb] dark:border-sky-800">
+                  <Pencil size={14} />
+                </div>
+                <div>
+                  <h3 className="text-[13px] font-bold text-[#1d2d3e] dark:text-slate-100 m-0 leading-tight">
+                    {isThai
+                      ? `แก้ไขข้อมูลสต๊อก / Batch (${stockEditTarget.batch})`
+                      : `Edit Stock Batch (${stockEditTarget.batch})`}
+                  </h3>
+                  <p className="text-[10.5px] text-[#556b82] dark:text-slate-400 m-0 mt-0.5">
+                    {isThai
+                      ? "แก้ไขรหัส Batch ที่พิมพ์ผิด, ข้อมูลสเปก หรือพิกัด Layout และบันทึกลง Cloudflare D1 ทันที"
+                      : "Correct misspelled Batch code, spec fields, or Layout and sync directly to Cloudflare D1"}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isStockManageBusy}
+                onClick={() => setStockEditTarget(null)}
+                className="p-1 rounded-[4px] text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-4 overflow-y-auto space-y-3">
+              {/* Batch / Barcode Field with Live Duplicate Validation */}
+              <div className="p-2.5 rounded-[6px] bg-[#f7f9fb] dark:bg-[#0c1930] border border-[#d9e0e5] dark:border-[#1e3a5f] space-y-1.5">
+                <label className="block text-[11px] font-bold text-[#1d2d3e] dark:text-slate-100">
+                  {isThai ? "รหัส Batch / Barcode *" : "Batch / Barcode *"}
+                </label>
+                <input
+                  type="text"
+                  data-testid="stock-edit-batch-input"
+                  maxLength={20}
+                  value={stockEditForm.batch}
+                  onChange={(e) =>
+                    setStockEditForm((prev) => ({
+                      ...prev,
+                      batch: e.target.value.toUpperCase(),
+                    }))
+                  }
+                  className={`w-full h-[34px] px-2.5 rounded-[4px] font-mono text-[12.5px] font-bold border bg-white dark:bg-[#111e38] text-[#1d2d3e] dark:text-white focus:outline-none ${
+                    stockEditValidation && !stockEditValidation.valid
+                      ? "border-red-500 focus:border-red-500"
+                      : "border-[#b9c9d2] dark:border-[#1e3a5f] focus:border-[#087eaf]"
+                  }`}
+                />
+                {stockEditValidation && !stockEditValidation.valid && (
+                  <p className="text-[10.5px] font-bold text-red-600 dark:text-red-400 flex items-center gap-1 m-0">
+                    <AlertTriangle size={12} className="shrink-0" />
+                    <span>{isThai ? stockEditValidation.errorTh : stockEditValidation.errorEn}</span>
+                  </p>
+                )}
+                {stockEditValidation?.valid &&
+                  stockEditValidation.isBatchRenamed &&
+                  stockEditLinkedOrdersPreview.length > 0 && (
+                    <p className="text-[10.5px] font-semibold text-amber-700 dark:text-amber-300 flex items-center gap-1 m-0">
+                      <Info size={12} className="shrink-0" />
+                      <span>
+                        {isThai
+                          ? `ระบบจะอัปเดตอ้างอิง Batch ใหม่ในใบสั่งเบิกที่เกี่ยวข้องอัตโนมัติ (${stockEditLinkedOrdersPreview
+                              .map((o) => o.orderNo)
+                              .join(", ")})`
+                          : `Will also update Batch reference in linked orders: ${stockEditLinkedOrdersPreview
+                              .map((o) => o.orderNo)
+                              .join(", ")}`}
+                      </span>
+                    </p>
+                  )}
+              </div>
+
+              {/* Main Fields Grid */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
+                    Coil No.
+                  </label>
+                  <input
+                    type="text"
+                    value={stockEditForm.coilNo}
+                    onChange={(e) =>
+                      setStockEditForm((prev) => ({ ...prev, coilNo: e.target.value }))
+                    }
+                    className="w-full h-[32px] px-2.5 rounded-[4px] font-mono text-[11.5px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-[#087eaf]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
+                    Heat No.
+                  </label>
+                  <input
+                    type="text"
+                    value={stockEditForm.heatNo}
+                    onChange={(e) =>
+                      setStockEditForm((prev) => ({ ...prev, heatNo: e.target.value }))
+                    }
+                    className="w-full h-[32px] px-2.5 rounded-[4px] font-mono text-[11.5px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-[#087eaf]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
+                    {isThai ? "เกรดเหล็ก (Grade)" : "Grade"}
+                  </label>
+                  <input
+                    type="text"
+                    value={stockEditForm.grade}
+                    onChange={(e) =>
+                      setStockEditForm((prev) => ({ ...prev, grade: e.target.value.toUpperCase() }))
+                    }
+                    className="w-full h-[32px] px-2.5 rounded-[4px] font-mono text-[11.5px] font-bold border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-[#087eaf]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
+                    {isThai ? "น้ำหนัก (kg)" : "Weight (kg)"}
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={stockEditForm.weightKg}
+                    onChange={(e) =>
+                      setStockEditForm((prev) => ({ ...prev, weightKg: e.target.value }))
+                    }
+                    className="w-full h-[32px] px-2.5 rounded-[4px] font-mono text-[11.5px] font-bold border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-[#087eaf]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
+                    {isThai ? "ความหนา Cert (mm)" : "Cert Thickness (mm)"}
+                  </label>
+                  <input
+                    type="text"
+                    value={stockEditForm.certThickness}
+                    onChange={(e) =>
+                      setStockEditForm((prev) => ({ ...prev, certThickness: e.target.value }))
+                    }
+                    className="w-full h-[32px] px-2.5 rounded-[4px] font-mono text-[11.5px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-[#087eaf]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
+                    {isThai ? "ความกว้าง (mm)" : "Width (mm)"}
+                  </label>
+                  <input
+                    type="text"
+                    value={stockEditForm.width}
+                    onChange={(e) =>
+                      setStockEditForm((prev) => ({ ...prev, width: e.target.value }))
+                    }
+                    className="w-full h-[32px] px-2.5 rounded-[4px] font-mono text-[11.5px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-[#087eaf]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
+                    {isThai ? "ผู้ผลิต (Mill)" : "Manufacturer"}
+                  </label>
+                  <input
+                    type="text"
+                    value={stockEditForm.manufacturer}
+                    onChange={(e) =>
+                      setStockEditForm((prev) => ({ ...prev, manufacturer: e.target.value }))
+                    }
+                    className="w-full h-[32px] px-2.5 rounded-[4px] text-[11.5px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-[#087eaf]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
+                    {isThai ? "Storage Location (SLoc)" : "SAP Storage Location"}
+                  </label>
+                  <input
+                    type="text"
+                    value={stockEditForm.storageLocation}
+                    onChange={(e) =>
+                      setStockEditForm((prev) => ({
+                        ...prev,
+                        storageLocation: e.target.value.toUpperCase(),
+                      }))
+                    }
+                    className="w-full h-[32px] px-2.5 rounded-[4px] font-mono text-[11.5px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-[#087eaf]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
+                    {isThai ? "สภาพสินค้า (Condition)" : "Condition"}
+                  </label>
+                  <input
+                    type="text"
+                    value={stockEditForm.conditionText}
+                    onChange={(e) =>
+                      setStockEditForm((prev) => ({ ...prev, conditionText: e.target.value }))
+                    }
+                    className="w-full h-[32px] px-2.5 rounded-[4px] text-[11.5px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-[#087eaf]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
+                    {isThai ? "การใช้งาน (Usage)" : "Usage Type"}
+                  </label>
+                  <input
+                    type="text"
+                    value={stockEditForm.usageType}
+                    onChange={(e) =>
+                      setStockEditForm((prev) => ({ ...prev, usageType: e.target.value }))
+                    }
+                    className="w-full h-[32px] px-2.5 rounded-[4px] text-[11.5px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-[#087eaf]"
+                  />
+                </div>
+              </div>
+
+              {/* Layout / Storage Area Section */}
+              <div className="p-2.5 rounded-[6px] bg-[#f7f9fb] dark:bg-[#0c1930] border border-[#d9e0e5] dark:border-[#1e3a5f] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-bold text-[#1d2d3e] dark:text-slate-100 flex items-center gap-1">
+                    <MapPin size={12} className="text-purple-500" />
+                    <span>{isThai ? "Layout / พื้นที่จัดเก็บ" : "Layout / Storage Location"}</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setStockEditShowLayoutPicker((prev) => !prev)}
+                    className="text-[10.5px] font-semibold text-[#087eaf] dark:text-[#38bdf8] hover:underline cursor-pointer"
+                  >
+                    {stockEditShowLayoutPicker
+                      ? isThai
+                        ? "ซ่อนตัวเลือกพิกัด"
+                        : "Hide Picker"
+                      : isThai
+                      ? "เลือกจากคลัง E / H / ฝากวางหน้าเครื่อง"
+                      : "Pick from E / H / Machine-Front"}
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={stockEditForm.location}
+                  onChange={(e) =>
+                    setStockEditForm((prev) => ({
+                      ...prev,
+                      location: e.target.value.toUpperCase(),
+                    }))
+                  }
+                  placeholder={isThai ? "เช่น E7/1/1/1, H9/2/1/1, หน้าเครื่อง CL03, ถนน E หรือ -" : "e.g. E7/1/1/1, หน้าเครื่อง CL03, or -"}
+                  className="w-full h-[32px] px-2.5 rounded-[4px] font-mono text-[11.5px] font-bold border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#111e38] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-purple-500"
+                />
+                {stockEditShowLayoutPicker && (
+                  <div className="space-y-1.5 pt-1 border-t border-[#e5eaee] dark:border-[#1e3a5f]">
+                    <div className="flex flex-wrap gap-1">
+                      {(
+                        [
+                          { id: "ALL" as const, labelTh: "ทั้งหมด", labelEn: "All" },
+                          { id: "E" as const, labelTh: "อาคาร E", labelEn: "Bldg E" },
+                          { id: "H" as const, labelTh: "อาคาร H", labelEn: "Bldg H" },
+                          { id: "OTHER" as const, labelTh: "อาคาร 05/21", labelEn: "05/21" },
+                          {
+                            id: "MACHINE_FRONT" as const,
+                            labelTh: "ฝากวางหน้าเครื่อง",
+                            labelEn: "Machine-Front",
+                          },
+                        ]
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setStockEditLayoutGroup(tab.id)}
+                          className={`h-[24px] px-2 rounded-[4px] text-[10px] font-bold border cursor-pointer ${
+                            stockEditLayoutGroup === tab.id
+                              ? "bg-purple-600 text-white border-purple-500"
+                              : "bg-white dark:bg-[#111e38] text-slate-600 dark:text-slate-300 border-[#d9e0e5] dark:border-[#1e3a5f]"
+                          }`}
+                        >
+                          {isThai ? tab.labelTh : tab.labelEn}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="max-h-[120px] overflow-y-auto flex flex-wrap gap-1">
+                      {filteredStockEditLayoutOptions.map((opt) => {
+                        const isPicked =
+                          stockEditForm.location.trim().toUpperCase() === opt.code.toUpperCase();
+                        return (
+                          <button
+                            key={opt.code}
+                            type="button"
+                            onClick={() =>
+                              setStockEditForm((prev) => ({ ...prev, location: opt.code }))
+                            }
+                            className={`h-[24px] px-2 rounded-[4px] font-mono text-[10px] font-bold border cursor-pointer ${
+                              isPicked
+                                ? opt.group === "MACHINE_FRONT"
+                                  ? "bg-amber-600 text-white border-amber-500"
+                                  : "bg-purple-600 text-white border-purple-500"
+                                : opt.group === "MACHINE_FRONT"
+                                ? "bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700"
+                                : "bg-white dark:bg-[#111e38] text-[#1d2d3e] dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-purple-400"
+                            }`}
+                          >
+                            {opt.labelTh}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-[10.5px] font-semibold text-[#556b82] dark:text-slate-300 mb-1">
+                  {isThai ? "หมายเหตุ (Remark)" : "Remark"}
+                </label>
+                <input
+                  type="text"
+                  value={stockEditForm.remark}
+                  onChange={(e) =>
+                    setStockEditForm((prev) => ({ ...prev, remark: e.target.value }))
+                  }
+                  className="w-full h-[32px] px-2.5 rounded-[4px] text-[11.5px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-[#087eaf]"
+                />
+              </div>
+            </div>
+
+            <div className="px-4 py-2.5 bg-[#f7f9fb] dark:bg-[#0d1b33] border-t border-[#d9e0e5] dark:border-[#1e3a5f] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isStockManageBusy}
+                onClick={() => setStockEditTarget(null)}
+                className="h-[30px] px-3 rounded-[4px] text-[11.5px] font-semibold border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#111e38] text-slate-600 dark:text-slate-300 hover:bg-slate-100 cursor-pointer"
+              >
+                {isThai ? "ยกเลิก" : "Cancel"}
+              </button>
+              <button
+                type="submit"
+                data-testid="stock-edit-save-btn"
+                disabled={isStockManageBusy || Boolean(stockEditValidation && !stockEditValidation.valid)}
+                className="h-[30px] px-3.5 rounded-[4px] text-[11.5px] font-semibold bg-[#087eaf] hover:bg-[#075985] disabled:opacity-45 disabled:cursor-not-allowed text-white inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+              >
+                {isStockManageBusy ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />}
+                <span>{isThai ? "บันทึกการแก้ไข" : "Save Changes"}</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Stock Manage Modal 2: Update / Relocate Layout (1 or Multiple Selected Batches) */}
+      {stockLayoutModalBatches.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/75 backdrop-blur-sm"
+          onMouseDown={() => {
+            if (!isStockManageBusy) setStockLayoutModalBatches([]);
+          }}
+        >
+          <div
+            data-testid="stock-layout-modal"
+            onMouseDown={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl rounded-[8px] border bg-white dark:bg-[#111e38] border-[#d9e0e5] dark:border-[#1e3a5f] shadow-2xl overflow-hidden max-h-[90vh] flex flex-col"
+          >
+            <div className="px-4 py-2.5 border-b flex items-center justify-between bg-[#f7f9fb] dark:bg-[#0d1b33] border-[#d9e0e5] dark:border-[#1e3a5f]">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 rounded-[4px] bg-purple-50 dark:bg-purple-950/50 text-purple-600 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
+                  <MapPin size={14} />
+                </div>
+                <div>
+                  <h3 className="text-[13px] font-bold text-[#1d2d3e] dark:text-slate-100 m-0 leading-tight">
+                    {isThai
+                      ? `แก้ไข Layout / พื้นที่จัดเก็บ (${stockLayoutModalBatches.length} Batch)`
+                      : `Update Layout / Storage (${stockLayoutModalBatches.length} Batch)`}
+                  </h3>
+                  <p className="text-[10.5px] text-[#556b82] dark:text-slate-400 m-0 mt-0.5">
+                    {isThai
+                      ? "เลือกพื้นที่จัดเก็บจากอาคาร E / H / 05·21 / ฝากวางหน้าเครื่อง หรือระบุพิกัดใหม่และบันทึกลง Cloudflare D1 ทันที"
+                      : "Pick a target bay from Building E / H / 05·21 / Machine-Front or enter coordinate directly"}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isStockManageBusy}
+                onClick={() => setStockLayoutModalBatches([])}
+                className="p-1 rounded-[4px] text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-4 overflow-y-auto space-y-3">
+              {/* Selected Batches Preview */}
+              <div className="p-2 rounded-[5px] bg-[#f7f9fb] dark:bg-[#0c1930] border border-[#e5eaee] dark:border-[#1e3a5f]">
+                <div className="text-[10px] font-bold text-[#556b82] dark:text-slate-400 mb-1">
+                  {isThai ? "รายการ Batch ที่กำลังอัปเดต Layout:" : "Target Batches:"}
+                </div>
+                <div className="flex flex-wrap gap-1 max-h-[64px] overflow-y-auto">
+                  {stockLayoutModalBatches.slice(0, 20).map((b) => (
+                    <span
+                      key={b}
+                      className="px-1.5 py-0.5 rounded-[3px] bg-white dark:bg-[#111e38] border border-[#d9e0e5] dark:border-[#1e3a5f] font-mono text-[10.5px] font-bold text-[#1d2d3e] dark:text-slate-100"
+                    >
+                      {b}
+                    </span>
+                  ))}
+                  {stockLayoutModalBatches.length > 20 && (
+                    <span className="text-[10.5px] font-semibold text-slate-500">
+                      +{stockLayoutModalBatches.length - 20} {isThai ? "รายการ" : "more"}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Target Layout Direct Input */}
+              <div className="space-y-1">
+                <label className="block text-[11px] font-bold text-[#1d2d3e] dark:text-slate-100">
+                  {isThai ? "พิกัด Layout ปลายทาง *" : "Destination Layout Coordinate *"}
+                </label>
+                <input
+                  type="text"
+                  data-testid="stock-layout-target-input"
+                  value={stockLayoutTargetInput}
+                  onChange={(e) => setStockLayoutTargetInput(e.target.value.toUpperCase())}
+                  placeholder={
+                    isThai
+                      ? "พิมพ์พิกัด เช่น E7/1/1/1, H9/2/1/1 หรือคลิกเลือกจากรายการด้านล่าง..."
+                      : "Type e.g. E7/1/1/1, H9/2/1/1 or pick from options below..."
+                  }
+                  className={`w-full h-[34px] px-2.5 rounded-[4px] font-mono text-[12.5px] font-bold border bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-white focus:outline-none ${
+                    stockLayoutValidation && !stockLayoutValidation.valid
+                      ? "border-red-500"
+                      : "border-[#b9c9d2] dark:border-[#1e3a5f] focus:border-purple-500"
+                  }`}
+                />
+                {stockLayoutValidation && !stockLayoutValidation.valid && (
+                  <p className="text-[10.5px] font-bold text-red-600 dark:text-red-400 flex items-center gap-1 m-0">
+                    <AlertTriangle size={12} className="shrink-0" />
+                    <span>
+                      {isThai ? stockLayoutValidation.reasonTh : stockLayoutValidation.reasonEn}
+                    </span>
+                  </p>
+                )}
+              </div>
+
+              {/* Category Filter & Search */}
+              <div className="space-y-2 pt-2 border-t border-[#e5eaee] dark:border-[#1e3a5f]">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex flex-wrap gap-1">
+                    {(
+                      [
+                        { id: "ALL" as const, labelTh: "ทั้งหมด", labelEn: "All" },
+                        { id: "E" as const, labelTh: "อาคาร E", labelEn: "Bldg E" },
+                        { id: "H" as const, labelTh: "อาคาร H", labelEn: "Bldg H" },
+                        { id: "OTHER" as const, labelTh: "อาคาร 05/21", labelEn: "05/21" },
+                        {
+                          id: "MACHINE_FRONT" as const,
+                          labelTh: "ฝากวางหน้าเครื่อง",
+                          labelEn: "Machine-Front",
+                        },
+                      ]
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setStockLayoutGroupFilter(tab.id)}
+                        className={`h-[26px] px-2.5 rounded-[4px] text-[10.5px] font-bold border cursor-pointer transition-colors ${
+                          stockLayoutGroupFilter === tab.id
+                            ? tab.id === "MACHINE_FRONT"
+                              ? "bg-amber-600 text-white border-amber-500"
+                              : "bg-purple-600 text-white border-purple-500"
+                            : "bg-[#f8fafc] dark:bg-[#0c1930] text-slate-600 dark:text-slate-300 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-purple-400"
+                        }`}
+                      >
+                        {isThai ? tab.labelTh : tab.labelEn}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="relative w-full sm:w-52">
+                    <Search
+                      size={12}
+                      className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-slate-400"
+                    />
+                    <input
+                      type="text"
+                      value={stockLayoutSearch}
+                      onChange={(e) => setStockLayoutSearch(e.target.value)}
+                      placeholder={isThai ? "กรองพื้นที่ / ประตู / เครื่อง..." : "Filter area..."}
+                      className="w-full h-[26px] pl-7 pr-2 rounded-[4px] text-[11px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-purple-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="max-h-[210px] overflow-y-auto grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-1.5 p-1">
+                  {filteredStockLayoutOptions.map((opt) => {
+                    const normalizedInput =
+                      normalizeMachineFrontStagingLocation(stockLayoutTargetInput) ||
+                      stockLayoutTargetInput.trim().toUpperCase();
+                    const isPicked = normalizedInput === opt.code.toUpperCase();
+                    const isMachineFront = opt.group === "MACHINE_FRONT";
+                    return (
+                      <button
+                        key={opt.code}
+                        type="button"
+                        onClick={() => setStockLayoutTargetInput(opt.code)}
+                        className={`px-2 py-1.5 rounded-[4px] border text-left cursor-pointer transition-colors ${
+                          isPicked
+                            ? isMachineFront
+                              ? "bg-amber-600 text-white border-amber-500 shadow-xs"
+                              : "bg-purple-600 text-white border-purple-500 shadow-xs"
+                            : isMachineFront
+                            ? "bg-amber-50/75 dark:bg-amber-950/25 text-amber-900 dark:text-amber-200 border-amber-300/80 dark:border-amber-700/70 hover:border-amber-500"
+                            : "bg-[#f8fafc] dark:bg-[#0c1930] text-[#1d2d3e] dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-purple-400"
+                        }`}
+                      >
+                        <div className="font-mono text-[11px] font-bold leading-tight truncate">
+                          {isThai ? opt.labelTh : opt.labelEn}
+                        </div>
+                        {opt.subtitleTh && (
+                          <div
+                            className={`text-[9.5px] leading-tight mt-0.5 truncate ${
+                              isPicked
+                                ? "text-white/85"
+                                : isMachineFront
+                                ? "text-amber-700/80 dark:text-amber-300/80"
+                                : "text-slate-500 dark:text-slate-400"
+                            }`}
+                          >
+                            {opt.subtitleTh}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                  {filteredStockLayoutOptions.length === 0 && (
+                    <div className="col-span-full py-4 text-center text-[11px] text-slate-400">
+                      {isThai
+                        ? "ไม่พบตัวเลือกที่ตรงกับคำค้นหา (สามารถพิมพ์พิกัดที่ต้องการในช่องด้านบนได้โดยตรง)"
+                        : "No matching options (you can type any coordinate directly above)"}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="px-4 py-2.5 bg-[#f7f9fb] dark:bg-[#0d1b33] border-t border-[#d9e0e5] dark:border-[#1e3a5f] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isStockManageBusy}
+                onClick={() => setStockLayoutModalBatches([])}
+                className="h-[30px] px-3 rounded-[4px] text-[11.5px] font-semibold border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#111e38] text-slate-600 dark:text-slate-300 hover:bg-slate-100 cursor-pointer"
+              >
+                {isThai ? "ยกเลิก" : "Cancel"}
+              </button>
+              <button
+                type="button"
+                data-testid="stock-layout-save-btn"
+                disabled={
+                  isStockManageBusy ||
+                  !stockLayoutTargetInput.trim() ||
+                  Boolean(stockLayoutValidation && !stockLayoutValidation.valid)
+                }
+                onClick={() => void handleSaveStockLayoutUpdate()}
+                className="h-[30px] px-3.5 rounded-[4px] text-[11.5px] font-semibold bg-purple-600 hover:bg-purple-500 disabled:opacity-45 disabled:cursor-not-allowed text-white inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
+              >
+                {isStockManageBusy ? (
+                  <Loader2 size={13} className="animate-spin" />
+                ) : (
+                  <ArrowRightLeft size={13} />
+                )}
+                <span>
+                  {isThai
+                    ? `บันทึก Layout (${stockLayoutModalBatches.length} ม้วน)`
+                    : `Save Layout (${stockLayoutModalBatches.length})`}
+                </span>
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -13591,26 +18168,29 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
          ===================================================================== */}
       {isImportModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
-          <div className="w-full max-w-6xl bg-white dark:bg-[#111e38] border border-slate-200 dark:border-[#1e3a5f] rounded-2xl shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+          <div className="w-full max-w-[96vw] xl:max-w-[1440px] bg-white dark:bg-[#111e38] border border-slate-200 dark:border-[#1e3a5f] rounded-2xl shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
             <div className="px-5 py-3.5 bg-emerald-600 text-white flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <FileSpreadsheet size={18} />
                 <div>
                   <h3 className="text-sm font-extrabold m-0">
                     {isThai
-                      ? "เพิ่มใบสั่งเบิก / อัปโหลดแผนผลิตจาก Excel และเลือก Batch จากสต๊อก"
-                      : "Import Excel Production Plan & Select Stock Batches"}
+                      ? "เพิ่มใบสั่งเบิก / อัปโหลดแผนผลิตจาก Excel"
+                      : "Import Excel Production Plan"}
                   </h3>
                   <p className="text-[11px] text-emerald-100 m-0">
                     {isThai
-                      ? "วางตารางแผนผลิต 16 คอลัมน์จาก Excel — แถวที่ระบุ Batch no. จะล็อกใช้ตามแผนทันที ส่วนแถวที่ว่างจะดึง Batch จากหน้า สต๊อก ที่ตรงเงื่อนไขมาให้เลือกใช้งาน"
-                      : "Paste 16-column Excel plan — plan-specified Batches are locked; blank Batches match available Stock"}
+                      ? "วางตารางแผนผลิตจาก Excel รูปแบบตารางกระชับ — แถวที่ระบุ Batch no. จะเก็บตามแผนทันที ส่วนแถวที่ว่างไปเลือก/จัดการ Batch ในขั้นตอนถัดไป"
+                      : "Paste Excel production plan — plan-specified Batches are kept as locked; blank rows proceed to Batch selection in the next step"}
                   </p>
                 </div>
               </div>
               <button
                 type="button"
-                onClick={() => setIsImportModalOpen(false)}
+                onClick={() => {
+                  setEditingImportCell(null);
+                  setIsImportModalOpen(false);
+                }}
                 className="p-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white cursor-pointer"
               >
                 <X size={16} />
@@ -13661,597 +18241,952 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-extrabold text-slate-700 dark:text-slate-200 mb-1">
-                  {isThai
-                    ? "3. วางข้อมูลตารางจาก Excel (ใบสั่งผลิต | เครื่องจักร | Material Code | Batch no. | หนา Cert. | Aiming | กว้าง | จำนวน | น้ำหนัก | ผู้ผลิต | Auto skin | Grade | Customer | น้ำหนัก | หมายเหตุ | WH):"
-                    : "3. Paste Excel Production Plan Table (16 columns):"}
-                </label>
-                <textarea
-                  rows={5}
-                  value={rawTableText}
-                  onChange={(e) => setRawTableText(e.target.value)}
-                  placeholder={
-                    isThai
-                      ? "คัดลอกจาก Excel (รวมหัวตารางหรือไม่รวมก็ได้) แล้วกด Ctrl+V วางที่นี่...\nตัวอย่าง:\nใบสั่งผลิต\tเครื่องจักร\tMaterial Code\tBatch no.\tหนา Cert.\tAiming\tกว้าง\tจำนวน\tน้ำหนัก\tผู้ผลิต\tAuto skin\tGrade\tCustomer\tน้ำหนัก\tหมายเหตุ\tWH\n1020176423\tCL03\t4STLCOIL\tLEE0002176\t5\t5\t1,524\t1\t20,775\t\t\t304 NO.1\tลีแอนด์สตีล\t3,589\tสแตนเลสจ้างตัด\t"
-                      : "Copy from Excel and paste (Ctrl+V) here..."
-                  }
-                  className="w-full p-2.5 rounded-xl text-xs font-mono border border-slate-300 dark:border-[#1e3a5f] bg-slate-50 dark:bg-[#0c1930] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
-                />
-              </div>
-
-              {importError && (
-                <div className="p-3 rounded-xl bg-red-500/15 border border-red-500/40 text-red-600 dark:text-red-300 text-xs font-bold flex items-center gap-2">
-                  <AlertTriangle size={15} />
-                  <span>{importError}</span>
-                </div>
-              )}
-
-              {/* Live Preview Table + Inline Stock Batch Selector */}
+              {/* Section 3: Compact Excel / Spreadsheet Production Plan Table */}
               {(() => {
                 const detectedMachines = Array.from(
-                  new Set(parsedPreviewItems.map((i) => i.machineId || importMachineId))
+                  new Set(
+                    parsedPreviewItems
+                      .map((i) => (i.machineId || importMachineId || "").trim().toUpperCase())
+                      .filter(Boolean)
+                  )
                 );
-                const totalCoilsInPreview = parsedPreviewItems.reduce(
-                  (sum, itm) => sum + (itm.coilQty && itm.coilQty > 0 ? itm.coilQty : 1),
-                  0
-                );
+                const totalCoilsInPreview = importTableValidation.totalQty;
                 const lockedCoilsCount = parsedPreviewItems.reduce(
                   (sum, itm) =>
                     itm.batch && itm.batch.trim() && itm.batch.trim() !== "-" ? sum + 1 : sum,
                   0
                 );
-                const openCoilsNeeded = Math.max(0, totalCoilsInPreview - lockedCoilsCount);
-                const totalPickedFromStock = Object.values(importSelectedBatches).reduce(
-                  (sum, list) => sum + (list?.length || 0),
-                  0
-                );
+                const allNightShiftChecked =
+                  parsedPreviewItems.length > 0 &&
+                  parsedPreviewItems.every((itm) => resolveWhShiftInfo(itm.whStatus).isNightShift);
+                const someNightShiftChecked =
+                  parsedPreviewItems.some((itm) => resolveWhShiftInfo(itm.whStatus).isNightShift) &&
+                  !allNightShiftChecked;
 
-                return (
-                  <div className="border border-slate-200 dark:border-[#1e3a5f] rounded-xl overflow-hidden">
-                    <div className="px-3.5 py-2 bg-slate-100 dark:bg-[#0c1930] border-b border-slate-200 dark:border-[#1e3a5f] flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-extrabold text-slate-800 dark:text-slate-100">
-                          {isThai
-                            ? `แผนผลิตที่ตรวจพบ (${parsedPreviewItems.length} ใบสั่ง · ${totalCoilsInPreview} ม้วน)`
-                            : `Detected Plan (${parsedPreviewItems.length} rows · ${totalCoilsInPreview} coils)`}
-                        </span>
-                        <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-mono text-[10.5px] font-bold">
-                          {isThai ? "เครื่อง:" : "MC:"}{" "}
-                          {detectedMachines.length > 0 ? detectedMachines.join(", ") : importMachineId}
-                        </span>
-                        {parsedPreviewItems.length > 0 && (
-                          <>
-                            <span className="px-2 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10.5px] font-bold">
-                              {isThai ? `ตามแผน: ${lockedCoilsCount}` : `Plan: ${lockedCoilsCount}`}
-                            </span>
-                            <span className="px-2 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300 text-[10.5px] font-bold">
-                              {isThai
-                                ? `เลือกจากสต๊อก: ${totalPickedFromStock}/${openCoilsNeeded}`
-                                : `Stock Picked: ${totalPickedFromStock}/${openCoilsNeeded}`}
-                            </span>
-                            <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 text-[10.5px] font-semibold">
-                              {isThai
-                                ? `สต๊อกพร้อมใช้: ${stockBalanceAvailableCoils.length.toLocaleString()} ม้วน`
-                                : `Avail Stock: ${stockBalanceAvailableCoils.length.toLocaleString()}`}
-                            </span>
-                          </>
-                        )}
-                      </div>
+                const handleCellExcelPaste = (e: React.ClipboardEvent<HTMLElement>) => {
+                  const text = e.clipboardData.getData("text");
+                  if (text && (text.includes("\t") || text.includes("\n"))) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    applyPastedExcelTextToTable(text);
+                  }
+                };
 
-                      {openCoilsNeeded > 0 && (
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={handleAutoPickImportBatches}
-                            className="h-[26px] px-2.5 rounded-[4px] bg-blue-600 hover:bg-blue-500 text-white !text-[11px] font-semibold leading-none inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shadow-xs"
-                          >
-                            <Sparkles size={11} />
-                            <span>
-                              {isThai ? "เลือก Batch อัตโนมัติ" : "Auto-Pick Batches"}
-                            </span>
-                          </button>
-                          {totalPickedFromStock > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => setImportSelectedBatches({})}
-                              className="h-[26px] px-2 rounded-[4px] border border-slate-300 dark:border-[#1e3a5f] text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800 !text-[11px] font-semibold leading-none cursor-pointer whitespace-nowrap"
-                            >
-                              {isThai ? "ล้างที่เลือก" : "Clear Picks"}
-                            </button>
-                          )}
+                const renderSpreadsheetCell = (params: {
+                  rowIdx: number;
+                  field: ImportSpreadsheetField;
+                  displayValue: React.ReactNode;
+                  editValue: string | number;
+                  inputType?: "text" | "number";
+                  listId?: string;
+                  align?: "left" | "center" | "right";
+                  cellClassName?: string;
+                  hasError?: boolean;
+                  hasWarning?: boolean;
+                  placeholder?: string;
+                  title?: string;
+                  min?: number;
+                  step?: number | "any";
+                }) => {
+                  const isEditing =
+                    editingImportCell?.rowIdx === params.rowIdx &&
+                    editingImportCell?.field === params.field;
+                  const alignClass =
+                    params.align === "right"
+                      ? "text-right"
+                      : params.align === "center"
+                      ? "text-center"
+                      : "text-left";
+                  const stateBorderClass = isEditing
+                    ? "ring-2 ring-inset ring-emerald-500 bg-white dark:bg-[#081326] z-10"
+                    : params.hasError
+                    ? "bg-red-50/90 dark:bg-red-950/45 ring-1 ring-inset ring-red-400/80"
+                    : params.hasWarning
+                    ? "bg-amber-50/70 dark:bg-amber-950/25"
+                    : "hover:bg-emerald-50/60 dark:hover:bg-emerald-950/25";
+
+                  return (
+                    <td
+                      data-testid={`import-cell-${params.rowIdx}-${params.field}`}
+                      tabIndex={isEditing ? -1 : 0}
+                      title={params.title}
+                      onClick={() => {
+                        if (!isEditing) {
+                          setEditingImportCell({
+                            rowIdx: params.rowIdx,
+                            field: params.field,
+                          });
+                        }
+                      }}
+                      onDoubleClick={() => {
+                        setEditingImportCell({
+                          rowIdx: params.rowIdx,
+                          field: params.field,
+                        });
+                      }}
+                      onKeyDown={(e) => {
+                        if (isEditing) return;
+                        if (e.key === "Enter" || e.key === "F2") {
+                          e.preventDefault();
+                          setEditingImportCell({
+                            rowIdx: params.rowIdx,
+                            field: params.field,
+                          });
+                        } else if (e.key === "Backspace" || e.key === "Delete") {
+                          e.preventDefault();
+                          handleUpdateImportTableCell(params.rowIdx, params.field, "");
+                        }
+                      }}
+                      onPaste={handleCellExcelPaste}
+                      className={`!p-0 h-[30px] border-r border-slate-200/90 dark:border-[#1a2f52] align-middle cursor-cell select-none transition-colors focus:outline-none focus:ring-2 focus:ring-inset focus:ring-emerald-500/70 ${alignClass} ${stateBorderClass}`}
+                    >
+                      {isEditing ? (
+                        <input
+                          autoFocus
+                          type={params.inputType || "text"}
+                          list={params.listId}
+                          min={params.min}
+                          step={params.step}
+                          value={params.editValue}
+                          placeholder={params.placeholder}
+                          onFocus={(e) => e.currentTarget.select()}
+                          onChange={(e) =>
+                            handleUpdateImportTableCell(
+                              params.rowIdx,
+                              params.field,
+                              e.target.value
+                            )
+                          }
+                          onBlur={() => {
+                            setEditingImportCell((prev) =>
+                              prev?.rowIdx === params.rowIdx && prev?.field === params.field
+                                ? null
+                                : prev
+                            );
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              setEditingImportCell(null);
+                            } else if (e.key === "Enter") {
+                              e.preventDefault();
+                              handleNavigateImportSpreadsheetCell(
+                                params.rowIdx,
+                                params.field,
+                                e.shiftKey ? "up" : "down"
+                              );
+                            } else if (e.key === "Tab") {
+                              e.preventDefault();
+                              handleNavigateImportSpreadsheetCell(
+                                params.rowIdx,
+                                params.field,
+                                e.shiftKey ? "prev" : "next"
+                              );
+                            }
+                          }}
+                          onPaste={handleCellExcelPaste}
+                          className={`w-full h-full px-2 bg-transparent border-0 text-[11.5px] text-slate-900 dark:text-white focus:outline-none ${alignClass} ${
+                            params.cellClassName || ""
+                          }`}
+                        />
+                      ) : (
+                        <div
+                          className={`w-full h-full px-2 flex items-center whitespace-nowrap overflow-hidden text-ellipsis text-[11.5px] ${
+                            params.align === "right"
+                              ? "justify-end"
+                              : params.align === "center"
+                              ? "justify-center"
+                              : "justify-start"
+                          } ${params.cellClassName || ""}`}
+                        >
+                          {params.displayValue}
                         </div>
                       )}
+                    </td>
+                  );
+                };
+
+                return (
+                  <div
+                    className="space-y-2.5"
+                    onPaste={(e) => {
+                      const target = e.target as HTMLElement | null;
+                      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+                        return;
+                      }
+                      const text = e.clipboardData.getData("text");
+                      if (text && text.trim()) {
+                        e.preventDefault();
+                        applyPastedExcelTextToTable(text);
+                      }
+                    }}
+                  >
+                    <datalist id="import-coil-machines-list">
+                      {coilMachines.map((m) => (
+                        <option key={m} value={m} />
+                      ))}
+                    </datalist>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="block text-xs font-extrabold text-slate-700 dark:text-slate-200">
+                        {isThai
+                          ? "3. วางข้อมูลตารางจาก Excel (รูปแบบตาราง Excel · คลิกที่เซลล์เพื่อแก้ไข):"
+                          : "3. Paste Excel Production Plan (Spreadsheet Grid · Click any cell to edit):"}
+                      </label>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {parsedPreviewItems.length > 0 && (
+                          <div className="inline-flex rounded-[4px] border border-[#b9c9d2] dark:border-[#1e3a5f] overflow-hidden text-[10.5px] font-semibold">
+                            <button
+                              type="button"
+                              onClick={() => setImportPasteMode("replace")}
+                              className={`h-[26px] px-2 cursor-pointer transition-colors ${
+                                importPasteMode === "replace"
+                                  ? "bg-emerald-600 text-white"
+                                  : "bg-white dark:bg-[#0c1930] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#15284a]"
+                              }`}
+                            >
+                              {isThai ? "วางแทนที่" : "Replace"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setImportPasteMode("append")}
+                              className={`h-[26px] px-2 border-l border-[#b9c9d2] dark:border-[#1e3a5f] cursor-pointer transition-colors ${
+                                importPasteMode === "append"
+                                  ? "bg-emerald-600 text-white"
+                                  : "bg-white dark:bg-[#0c1930] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#15284a]"
+                              }`}
+                            >
+                              {isThai ? "วางต่อท้าย" : "Append"}
+                            </button>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          data-testid="import-paste-clipboard-btn"
+                          onClick={() => void handlePasteFromClipboardButton()}
+                          className="h-[26px] px-2.5 rounded-[4px] bg-emerald-600 hover:bg-emerald-500 text-white !text-[11px] font-semibold leading-none inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shadow-xs"
+                        >
+                          <ClipboardPaste size={11} />
+                          <span>{isThai ? "วางจาก Excel" : "Paste Excel"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="import-add-row-btn"
+                          onClick={handleAddImportTableRow}
+                          className="h-[26px] px-2.5 rounded-[4px] border border-blue-500/40 bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 !text-[11px] font-semibold leading-none inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                        >
+                          <Plus size={11} />
+                          <span>{isThai ? "เพิ่มแถว" : "Add Row"}</span>
+                        </button>
+                        {parsedPreviewItems.length > 0 && (
+                          <button
+                            type="button"
+                            data-testid="import-clear-table-btn"
+                            onClick={handleClearImportTable}
+                            className="h-[26px] px-2 rounded-[4px] border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 !text-[11px] font-semibold leading-none inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                          >
+                            <Trash2 size={11} />
+                            <span>{isThai ? "ล้างตาราง" : "Clear"}</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
 
-                    <div className="max-h-[46vh] overflow-auto">
-                      <table className="w-full text-[11px]">
-                        <thead>
-                          <tr>
-                            <th>{isThai ? "ใบสั่งผลิต" : "Order"}</th>
-                            <th>{isThai ? "เครื่อง" : "MC"}</th>
-                            <th>Material Code</th>
-                            <th className="min-w-[230px]">
-                              {isThai ? "Batch no. (ตามแผน / เลือกจากสต๊อก)" : "Batch no. (Plan / Stock)"}
-                            </th>
-                            <th>{isThai ? "หนา / Aim" : "Thick/Aim"}</th>
-                            <th>{isThai ? "กว้าง" : "Width"}</th>
-                            <th>{isThai ? "จำนวน" : "Qty"}</th>
-                            <th>{isThai ? "น้ำหนัก" : "Weight"}</th>
-                            <th>{isThai ? "ผู้ผลิต / Skin" : "Mill/Skin"}</th>
-                            <th>Grade</th>
-                            <th>Customer</th>
-                            <th>{isThai ? "นน.ลูกค้า" : "Cust Wt"}</th>
-                            <th>{isThai ? "หมายเหตุ" : "Remark"}</th>
-                            <th>WH</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {parsedPreviewItems.slice(0, 100).map((itm, idx) => {
-                            const hasPlanBatch = Boolean(
-                              itm.batch && itm.batch.trim() && itm.batch.trim() !== "-"
-                            );
-                            const planBatchCode = hasPlanBatch ? itm.batch.trim().toUpperCase() : "";
-                            const planStockInfo = planBatchCode
-                              ? stockBalanceByBatchMap.get(planBatchCode)
-                              : undefined;
-                            const qty = itm.coilQty && itm.coilQty > 0 ? itm.coilQty : 1;
-                            const selectedForRow = importSelectedBatches[idx] || [];
-                            const candidateBucket = importRowStockCandidatesMap.get(idx);
-                            const strictCount = candidateBucket?.strict.length || 0;
-                            const relaxedCount = candidateBucket?.relaxed.length || 0;
-                            const isExpanded = !hasPlanBatch && expandedImportMatchRowIdx === idx;
-                            const isRelaxed = Boolean(importRelaxedMatchRows[idx]);
-                            const activeCandidates = isRelaxed
-                              ? candidateBucket?.relaxed || []
-                              : candidateBucket?.strict || [];
-                            const qSearch = importPickerSearch.trim().toUpperCase();
-                            const filteredCandidates = qSearch
-                              ? activeCandidates.filter(
-                                  (c) =>
-                                    c.coil.batch.toUpperCase().includes(qSearch) ||
-                                    (c.coil.location || "").toUpperCase().includes(qSearch) ||
-                                    (c.coil.materialNo || "").toUpperCase().includes(qSearch) ||
-                                    (c.coil.coilNo || "").toUpperCase().includes(qSearch) ||
-                                    (c.coil.manufacturer || "").toUpperCase().includes(qSearch) ||
-                                    (c.coil.grade || "").toUpperCase().includes(qSearch)
-                                )
-                              : activeCandidates;
+                    {/* Zero-raw-text Instant Paste Catcher Bar */}
+                    <div className="flex flex-wrap items-center gap-2 px-3 py-2 rounded-lg border border-dashed border-emerald-500/55 bg-emerald-50/45 dark:bg-emerald-950/20">
+                      <FileSpreadsheet size={15} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <input
+                        ref={importPasteCatcherRef}
+                        type="text"
+                        data-testid="excel-paste-catcher-input"
+                        value=""
+                        onChange={() => {}}
+                        onPaste={(e) => {
+                          e.preventDefault();
+                          const clip = e.clipboardData.getData("text");
+                          if (clip && clip.trim()) {
+                            applyPastedExcelTextToTable(clip);
+                          }
+                        }}
+                        placeholder={
+                          isThai
+                            ? "คลิกช่องนี้แล้วกด Ctrl+V เพื่อวางข้อมูลจาก Excel (รวมหัวตารางหรือไม่รวมก็ได้) — ระบบแปลงเป็นตารางแบบ Excel ทันที"
+                            : "Click here and press Ctrl+V to paste from Excel — converts into spreadsheet table immediately"
+                        }
+                        className="flex-1 min-w-[240px] h-[28px] px-2.5 rounded-[4px] text-[11.5px] bg-white dark:bg-[#0c1930] border border-emerald-400/50 dark:border-emerald-700/60 text-slate-800 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+                      />
+                      <span className="text-[10.5px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {isThai
+                          ? "คลิกเซลล์เพื่อแก้ · Tab/Enter เลื่อนช่อง · ติ๊กช่อง กะดึก (ไม่ติ๊ก = กะเช้า)"
+                          : "Click cell to edit · Tab/Enter to move · Check Night Shift (unchecked = Day)"}
+                      </span>
+                    </div>
 
-                            return (
-                              <React.Fragment key={`${itm.orderNo || "ORD"}-${itm.batch || "OPEN"}-${idx}`}>
-                                <tr
-                                  className={
-                                    isExpanded
-                                      ? "bg-blue-50/70 dark:bg-blue-950/30"
-                                      : selectedForRow.length >= qty && !hasPlanBatch
-                                      ? "bg-emerald-500/5 dark:bg-emerald-950/15"
-                                      : ""
+                    {importError && (
+                      <div className="p-2.5 rounded-lg bg-red-500/15 border border-red-500/40 text-red-600 dark:text-red-300 text-xs font-bold flex items-center gap-2">
+                        <AlertTriangle size={15} className="shrink-0" />
+                        <span>{importError}</span>
+                      </div>
+                    )}
+
+                    {/* Compact Excel-Style Spreadsheet Table + Live Summary & Validation */}
+                    <div className="border border-slate-300 dark:border-[#1e3a5f] rounded-xl overflow-hidden bg-white dark:bg-[#0d1a33] shadow-xs">
+                      <div className="px-3.5 py-2 bg-slate-100/95 dark:bg-[#0c1930] border-b border-slate-200 dark:border-[#1e3a5f] flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-extrabold text-slate-800 dark:text-slate-100">
+                            {isThai
+                              ? `ตารางแผนผลิต (${importTableValidation.rowCount} แถว · ${importTableValidation.distinctOrderCount} ใบสั่ง · ${totalCoilsInPreview.toLocaleString()} ม้วน)`
+                              : `Production Plan (${importTableValidation.rowCount} rows · ${importTableValidation.distinctOrderCount} orders · ${totalCoilsInPreview.toLocaleString()} coils)`}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-mono text-[10.5px] font-bold">
+                            {isThai ? "เครื่อง:" : "MC:"}{" "}
+                            {detectedMachines.length > 0 ? detectedMachines.join(", ") : importMachineId}
+                          </span>
+                          {parsedPreviewItems.length > 0 && (
+                            <>
+                              <span className="px-2 py-0.5 rounded bg-orange-500/15 text-orange-700 dark:text-orange-300 font-mono text-[10.5px] font-bold">
+                                {isThai ? "นน.รวม:" : "Wt:"}{" "}
+                                {importTableValidation.totalWeightKg.toLocaleString()} kg
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[10.5px] font-bold">
+                                {isThai
+                                  ? `ระบุ Batch ตามแผน: ${lockedCoilsCount}`
+                                  : `Plan Batch: ${lockedCoilsCount}`}
+                              </span>
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-400/20 text-amber-800 dark:text-amber-200 text-[10.5px] font-bold">
+                                <Sun size={10} />
+                                {isThai
+                                  ? `กะเช้า ${importTableValidation.dayShiftCount}`
+                                  : `Day ${importTableValidation.dayShiftCount}`}
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-bold ${
+                                  importTableValidation.nightShiftCount > 0
+                                    ? "bg-indigo-500/20 text-indigo-800 dark:text-indigo-200"
+                                    : "bg-slate-200/70 dark:bg-slate-800/70 text-slate-500 dark:text-slate-400"
+                                }`}
+                              >
+                                <Moon size={10} />
+                                {isThai
+                                  ? `กะดึก ${importTableValidation.nightShiftCount}`
+                                  : `Night ${importTableValidation.nightShiftCount}`}
+                              </span>
+                              {importTableValidation.errorCount > 0 ? (
+                                <span
+                                  data-testid="import-validation-error-badge"
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-500/15 border border-red-500/35 text-red-700 dark:text-red-300 text-[10.5px] font-bold"
+                                >
+                                  <AlertTriangle size={10} />
+                                  {isThai
+                                    ? `พบข้อผิดพลาด ${importTableValidation.errorCount} จุด`
+                                    : `${importTableValidation.errorCount} error(s)`}
+                                </span>
+                              ) : (
+                                <span
+                                  data-testid="import-validation-ok-badge"
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-700 dark:text-emerald-300 text-[10.5px] font-bold"
+                                >
+                                  <CheckCircle2 size={10} />
+                                  {importTableValidation.warningCount > 0
+                                    ? isThai
+                                      ? `พร้อมบันทึก (แจ้งเตือน ${importTableValidation.warningCount})`
+                                      : `Ready (${importTableValidation.warningCount} warn)`
+                                    : isThai
+                                    ? "ข้อมูลถูกต้องพร้อมบันทึก"
+                                    : "Valid & Ready"}
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="max-h-[50vh] overflow-auto">
+                        <table
+                          data-testid="editable-excel-import-table"
+                          className="w-full border-collapse text-[11.5px]"
+                        >
+                          <thead className="sticky top-0 z-20 bg-[#edf2f7] dark:bg-[#0f203d] border-b border-slate-300 dark:border-[#1e3a5f]">
+                            <tr className="text-slate-700 dark:text-slate-200 text-[11px] font-bold">
+                              <th className="!px-1.5 !py-1.5 text-center w-9 border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                #
+                              </th>
+                              <th className="!px-2 !py-1.5 text-left min-w-[104px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                {isThai ? "ใบสั่งผลิต" : "Order No."}
+                              </th>
+                              <th className="!px-1.5 !py-1.5 text-center min-w-[66px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                {isThai ? "เครื่องจักร" : "Machine"}
+                              </th>
+                              <th className="!px-2 !py-1.5 text-left min-w-[110px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                Material Code
+                              </th>
+                              <th className="!px-2 !py-1.5 text-left min-w-[126px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                {isThai ? "Batch no." : "Batch no."}
+                              </th>
+                              <th className="!px-1.5 !py-1.5 text-right min-w-[64px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                {isThai ? "หนา Cert." : "Cert."}
+                              </th>
+                              <th className="!px-1.5 !py-1.5 text-right min-w-[60px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                Aiming
+                              </th>
+                              <th className="!px-1.5 !py-1.5 text-right min-w-[66px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                {isThai ? "กว้าง" : "Width"}
+                              </th>
+                              <th className="!px-1.5 !py-1.5 text-center min-w-[52px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                {isThai ? "จำนวน" : "Qty"}
+                              </th>
+                              <th className="!px-2 !py-1.5 text-right min-w-[82px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                {isThai ? "น้ำหนัก" : "Weight"}
+                              </th>
+                              <th className="!px-2 !py-1.5 text-left min-w-[72px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                {isThai ? "ผู้ผลิต" : "Mill"}
+                              </th>
+                              <th className="!px-1.5 !py-1.5 text-center min-w-[66px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                Auto skin
+                              </th>
+                              <th className="!px-2 !py-1.5 text-left min-w-[80px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                Grade
+                              </th>
+                              <th className="!px-2 !py-1.5 text-left min-w-[116px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                Customer
+                              </th>
+                              <th className="!px-2 !py-1.5 text-left min-w-[124px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                {isThai ? "หมายเหตุ" : "Remark"}
+                              </th>
+                              <th className="!px-2 !py-1.5 text-center min-w-[102px] border-r border-slate-300/80 dark:border-[#1e3a5f] whitespace-nowrap">
+                                <label
+                                  className="inline-flex items-center justify-center gap-1.5 cursor-pointer select-none"
+                                  title={
+                                    isThai
+                                      ? "ติ๊กเพื่อเลือกเป็นกะดึกทั้งหมด / ไม่ติ๊ก = กะเช้าทั้งหมด"
+                                      : "Toggle Night Shift for all rows (unchecked = Day Shift)"
                                   }
                                 >
-                                  <td className="font-mono font-bold whitespace-nowrap">
-                                    {itm.orderNo || importOrderNo || "-"}
-                                  </td>
-                                  <td className="font-mono font-bold text-amber-500 whitespace-nowrap">
-                                    {itm.machineId || importMachineId}
-                                  </td>
-                                  <td className="font-mono whitespace-nowrap">{itm.material}</td>
-                                  <td className="font-mono">
-                                    {hasPlanBatch ? (
-                                      <div className="space-y-0.5">
-                                        <div className="flex items-center gap-1 flex-wrap">
-                                          <span className="font-extrabold text-emerald-600 dark:text-emerald-400">
-                                            {planBatchCode}
-                                          </span>
-                                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[9.5px] font-bold inline-flex items-center gap-0.5">
-                                            <Lock size={9} />
-                                            <span>{isThai ? "ตามแผน" : "Plan"}</span>
-                                          </span>
-                                        </div>
-                                        {planStockInfo && (
-                                          <div className="text-[9.5px] text-slate-500 dark:text-slate-400">
-                                            Loc:{" "}
-                                            <strong className="text-sky-600 dark:text-sky-400">
-                                              {hasAssignedWarehouseLocation(planStockInfo.location)
-                                                ? planStockInfo.location
-                                                : isThai
-                                                ? "ยังไม่รับเข้าคลัง"
-                                                : "Unlocated"}
-                                            </strong>
-                                            {Number(planStockInfo.weightKg) > 0 &&
-                                              ` · ${Number(planStockInfo.weightKg).toLocaleString()} kg`}
-                                          </div>
-                                        )}
-                                      </div>
-                                    ) : (
-                                      <div className="space-y-1">
-                                        {selectedForRow.length > 0 && (
-                                          <div className="flex flex-wrap gap-1">
-                                            {selectedForRow.map((selB) => {
-                                              const selRec = stockBalanceByBatchMap.get(selB);
-                                              return (
-                                                <span
-                                                  key={selB}
-                                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-600/15 border border-blue-500/35 text-blue-700 dark:text-blue-300 text-[10px] font-bold"
-                                                >
-                                                  <span>{selB}</span>
-                                                  {selRec && hasAssignedWarehouseLocation(selRec.location) && (
-                                                    <span className="text-[9px] text-sky-600 dark:text-sky-400">
-                                                      ({selRec.location})
-                                                    </span>
-                                                  )}
-                                                  <button
-                                                    type="button"
-                                                    onClick={() =>
-                                                      handleToggleImportBatchSelection(idx, selB, qty)
-                                                    }
-                                                    className="hover:text-red-500 cursor-pointer"
-                                                    title={isThai ? "ยกเลิก Batch นี้" : "Remove"}
-                                                  >
-                                                    <X size={10} />
-                                                  </button>
-                                                </span>
-                                              );
-                                            })}
-                                          </div>
-                                        )}
+                                  {parsedPreviewItems.length > 0 && (
+                                    <input
+                                      type="checkbox"
+                                      data-testid="import-wh-shift-toggle-all"
+                                      checked={allNightShiftChecked}
+                                      ref={(el) => {
+                                        if (el) el.indeterminate = someNightShiftChecked;
+                                      }}
+                                      onChange={(e) =>
+                                        handleToggleAllImportRowsNightShift(e.target.checked)
+                                      }
+                                      className="h-3.5 w-3.5 rounded accent-indigo-600 cursor-pointer"
+                                    />
+                                  )}
+                                  <span>{isThai ? "WH / กะดึก" : "WH / Night"}</span>
+                                </label>
+                              </th>
+                              <th className="!px-1 !py-1.5 text-center w-9 whitespace-nowrap">
+                                {isThai ? "ลบ" : "Del"}
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {parsedPreviewItems.map((itm, idx) => {
+                              const issue = importTableValidation.rowIssues[idx];
+                              const hasPlanBatch = Boolean(
+                                itm.batch && itm.batch.trim() && itm.batch.trim() !== "-"
+                              );
+                              const planBatchCode = hasPlanBatch
+                                ? itm.batch.trim().toUpperCase()
+                                : "";
+                              const planStockInfo = planBatchCode
+                                ? stockBalanceByBatchMap.get(planBatchCode)
+                                : undefined;
+                              const rowHasError = (issue?.errors.length || 0) > 0;
+                              const rowHasWarning = !rowHasError && (issue?.warnings.length || 0) > 0;
+                              const shiftInfo = issue?.shiftInfo || resolveWhShiftInfo(itm.whStatus);
+                              const isNightShift = shiftInfo.isNightShift;
 
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setImportPickerSearch("");
-                                            setExpandedImportMatchRowIdx(isExpanded ? null : idx);
-                                          }}
-                                          className={`px-2 py-0.5 rounded text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer border transition-colors ${
-                                            selectedForRow.length >= qty
-                                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40"
-                                              : strictCount > 0
-                                              ? "bg-blue-600 hover:bg-blue-500 text-white border-blue-500"
-                                              : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40"
-                                          }`}
-                                        >
-                                          <Database size={10} />
-                                          <span>
-                                            {isThai
-                                              ? `เลือก Batch (${selectedForRow.length}/${qty} · พบ ${strictCount})`
-                                              : `Pick (${selectedForRow.length}/${qty} · ${strictCount} found)`}
-                                          </span>
-                                          {isExpanded ? (
-                                            <ChevronUp size={11} />
-                                          ) : (
-                                            <ChevronDown size={11} />
-                                          )}
-                                        </button>
-                                      </div>
-                                    )}
+                              return (
+                                <tr
+                                  key={itm._rowId}
+                                  data-testid={`import-editable-row-${idx}`}
+                                  className={`border-b border-slate-200/90 dark:border-[#1a2f52] ${
+                                    rowHasError
+                                      ? "bg-red-50/45 dark:bg-red-950/20"
+                                      : isNightShift
+                                      ? "bg-indigo-50/35 dark:bg-indigo-950/20"
+                                      : idx % 2 === 0
+                                      ? "bg-white dark:bg-[#0d1a33]"
+                                      : "bg-slate-50/55 dark:bg-[#0f1f3c]"
+                                  }`}
+                                >
+                                  {/* # & Validation Indicator */}
+                                  <td
+                                    className="!px-1.5 !py-0 h-[30px] text-center align-middle border-r border-slate-200/90 dark:border-[#1a2f52] bg-slate-100/70 dark:bg-[#0c1930]"
+                                    title={
+                                      [
+                                        ...(issue?.errors || []),
+                                        ...(issue?.warnings || []),
+                                      ].join(" · ") ||
+                                      (isThai ? "ข้อมูลแถวนี้ถูกต้อง" : "Row valid")
+                                    }
+                                  >
+                                    <div className="inline-flex items-center justify-center gap-1">
+                                      <span className="font-mono text-[10.5px] font-bold text-slate-500 dark:text-slate-400">
+                                        {idx + 1}
+                                      </span>
+                                      {rowHasError ? (
+                                        <AlertTriangle size={11} className="text-red-500" />
+                                      ) : rowHasWarning ? (
+                                        <AlertTriangle size={11} className="text-amber-500" />
+                                      ) : (
+                                        <CheckCircle2 size={10} className="text-emerald-500" />
+                                      )}
+                                    </div>
                                   </td>
-                                  <td className="font-mono whitespace-nowrap">
-                                    {itm.certThickness || "-"}
-                                    {itm.aiming ? ` / ${itm.aiming}` : ""}
-                                  </td>
-                                  <td className="font-mono whitespace-nowrap">{itm.width || "-"}</td>
-                                  <td className="font-mono font-bold text-center">{qty}</td>
-                                  <td className="font-mono font-bold text-right whitespace-nowrap">
-                                    {Number(itm.requirementQty || 0).toLocaleString()}
-                                  </td>
-                                  <td className="font-mono whitespace-nowrap">
-                                    {[itm.manufacturer, itm.autoSkin].filter(Boolean).join(" / ") || "-"}
-                                  </td>
-                                  <td className="font-bold whitespace-nowrap">{itm.grade || "-"}</td>
-                                  <td className="max-w-[130px] truncate">{itm.customer || "-"}</td>
-                                  <td className="font-mono text-right whitespace-nowrap">
-                                    {itm.customerWeightKg && itm.customerWeightKg > 0
-                                      ? itm.customerWeightKg.toLocaleString()
-                                      : "-"}
-                                  </td>
-                                  <td className="max-w-[140px] truncate">{itm.remark || "-"}</td>
-                                  <td className="font-mono font-bold text-center">
-                                    {itm.whStatus ? (
-                                      <span
-                                        className={`px-1.5 py-0.5 rounded text-[10px] ${
-                                          itm.whStatus === "OK"
-                                            ? "bg-emerald-500/20 text-emerald-600 dark:text-emerald-400"
-                                            : "bg-slate-500/15 text-slate-400"
-                                        }`}
-                                      >
-                                        {itm.whStatus}
+
+                                  {/* 1. ใบสั่งผลิต */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "orderNo",
+                                    editValue: itm.orderNo || "",
+                                    placeholder: importOrderNo || "Order No.",
+                                    hasError: issue?.missingOrderNo,
+                                    title: issue?.missingOrderNo
+                                      ? isThai
+                                        ? "ต้องระบุเลขที่ใบสั่งผลิต"
+                                        : "Order No. required"
+                                      : itm.orderNo || importOrderNo || undefined,
+                                    cellClassName: "font-mono font-bold text-slate-900 dark:text-slate-100",
+                                    displayValue: itm.orderNo ? (
+                                      <span>{itm.orderNo}</span>
+                                    ) : importOrderNo ? (
+                                      <span className="text-slate-400 font-normal">
+                                        {importOrderNo}
                                       </span>
                                     ) : (
-                                      "-"
-                                    )}
+                                      <span className="text-red-500/80 text-[10.5px] font-normal">
+                                        {isThai ? "ระบุเลข Order" : "Required"}
+                                      </span>
+                                    ),
+                                  })}
+
+                                  {/* 2. เครื่องจักร */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "machineId",
+                                    editValue: itm.machineId || "",
+                                    listId: "import-coil-machines-list",
+                                    align: "center",
+                                    placeholder: importMachineId,
+                                    cellClassName:
+                                      "font-mono font-bold text-amber-700 dark:text-amber-300",
+                                    displayValue: (
+                                      <span>{itm.machineId || importMachineId || "-"}</span>
+                                    ),
+                                  })}
+
+                                  {/* 3. Material Code */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "material",
+                                    editValue: itm.material || "",
+                                    hasWarning: issue?.missingMaterial,
+                                    title: issue?.missingMaterial
+                                      ? isThai
+                                        ? "ยังไม่ระบุ Material Code"
+                                        : "Missing Material Code"
+                                      : itm.material || undefined,
+                                    cellClassName: "font-mono text-slate-800 dark:text-slate-200",
+                                    displayValue: itm.material ? (
+                                      <span>{itm.material}</span>
+                                    ) : (
+                                      <span className="text-slate-400">-</span>
+                                    ),
+                                  })}
+
+                                  {/* 4. Batch no. (Plan Batch only; blank goes to next step) */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "batch",
+                                    editValue: itm.batch || "",
+                                    placeholder: isThai ? "เว้นว่างได้" : "Optional",
+                                    hasError: Boolean(
+                                      issue?.invalidBatchFormat || issue?.duplicateBatchInTable
+                                    ),
+                                    hasWarning: Boolean(issue?.reservedConflict),
+                                    title: issue?.duplicateBatchInTable
+                                      ? isThai
+                                        ? "Batch ซ้ำในตาราง"
+                                        : "Duplicate Batch in table"
+                                      : issue?.invalidBatchFormat
+                                      ? isThai
+                                        ? "รหัส Batch ต้องครบ 10 หลัก"
+                                        : "Batch must be 10 characters"
+                                      : issue?.reservedConflict
+                                      ? isThai
+                                        ? `ถูกจองในใบสั่ง ${reservedBatchesInStagingMap.get(planBatchCode)?.orderNo}`
+                                        : `Reserved in ${reservedBatchesInStagingMap.get(planBatchCode)?.orderNo}`
+                                      : hasPlanBatch && planStockInfo
+                                      ? `${planBatchCode} · Loc: ${
+                                          hasAssignedWarehouseLocation(planStockInfo.location)
+                                            ? planStockInfo.location
+                                            : isThai
+                                            ? "ยังไม่รับเข้า"
+                                            : "Unlocated"
+                                        }${
+                                          Number(planStockInfo.weightKg) > 0
+                                            ? ` · ${Number(planStockInfo.weightKg).toLocaleString()} kg`
+                                            : ""
+                                        }`
+                                      : isThai
+                                      ? "เว้นว่าง = ไปเลือก Batch ในขั้นตอนถัดไป · คลิกเพื่อพิมพ์รหัสตามแผน"
+                                      : "Blank = Pick Batch in next step · Click to type plan Batch",
+                                    cellClassName: `font-mono font-bold ${
+                                      issue?.invalidBatchFormat || issue?.duplicateBatchInTable
+                                        ? "text-red-700 dark:text-red-300"
+                                        : hasPlanBatch
+                                        ? "text-emerald-700 dark:text-emerald-300"
+                                        : "text-slate-400"
+                                    }`,
+                                    displayValue: hasPlanBatch ? (
+                                      <span className="inline-flex items-center gap-1 min-w-0">
+                                        <Lock
+                                          size={10}
+                                          className={
+                                            issue?.invalidBatchFormat ||
+                                            issue?.duplicateBatchInTable
+                                              ? "text-red-500 shrink-0"
+                                              : "text-emerald-600 dark:text-emerald-400 shrink-0"
+                                          }
+                                        />
+                                        <span className="truncate">{planBatchCode}</span>
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-400 font-normal">-</span>
+                                    ),
+                                  })}
+
+                                  {/* 5. หนา Cert. */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "certThickness",
+                                    editValue: itm.certThickness || "",
+                                    align: "right",
+                                    cellClassName: "font-mono tabular-nums",
+                                    displayValue: itm.certThickness ? (
+                                      <span>{itm.certThickness}</span>
+                                    ) : (
+                                      <span className="text-slate-400">-</span>
+                                    ),
+                                  })}
+
+                                  {/* 6. Aiming */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "aiming",
+                                    editValue: itm.aiming || "",
+                                    align: "right",
+                                    cellClassName: "font-mono tabular-nums",
+                                    displayValue: itm.aiming ? (
+                                      <span>{itm.aiming}</span>
+                                    ) : (
+                                      <span className="text-slate-400">-</span>
+                                    ),
+                                  })}
+
+                                  {/* 7. กว้าง */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "width",
+                                    editValue: itm.width || "",
+                                    align: "right",
+                                    cellClassName: "font-mono tabular-nums",
+                                    displayValue: itm.width ? (
+                                      <span>{itm.width}</span>
+                                    ) : (
+                                      <span className="text-slate-400">-</span>
+                                    ),
+                                  })}
+
+                                  {/* 8. จำนวน */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "coilQty",
+                                    inputType: "number",
+                                    min: 1,
+                                    step: 1,
+                                    align: "center",
+                                    editValue: itm.coilQty === 0 ? "" : itm.coilQty ?? 1,
+                                    hasError: issue?.invalidQty,
+                                    title: issue?.invalidQty
+                                      ? isThai
+                                        ? "จำนวนต้องมากกว่า 0"
+                                        : "Qty must be > 0"
+                                      : undefined,
+                                    cellClassName:
+                                      "font-mono font-bold tabular-nums text-blue-700 dark:text-blue-300",
+                                    displayValue: (
+                                      <span>
+                                        {itm.coilQty && itm.coilQty > 0
+                                          ? itm.coilQty.toLocaleString()
+                                          : "0"}
+                                      </span>
+                                    ),
+                                  })}
+
+                                  {/* 9. น้ำหนัก */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "requirementQty",
+                                    inputType: "number",
+                                    min: 0,
+                                    step: "any",
+                                    align: "right",
+                                    placeholder: "0",
+                                    editValue:
+                                      itm.requirementQty === 0 ? "" : itm.requirementQty,
+                                    hasError: issue?.invalidWeight,
+                                    cellClassName:
+                                      "font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100",
+                                    displayValue:
+                                      Number(itm.requirementQty || 0) > 0 ? (
+                                        <span>
+                                          {Number(itm.requirementQty).toLocaleString()}
+                                        </span>
+                                      ) : (
+                                        <span className="text-slate-400 font-normal">0</span>
+                                      ),
+                                  })}
+
+                                  {/* 10. ผู้ผลิต */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "manufacturer",
+                                    editValue: itm.manufacturer || "",
+                                    cellClassName: "font-mono",
+                                    displayValue: itm.manufacturer ? (
+                                      <span>{itm.manufacturer}</span>
+                                    ) : (
+                                      <span className="text-slate-400">-</span>
+                                    ),
+                                  })}
+
+                                  {/* 11. Auto skin */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "autoSkin",
+                                    align: "center",
+                                    editValue: itm.autoSkin || "",
+                                    cellClassName: "font-mono",
+                                    displayValue: itm.autoSkin ? (
+                                      <span>{itm.autoSkin}</span>
+                                    ) : (
+                                      <span className="text-slate-400">-</span>
+                                    ),
+                                  })}
+
+                                  {/* 12. Grade */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "grade",
+                                    editValue: itm.grade || "",
+                                    cellClassName: "font-bold text-slate-900 dark:text-slate-100",
+                                    displayValue: itm.grade ? (
+                                      <span>{itm.grade}</span>
+                                    ) : (
+                                      <span className="text-slate-400 font-normal">-</span>
+                                    ),
+                                  })}
+
+                                  {/* 13. Customer */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "customer",
+                                    editValue: itm.customer || "",
+                                    title: itm.customer || undefined,
+                                    displayValue: itm.customer ? (
+                                      <span className="truncate max-w-[160px]">{itm.customer}</span>
+                                    ) : (
+                                      <span className="text-slate-400">-</span>
+                                    ),
+                                  })}
+
+                                  {/* 14. หมายเหตุ (red highlight when populated) */}
+                                  {renderSpreadsheetCell({
+                                    rowIdx: idx,
+                                    field: "remark",
+                                    editValue: itm.remark || "",
+                                    placeholder: isThai ? "หมายเหตุ..." : "Remark...",
+                                    title: itm.remark || undefined,
+                                    cellClassName: itm.remark?.trim()
+                                      ? "text-red-600 dark:text-red-400 font-semibold"
+                                      : "",
+                                    displayValue: itm.remark?.trim() ? (
+                                      <span className="truncate max-w-[180px]">{itm.remark}</span>
+                                    ) : (
+                                      <span className="text-slate-400 font-normal">-</span>
+                                    ),
+                                  })}
+
+                                  {/* 15. WH / กะดึก Checkbox (Unchecked = กะเช้า / Checked = กะดึก) */}
+                                  <td className="!px-2 !py-0 h-[30px] text-center align-middle border-r border-slate-200/90 dark:border-[#1a2f52]">
+                                    <label
+                                      className="inline-flex items-center justify-center gap-1.5 cursor-pointer select-none w-full h-full"
+                                      title={
+                                        isThai
+                                          ? isNightShift
+                                            ? "ติ๊กอยู่ = กะดึก (คลิกเพื่อเปลี่ยนเป็นกะเช้า)"
+                                            : "ไม่ติ๊ก = กะเช้า (คลิกเพื่อเลือกเป็นกะดึก)"
+                                          : isNightShift
+                                          ? "Checked = Night Shift"
+                                          : "Unchecked = Day Shift"
+                                      }
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        data-testid={`import-wh-night-checkbox-${idx}`}
+                                        checked={isNightShift}
+                                        onChange={(e) =>
+                                          handleToggleImportRowNightShift(idx, e.target.checked)
+                                        }
+                                        className="h-3.5 w-3.5 rounded accent-indigo-600 cursor-pointer shrink-0"
+                                      />
+                                      <span
+                                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-[3px] text-[10px] font-bold leading-none border whitespace-nowrap ${
+                                          isNightShift
+                                            ? "bg-indigo-600/15 border-indigo-500/45 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                                            : "bg-amber-400/20 border-amber-500/40 text-amber-800 dark:bg-amber-500/15 dark:text-amber-200"
+                                        }`}
+                                      >
+                                        {isNightShift ? <Moon size={9} /> : <Sun size={9} />}
+                                        <span>
+                                          {isThai ? shiftInfo.labelTh : shiftInfo.labelEn}
+                                        </span>
+                                      </span>
+                                    </label>
+                                  </td>
+
+                                  {/* Delete Row */}
+                                  <td className="!px-1 !py-0 h-[30px] text-center align-middle">
+                                    <button
+                                      type="button"
+                                      data-testid={`import-delete-row-${idx}`}
+                                      onClick={() => handleDeleteImportTableRow(idx)}
+                                      title={isThai ? "ลบแถวนี้" : "Delete row"}
+                                      className="h-[22px] w-[22px] rounded-[4px] border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 inline-flex items-center justify-center cursor-pointer"
+                                    >
+                                      <Trash2 size={11} />
+                                    </button>
                                   </td>
                                 </tr>
-
-                                {isExpanded && (
-                                  <tr>
-                                    <td
-                                      colSpan={14}
-                                      className="p-2.5 bg-slate-50 dark:bg-[#09152a] border-y border-blue-500/30"
-                                    >
-                                      <div className="space-y-2">
-                                        <div className="flex flex-wrap items-center justify-between gap-2">
-                                          <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
-                                            <span className="font-extrabold text-blue-600 dark:text-blue-300">
-                                              {isThai
-                                                ? `สต๊อกที่ตรงเงื่อนไขสำหรับ Order ${itm.orderNo || importOrderNo || `#${idx + 1}`}:`
-                                                : `Matching Stock for Order ${itm.orderNo || importOrderNo || `#${idx + 1}`}:`}
-                                            </span>
-                                            <span className="px-1.5 py-0.5 rounded bg-white dark:bg-[#111e38] border border-slate-200 dark:border-[#1e3a5f] font-mono">
-                                              Mat: <b>{itm.material || "-"}</b>
-                                            </span>
-                                            <span className="px-1.5 py-0.5 rounded bg-white dark:bg-[#111e38] border border-slate-200 dark:border-[#1e3a5f] font-mono">
-                                              Cert/Aim: <b>{itm.certThickness || "-"}/{itm.aiming || "-"}</b>
-                                            </span>
-                                            <span className="px-1.5 py-0.5 rounded bg-white dark:bg-[#111e38] border border-slate-200 dark:border-[#1e3a5f] font-mono">
-                                              {isThai ? "กว้าง:" : "W:"} <b>{itm.width || "-"}</b>
-                                            </span>
-                                            <span className="px-1.5 py-0.5 rounded bg-white dark:bg-[#111e38] border border-slate-200 dark:border-[#1e3a5f] font-mono">
-                                              {isThai ? "ผู้ผลิต:" : "Mill:"} <b>{itm.manufacturer || "-"}</b>
-                                            </span>
-                                            {itm.autoSkin && (
-                                              <span className="px-1.5 py-0.5 rounded bg-white dark:bg-[#111e38] border border-slate-200 dark:border-[#1e3a5f] font-mono">
-                                                Skin: <b>{itm.autoSkin}</b>
-                                              </span>
-                                            )}
-                                            <span className="px-1.5 py-0.5 rounded bg-white dark:bg-[#111e38] border border-slate-200 dark:border-[#1e3a5f] font-mono">
-                                              Grade: <b>{itm.grade || "-"}</b>
-                                            </span>
-                                            <span className="px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300 font-bold">
-                                              {isThai
-                                                ? `เลือกแล้ว ${selectedForRow.length}/${qty} ม้วน`
-                                                : `Picked ${selectedForRow.length}/${qty}`}
-                                            </span>
-                                          </div>
-
-                                          <div className="flex flex-wrap items-center gap-2">
-                                            <input
-                                              type="text"
-                                              value={importPickerSearch}
-                                              onChange={(e) => setImportPickerSearch(e.target.value)}
-                                              placeholder={
-                                                isThai ? "ค้นหา Batch / Location..." : "Filter Batch / Loc..."
-                                              }
-                                              className="h-[24px] w-44 px-2 rounded border border-slate-300 dark:border-[#1e3a5f] bg-white dark:bg-[#111e38] text-[10.5px] font-mono"
-                                            />
-                                            <label className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer select-none">
-                                              <input
-                                                type="checkbox"
-                                                checked={isRelaxed}
-                                                onChange={(e) =>
-                                                  setImportRelaxedMatchRows((prev) => ({
-                                                    ...prev,
-                                                    [idx]: e.target.checked,
-                                                  }))
-                                                }
-                                              />
-                                              <span>
-                                                {isThai
-                                                  ? `ผ่อนเงื่อนไข (${relaxedCount})`
-                                                  : `Relaxed (${relaxedCount})`}
-                                              </span>
-                                            </label>
-                                          </div>
-                                        </div>
-
-                                        {filteredCandidates.length === 0 ? (
-                                          <div className="py-4 px-3 rounded-lg border border-dashed border-slate-300 dark:border-[#1e3a5f] text-center text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
-                                            <div>
-                                              {isThai
-                                                ? "ไม่พบ Batch ในหน้า สต๊อก ที่ตรงตามเงื่อนไขทั้งหมดของใบสั่งนี้"
-                                                : "No matching available Batch found in Stock for these criteria"}
-                                            </div>
-                                            {!isRelaxed && relaxedCount > 0 && (
-                                              <button
-                                                type="button"
-                                                onClick={() =>
-                                                  setImportRelaxedMatchRows((prev) => ({
-                                                    ...prev,
-                                                    [idx]: true,
-                                                  }))
-                                                }
-                                                className="px-2.5 py-1 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 font-bold text-[10.5px] cursor-pointer"
-                                              >
-                                                {isThai
-                                                  ? `ดูสต๊อกใกล้เคียง (ผ่อนเงื่อนไขพบ ${relaxedCount} ม้วน)`
-                                                  : `Show relaxed matches (${relaxedCount})`}
-                                              </button>
-                                            )}
-                                          </div>
-                                        ) : (
-                                          <div className="max-h-48 overflow-auto rounded-lg border border-slate-200 dark:border-[#1e3a5f] bg-white dark:bg-[#111e38]">
-                                            <table className="w-full text-[10.5px]">
-                                              <thead>
-                                                <tr className="bg-slate-100/80 dark:bg-[#0d1b33]">
-                                                  <th className="w-10 text-center">{isThai ? "เลือก" : "Pick"}</th>
-                                                  <th>Batch no.</th>
-                                                  <th>Location</th>
-                                                  <th>Material No.</th>
-                                                  <th>{isThai ? "หนา Cert. / เป้าหมาย" : "Cert / Target"}</th>
-                                                  <th>{isThai ? "กว้าง" : "Width"}</th>
-                                                  <th className="text-right">{isThai ? "น้ำหนัก (kg)" : "Weight"}</th>
-                                                  <th>{isThai ? "ผู้ผลิต" : "Mill"}</th>
-                                                  <th>Grade</th>
-                                                  <th>{isThai ? "ความตรง / สถานะ" : "Match / Status"}</th>
-                                                </tr>
-                                              </thead>
-                                              <tbody>
-                                                {filteredCandidates.slice(0, 60).map((cand) => {
-                                                  const cBatch = cand.coil.batch.trim().toUpperCase();
-                                                  const isPickedHere = selectedForRow.includes(cBatch);
-                                                  const lockedByPlan = importPlanLockedBatchesMap.get(cBatch);
-                                                  const pickedByOtherRow = importSelectedBatchOwnerMap.get(cBatch);
-                                                  const reservedInOrder = reservedBatchesInStagingMap.get(cBatch);
-                                                  const isTakenElsewhere = Boolean(
-                                                    lockedByPlan ||
-                                                      (pickedByOtherRow && pickedByOtherRow.rowIdx !== idx) ||
-                                                      reservedInOrder
-                                                  );
-
-                                                  return (
-                                                    <tr
-                                                      key={cBatch}
-                                                      onClick={() => {
-                                                        if (isTakenElsewhere && !isPickedHere) return;
-                                                        handleToggleImportBatchSelection(idx, cBatch, qty);
-                                                      }}
-                                                      className={`${
-                                                        isPickedHere
-                                                          ? "bg-blue-500/15 dark:bg-blue-900/35"
-                                                          : isTakenElsewhere
-                                                          ? "opacity-50 cursor-not-allowed"
-                                                          : "hover:bg-slate-100 dark:hover:bg-[#162849] cursor-pointer"
-                                                      }`}
-                                                    >
-                                                      <td className="text-center">
-                                                        <input
-                                                          type="checkbox"
-                                                          checked={isPickedHere}
-                                                          disabled={isTakenElsewhere && !isPickedHere}
-                                                          onChange={() => {}}
-                                                          className="cursor-pointer"
-                                                        />
-                                                      </td>
-                                                      <td className="font-mono font-extrabold text-blue-600 dark:text-blue-300 whitespace-nowrap">
-                                                        {cBatch}
-                                                      </td>
-                                                      <td className="font-mono font-bold whitespace-nowrap">
-                                                        {cand.hasWarehouseLocation ? (
-                                                          <span className="text-sky-600 dark:text-sky-400">
-                                                            {cand.coil.location}
-                                                          </span>
-                                                        ) : (
-                                                          <span className="text-slate-400 font-normal">
-                                                            {isThai ? "ยังไม่รับเข้า" : "Unlocated"}
-                                                          </span>
-                                                        )}
-                                                      </td>
-                                                      <td className="font-mono whitespace-nowrap">
-                                                        {cand.coil.materialNo || "-"}
-                                                      </td>
-                                                      <td className="font-mono whitespace-nowrap">
-                                                        {cand.coil.certThickness || "-"}
-                                                        {cand.coil.targetThickness &&
-                                                        cand.coil.targetThickness !== "-"
-                                                          ? ` / ${cand.coil.targetThickness}`
-                                                          : ""}
-                                                      </td>
-                                                      <td className="font-mono whitespace-nowrap">
-                                                        {cand.coil.width || "-"}
-                                                      </td>
-                                                      <td className="font-mono font-bold text-right whitespace-nowrap">
-                                                        {Number(cand.coil.weightKg || 0).toLocaleString()}
-                                                      </td>
-                                                      <td className="font-mono whitespace-nowrap">
-                                                        {cand.coil.manufacturer || "-"}
-                                                      </td>
-                                                      <td className="font-bold whitespace-nowrap">
-                                                        {cand.coil.grade || "-"}
-                                                      </td>
-                                                      <td className="whitespace-nowrap">
-                                                        <div className="flex items-center gap-1 flex-wrap">
-                                                          {lockedByPlan && (
-                                                            <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-600 dark:text-rose-300 text-[9.5px] font-bold">
-                                                              {isThai
-                                                                ? `ล็อกตามแผน (${lockedByPlan.orderNo})`
-                                                                : `Plan Locked (${lockedByPlan.orderNo})`}
-                                                            </span>
-                                                          )}
-                                                          {!lockedByPlan &&
-                                                            pickedByOtherRow &&
-                                                            pickedByOtherRow.rowIdx !== idx && (
-                                                              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[9.5px] font-bold">
-                                                                {isThai
-                                                                  ? `เลือกแล้วใน ${pickedByOtherRow.orderNo}`
-                                                                  : `Picked in ${pickedByOtherRow.orderNo}`}
-                                                              </span>
-                                                            )}
-                                                          {!lockedByPlan &&
-                                                            !pickedByOtherRow &&
-                                                            reservedInOrder && (
-                                                              <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-600 dark:text-purple-300 text-[9.5px] font-bold">
-                                                                {isThai
-                                                                  ? `จองในใบสั่ง ${reservedInOrder.orderNo}`
-                                                                  : `In Order ${reservedInOrder.orderNo}`}
-                                                              </span>
-                                                            )}
-                                                          {!isTakenElsewhere && (
-                                                            <>
-                                                              {cand.exactMaterial && (
-                                                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[9.5px] font-bold">
-                                                                  Mat ตรง
-                                                                </span>
-                                                              )}
-                                                              {cand.aimDiff !== null && (
-                                                                <span
-                                                                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold ${
-                                                                    cand.exactAiming
-                                                                      ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                                                                      : "bg-sky-500/15 text-sky-600 dark:text-sky-300"
-                                                                  }`}
-                                                                >
-                                                                  {cand.exactAiming
-                                                                    ? "Aim ตรง"
-                                                                    : `Aim ±${cand.aimDiff}`}
-                                                                </span>
-                                                              )}
-                                                              {cand.autoSkinStatus === "exact" && (
-                                                                <span className="px-1.5 py-0.5 rounded bg-teal-500/15 text-teal-600 dark:text-teal-300 text-[9.5px] font-bold">
-                                                                  Skin ตรง
-                                                                </span>
-                                                              )}
-                                                            </>
-                                                          )}
-                                                        </div>
-                                                      </td>
-                                                    </tr>
-                                                  );
-                                                })}
-                                              </tbody>
-                                            </table>
-                                          </div>
-                                        )}
-                                      </div>
-                                    </td>
-                                  </tr>
-                                )}
-                              </React.Fragment>
-                            );
-                          })}
-                          {parsedPreviewItems.length === 0 && (
-                            <tr>
-                              <td colSpan={14} className="text-center py-6 text-slate-400">
-                                {isThai
-                                  ? "วางข้อมูลตารางแผนผลิตจาก Excel ด้านบนเพื่อดูตัวอย่างรายการและเลือก Batch จากสต๊อก"
-                                  : "Paste Excel plan table above to preview items and select Stock Batches"}
-                              </td>
-                            </tr>
+                              );
+                            })}
+                            {parsedPreviewItems.length === 0 && (
+                              <tr>
+                                <td
+                                  colSpan={17}
+                                  className="text-center py-8 px-4 text-slate-400 dark:text-slate-500"
+                                >
+                                  <div className="flex flex-col items-center gap-2">
+                                    <FileSpreadsheet size={24} className="opacity-45" />
+                                    <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                                      {isThai
+                                        ? "ยังไม่มีรายการในตาราง — คัดลอกจาก Excel แล้วกด Ctrl+V ในช่องด้านบน หรือกดปุ่ม '+ เพิ่มแถว'"
+                                        : "No rows yet — copy from Excel and press Ctrl+V above, or click '+ Add Row'"}
+                                    </div>
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                          {parsedPreviewItems.length > 0 && (
+                            <tfoot className="sticky bottom-0 z-10 bg-slate-100 dark:bg-[#0c1930] border-t-2 border-slate-300 dark:border-[#1e3a5f] font-bold text-[11px] text-slate-800 dark:text-slate-100">
+                              <tr>
+                                <td className="!px-1.5 !py-1.5 text-center font-mono border-r border-slate-300/70 dark:border-[#1e3a5f]">
+                                  Σ
+                                </td>
+                                <td
+                                  colSpan={7}
+                                  className="!px-2 !py-1.5 text-left border-r border-slate-300/70 dark:border-[#1e3a5f]"
+                                >
+                                  {isThai
+                                    ? `รวม ${importTableValidation.rowCount} แถว (${importTableValidation.distinctOrderCount} ใบสั่งผลิต)`
+                                    : `Total ${importTableValidation.rowCount} rows (${importTableValidation.distinctOrderCount} orders)`}
+                                </td>
+                                <td className="!px-1.5 !py-1.5 text-center font-mono tabular-nums text-blue-700 dark:text-blue-300 border-r border-slate-300/70 dark:border-[#1e3a5f]">
+                                  {importTableValidation.totalQty.toLocaleString()}
+                                </td>
+                                <td className="!px-2 !py-1.5 text-right font-mono tabular-nums text-orange-700 dark:text-orange-300 border-r border-slate-300/70 dark:border-[#1e3a5f]">
+                                  {importTableValidation.totalWeightKg.toLocaleString()}
+                                </td>
+                                <td
+                                  colSpan={5}
+                                  className="!px-2 !py-1.5 text-right text-[10.5px] text-slate-500 dark:text-slate-400 border-r border-slate-300/70 dark:border-[#1e3a5f]"
+                                >
+                                  {isThai
+                                    ? `(${(importTableValidation.totalWeightKg / 1000).toFixed(2)} ตัน)`
+                                    : `(${(importTableValidation.totalWeightKg / 1000).toFixed(2)} T)`}
+                                </td>
+                                <td colSpan={2} className="!px-2 !py-1.5 text-center text-[10.5px]">
+                                  <span className="text-amber-700 dark:text-amber-300">
+                                    {isThai
+                                      ? `เช้า ${importTableValidation.dayShiftCount}`
+                                      : `Day ${importTableValidation.dayShiftCount}`}
+                                  </span>
+                                  {" · "}
+                                  <span className="text-indigo-700 dark:text-indigo-300">
+                                    {isThai
+                                      ? `ดึก ${importTableValidation.nightShiftCount}`
+                                      : `Night ${importTableValidation.nightShiftCount}`}
+                                  </span>
+                                </td>
+                              </tr>
+                            </tfoot>
                           )}
-                        </tbody>
-                      </table>
+                        </table>
+                      </div>
                     </div>
                   </div>
                 );
               })()}
 
-              <div className="flex items-center justify-end gap-1.5 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setIsImportModalOpen(false)}
-                  className="h-[30px] px-3 rounded-[4px] !text-[11.5px] font-semibold leading-none border border-[#b9c9d2] dark:border-[#1e3a5f] text-slate-600 dark:text-slate-300 cursor-pointer"
-                >
-                  {isThai ? "ยกเลิก" : "Cancel"}
-                </button>
-                <button
-                  type="submit"
-                  className="h-[30px] px-3.5 rounded-[4px] !text-[11.5px] font-semibold leading-none bg-emerald-600 hover:bg-emerald-500 text-white shadow-xs cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
-                >
-                  <CheckCircle2 size={13} />
-                  <span>
-                    {isThai
-                      ? `บันทึกแผนเตรียมเบิก (${parsedPreviewItems.length} ใบสั่ง)`
-                      : `Save Plan (${parsedPreviewItems.length})`}
-                  </span>
-                </button>
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {parsedPreviewItems.length > 0 && importTableValidation.errorCount > 0 ? (
+                    <span className="font-bold text-red-600 dark:text-red-400">
+                      {importTableValidation.firstErrorMessage}
+                    </span>
+                  ) : parsedPreviewItems.length > 0 ? (
+                    <span>
+                      {isThai
+                        ? `ยอดรวม ${importTableValidation.totalQty.toLocaleString()} ม้วน · ${importTableValidation.totalWeightKg.toLocaleString()} kg (${(importTableValidation.totalWeightKg / 1000).toFixed(2)} ตัน) · กะเช้า ${importTableValidation.dayShiftCount} / กะดึก ${importTableValidation.nightShiftCount}`
+                        : `Total ${importTableValidation.totalQty.toLocaleString()} coils · ${importTableValidation.totalWeightKg.toLocaleString()} kg · Day ${importTableValidation.dayShiftCount} / Night ${importTableValidation.nightShiftCount}`}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingImportCell(null);
+                      setIsImportModalOpen(false);
+                    }}
+                    className="h-[30px] px-3 rounded-[4px] !text-[11.5px] font-semibold leading-none border border-[#b9c9d2] dark:border-[#1e3a5f] text-slate-600 dark:text-slate-300 cursor-pointer"
+                  >
+                    {isThai ? "ยกเลิก" : "Cancel"}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={
+                      parsedPreviewItems.length === 0 || importTableValidation.errorCount > 0
+                    }
+                    className="h-[30px] px-3.5 rounded-[4px] !text-[11.5px] font-semibold leading-none bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-300 disabled:text-slate-500 dark:disabled:bg-slate-800 dark:disabled:text-slate-500 disabled:cursor-not-allowed text-white shadow-xs cursor-pointer flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <CheckCircle2 size={13} />
+                    <span>
+                      {isThai
+                        ? `บันทึกแผนเตรียมเบิก (${importTableValidation.distinctOrderCount || parsedPreviewItems.length} ใบสั่ง)`
+                        : `Save Plan (${importTableValidation.distinctOrderCount || parsedPreviewItems.length})`}
+                    </span>
+                  </button>
+                </div>
               </div>
             </form>
           </div>
@@ -14532,8 +19467,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
                     {isThai
-                      ? "สแกนหรือกรอกรหัส Batch 10 หลัก เพื่อจ่ายออกและตัดสต๊อก:"
-                      : "Scan or enter 10-Digit Batch Code to Issue:"}
+                      ? "สแกนบาร์โค้ด หรือพิมพ์รหัส Batch 10 หลักด้วยมือแล้วกด Enter:"
+                      : "Scan barcode or type 10-Digit Batch Code and press Enter:"}
                   </label>
                   <button
                     type="button"
@@ -14556,10 +19491,14 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                   <input
                     ref={operatorScannerInputRef}
                     type="text"
-                    maxLength={10}
+                    maxLength={24}
                     value={operatorBarcodeInput}
                     onChange={(e) => setOperatorBarcodeInput(e.target.value.toUpperCase())}
-                    placeholder={isThai ? "เช่น 23A0967518" : "e.g. 23A0967518"}
+                    placeholder={
+                      isThai
+                        ? "ยิงบาร์โค้ด หรือพิมพ์รหัส Batch เช่น 23A0967518"
+                        : "Scan or type Batch e.g. 23A0967518"
+                    }
                     className="flex-1 h-[32px] px-3 rounded-[4px] !text-[12px] font-mono font-bold border border-indigo-500 bg-white dark:bg-[#0c1930] text-slate-900 dark:text-white focus:outline-none"
                   />
                   <button
@@ -14692,23 +19631,59 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
             onSubmit={handleSaveEditOrder}
             className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white dark:bg-[#111e38] border border-[#d9e0e5] dark:border-[#1e3a5f] rounded-[8px] shadow-2xl"
           >
-            <div className="px-4 py-3 border-b border-[#d9e0e5] dark:border-[#1e3a5f] flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-slate-800 dark:text-slate-100">
-                <Pencil size={15} className="text-blue-600 dark:text-blue-400" />
-                <h3 className="text-[13px] font-bold m-0">
-                  {isThai
-                    ? `แก้ไขรายละเอียดใบสั่งผลิต — ${editOrderModalNo}`
-                    : `Edit Pick List Order — ${editOrderModalNo}`}
-                </h3>
+            <div className="px-4 py-3 border-b border-[#d9e0e5] dark:border-[#1e3a5f] space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-wrap text-slate-800 dark:text-slate-100">
+                  <Pencil size={15} className="text-blue-600 dark:text-blue-400 shrink-0" />
+                  <h3 className="text-[13px] font-bold m-0">
+                    {isThai
+                      ? `แก้ไขรายละเอียดใบสั่งผลิต — ${editOrderModalNo}`
+                      : `Edit Pick List Order — ${editOrderModalNo}`}
+                  </h3>
+                  {(() => {
+                    const modalShift = resolveWhShiftInfo(editOrderForm.whStatus);
+                    return (
+                      <span
+                        data-testid="edit-order-modal-shift-badge"
+                        title={
+                          modalShift.rawWh
+                            ? `WH: ${modalShift.rawWh}`
+                            : isThai
+                            ? "WH: ว่าง (กะเช้า)"
+                            : "WH: Blank (Day Shift)"
+                        }
+                        className={`inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 text-[10.5px] font-bold leading-none ${
+                          modalShift.isNightShift
+                            ? "bg-indigo-600/15 border-indigo-500/45 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                            : "bg-amber-400/20 border-amber-500/45 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200"
+                        }`}
+                      >
+                        {modalShift.isNightShift ? <Moon size={10} /> : <Sun size={10} />}
+                        <span>{isThai ? modalShift.labelTh : modalShift.labelEn}</span>
+                      </span>
+                    );
+                  })()}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditOrderModalNo(null)}
+                  aria-label={isThai ? "ปิดหน้าต่าง" : "Close"}
+                  className="w-7 h-7 rounded-[4px] flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                >
+                  <X size={15} />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setEditOrderModalNo(null)}
-                aria-label={isThai ? "ปิดหน้าต่าง" : "Close"}
-                className="w-7 h-7 rounded-[4px] flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <X size={15} />
-              </button>
+              {editOrderForm.remark.trim() && (
+                <div
+                  data-testid="edit-order-modal-remark-preview"
+                  className="flex items-center gap-1.5 text-[11px] font-bold text-red-600 dark:text-red-400"
+                >
+                  <AlertTriangle size={11} className="shrink-0" />
+                  <span>
+                    {isThai ? "หมายเหตุ:" : "Remark:"} {editOrderForm.remark.trim()}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
@@ -14884,9 +19859,9 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                 />
               </label>
 
-              <label className="space-y-1 sm:col-span-2 lg:col-span-3">
+              <label className="space-y-1 sm:col-span-2 lg:col-span-2">
                 <span className="font-semibold text-slate-600 dark:text-slate-300">
-                  {isThai ? "หมายเหตุ" : "Remark"}
+                  {isThai ? "หมายเหตุ (แสดงสีแดงบนหัวข้อใบสั่ง)" : "Remark (Red on header)"}
                 </span>
                 <input
                   type="text"
@@ -14894,9 +19869,410 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                   onChange={(e) =>
                     setEditOrderForm((prev) => ({ ...prev, remark: e.target.value }))
                   }
-                  className="w-full h-[32px] px-2 rounded-[4px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0d1a33] text-slate-800 dark:text-slate-100"
+                  placeholder={isThai ? "เว้นว่างได้หากไม่มีหมายเหตุ" : "Optional remark"}
+                  className={`w-full h-[32px] px-2 rounded-[4px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0d1a33] ${
+                    editOrderForm.remark.trim()
+                      ? "text-red-600 dark:text-red-400 font-semibold"
+                      : "text-slate-800 dark:text-slate-100"
+                  }`}
                 />
               </label>
+
+              <div className="space-y-1">
+                <span className="block font-semibold text-slate-600 dark:text-slate-300">
+                  {isThai ? "WH / กะงาน" : "WH / Shift"}
+                </span>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={editOrderForm.whStatus}
+                    onChange={(e) =>
+                      setEditOrderForm((prev) => ({
+                        ...prev,
+                        whStatus: e.target.value.toUpperCase(),
+                      }))
+                    }
+                    placeholder={isThai ? "ว่าง = กะเช้า / ดึก = กะดึก" : "Blank = Day / ดึก = Night"}
+                    className="flex-1 min-w-0 h-[32px] px-2 rounded-[4px] font-mono border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0d1a33] text-slate-800 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditOrderForm((prev) => ({
+                        ...prev,
+                        whStatus: resolveWhShiftInfo(prev.whStatus).isNightShift ? "" : "ดึก",
+                      }))
+                    }
+                    title={isThai ? "สลับกะเช้า / กะดึก" : "Toggle Day / Night shift"}
+                    className={`h-[32px] px-2 rounded-[4px] border text-[10.5px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+                      resolveWhShiftInfo(editOrderForm.whStatus).isNightShift
+                        ? "bg-indigo-600/15 border-indigo-500/45 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200"
+                        : "bg-amber-400/20 border-amber-500/45 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200"
+                    }`}
+                  >
+                    {resolveWhShiftInfo(editOrderForm.whStatus).isNightShift ? (
+                      <Moon size={11} />
+                    ) : (
+                      <Sun size={11} />
+                    )}
+                    <span>
+                      {isThai
+                        ? resolveWhShiftInfo(editOrderForm.whStatus).labelTh
+                        : resolveWhShiftInfo(editOrderForm.whStatus).labelEn}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Full Specified-Batch Editor: Edit, Swap from Stock, Add, or Delete Batches */}
+              <div className="sm:col-span-2 lg:col-span-3 pt-2 border-t border-[#e2e8f0] dark:border-[#1e3a5f] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Layers size={13} className="text-blue-600 dark:text-blue-400" />
+                    <span className="font-bold text-[12px] text-slate-800 dark:text-slate-100">
+                      {isThai
+                        ? "รายการเหล็กม้วนที่ระบุ Batch ในใบสั่งผลิต"
+                        : "Specified Coil Batches in Order"}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded-[3px] bg-blue-500/15 text-blue-700 dark:text-blue-300 font-mono text-[10px] font-bold">
+                      {editOrderBatches.length} {isThai ? "รายการ" : "items"}
+                    </span>
+                  </div>
+                  <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                    {isThai
+                      ? "แก้ไขรหัส เปลี่ยน Batch จากสต๊อก เพิ่ม หรือลบ Batch ออกได้"
+                      : "Edit code, swap from live stock, add, or delete Batches"}
+                  </span>
+                </div>
+
+                {editOrderBatches.length === 0 ? (
+                  <div className="px-3 py-2.5 rounded-[5px] border border-dashed border-slate-300 dark:border-[#2a4a75] bg-slate-50/70 dark:bg-[#0c1930] text-[11px] text-slate-500 dark:text-slate-400">
+                    {isThai
+                      ? "ยังไม่ได้ระบุ Batch เฉพาะเจาะจง (ระบบจะจับคู่ Batch จากสต๊อกอัตโนมัติตามสเปก หรือเพิ่มรหัส Batch ด้านล่าง)"
+                      : "No specific Batch assigned (auto-matches stock by spec, or add a Batch below)"}
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {editOrderBatches.map((row, idx) => {
+                      const cleanB = cleanBarcode(row.batch).toUpperCase();
+                      const isIssuedRow = row.status === "issued";
+                      const isFormatValid = /^[A-Z0-9]{10}$/.test(cleanB);
+                      const isDuplicateSelf =
+                        Boolean(cleanB) &&
+                        editOrderBatches.some(
+                          (other) =>
+                            other.id !== row.id &&
+                            cleanBarcode(other.batch).toUpperCase() === cleanB
+                        );
+                      const conflictOrder =
+                        !isIssuedRow && isFormatValid && editOrderModalNo
+                          ? findBatchConflictInOtherOrders(cleanB, editOrderModalNo)
+                          : null;
+                      const liveStock = isFormatValid
+                        ? stockBalanceByBatchMap.get(cleanB)
+                        : undefined;
+                      const isSwapOpen = editOrderBatchSwapTargetId === row.id;
+
+                      return (
+                        <div
+                          key={row.id}
+                          className="rounded-[5px] border border-[#d9e0e5] dark:border-[#1e3a5f] bg-[#f8fafc] dark:bg-[#0c1930] p-2 space-y-1.5"
+                        >
+                          <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
+                            <span className="w-6 text-center font-mono text-[10.5px] font-bold text-slate-500 dark:text-slate-400 shrink-0">
+                              #{idx + 1}
+                            </span>
+                            <input
+                              type="text"
+                              maxLength={24}
+                              disabled={isIssuedRow}
+                              data-testid={`edit-order-batch-input-${idx}`}
+                              value={row.batch}
+                              onChange={(e) => {
+                                const nextVal = e.target.value.toUpperCase();
+                                const cleanNext = cleanBarcode(nextVal).toUpperCase();
+                                const rec = stockBalanceByBatchMap.get(cleanNext);
+                                setEditOrderBatches((prev) =>
+                                  prev.map((item) =>
+                                    item.id === row.id
+                                      ? {
+                                          ...item,
+                                          batch: nextVal,
+                                          weightKg:
+                                            rec && Number(rec.weightKg) > 0
+                                              ? Number(rec.weightKg)
+                                              : item.weightKg,
+                                          sourceLocation:
+                                            rec && hasAssignedWarehouseLocation(rec.location)
+                                              ? rec.location
+                                              : item.sourceLocation,
+                                        }
+                                      : item
+                                  )
+                                );
+                              }}
+                              placeholder="เช่น 23A0967518"
+                              className={`flex-1 min-w-[140px] h-[30px] px-2 rounded-[4px] font-mono font-bold !text-[11.5px] border bg-white dark:bg-[#091426] text-slate-900 dark:text-white focus:outline-none disabled:opacity-60 disabled:cursor-not-allowed ${
+                                isDuplicateSelf || conflictOrder || (cleanB && !isFormatValid)
+                                  ? "border-rose-500 focus:border-rose-500"
+                                  : "border-[#b9c9d2] dark:border-[#2a4a75] focus:border-blue-500"
+                              }`}
+                            />
+                            {isIssuedRow ? (
+                              <span className="px-2 py-1 rounded-[4px] bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 text-[10px] font-bold whitespace-nowrap shrink-0">
+                                {isThai ? "จ่ายออกแล้ว (ล็อก)" : "Issued (Locked)"}
+                              </span>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditOrderStockSearch("");
+                                    setEditOrderBatchSwapTargetId(isSwapOpen ? null : row.id);
+                                  }}
+                                  className={`h-[30px] px-2 rounded-[4px] border !text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                                    isSwapOpen
+                                      ? "bg-blue-600 border-blue-600 text-white"
+                                      : "bg-white dark:bg-[#111e38] border-[#b9c9d2] dark:border-[#2a4a75] text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-[#162a4a]"
+                                  }`}
+                                >
+                                  <ArrowRightLeft size={11} />
+                                  <span>{isThai ? "เปลี่ยนจากสต๊อก" : "Swap Stock"}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`edit-order-batch-delete-${idx}`}
+                                  onClick={() => {
+                                    setEditOrderBatches((prev) =>
+                                      prev.filter((item) => item.id !== row.id)
+                                    );
+                                    if (isSwapOpen) setEditOrderBatchSwapTargetId(null);
+                                  }}
+                                  title={isThai ? "ลบ Batch นี้ออก" : "Delete this Batch"}
+                                  className="h-[30px] px-2 rounded-[4px] border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-300 !text-[10.5px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                                >
+                                  <Trash2 size={11} />
+                                  <span>{isThai ? "ลบ" : "Del"}</span>
+                                </button>
+                              </>
+                            )}
+                          </div>
+
+                          {/* Live validation & real stock feedback */}
+                          <div className="pl-7 flex flex-wrap items-center gap-2 text-[10.5px]">
+                            {!cleanB ? (
+                              <span className="font-semibold text-rose-600 dark:text-rose-400">
+                                {isThai
+                                  ? "กรุณากรอกรหัส Batch 10 หลัก หรือกดลบแถวนี้"
+                                  : "Enter a 10-digit Batch or delete row"}
+                              </span>
+                            ) : !isFormatValid ? (
+                              <span className="font-semibold text-rose-600 dark:text-rose-400">
+                                {isThai
+                                  ? `รหัส "${cleanB}" (${cleanB.length} หลัก) ต้องครบ 10 หลัก`
+                                  : `Must be 10 alphanumeric chars (${cleanB.length})`}
+                              </span>
+                            ) : isDuplicateSelf ? (
+                              <span className="font-semibold text-rose-600 dark:text-rose-400">
+                                {isThai
+                                  ? "รหัส Batch ซ้ำกันภายในใบสั่งผลิตนี้"
+                                  : "Duplicate Batch in this order"}
+                              </span>
+                            ) : conflictOrder ? (
+                              <span className="font-semibold text-rose-600 dark:text-rose-400">
+                                {isThai
+                                  ? `ซ้ำกับใบสั่ง ${conflictOrder.orderNo} (เครื่อง ${conflictOrder.machineId})`
+                                  : `Already used in Order ${conflictOrder.orderNo} (${conflictOrder.machineId})`}
+                              </span>
+                            ) : liveStock ? (
+                              <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                                {isThai ? "พบในสต๊อก:" : "In stock:"}{" "}
+                                {Number(liveStock.weightKg || 0).toLocaleString()} kg ·{" "}
+                                {liveStock.location || "-"}
+                                {liveStock.grade && liveStock.grade !== "-"
+                                  ? ` · ${liveStock.grade}`
+                                  : ""}
+                              </span>
+                            ) : (
+                              <span className="text-amber-700 dark:text-amber-300">
+                                {isThai
+                                  ? "ไม่พบในสต๊อกคงเหลือปัจจุบัน (ยังบันทึกตามแผนได้)"
+                                  : "Not found in active stock (can still save as planned)"}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Add New Batch Row (Manual Entry + Live Stock Picker) */}
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 pt-1">
+                  <input
+                    type="text"
+                    maxLength={24}
+                    data-testid="edit-order-add-batch-input"
+                    value={editOrderNewBatchInput}
+                    onChange={(e) => setEditOrderNewBatchInput(e.target.value.toUpperCase())}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleAddBatchToEditOrder(editOrderNewBatchInput);
+                      }
+                    }}
+                    placeholder={
+                      isThai
+                        ? "เพิ่มรหัส Batch 10 หลักใหม่ (พิมพ์แล้วกด + เพิ่ม)"
+                        : "Add new 10-digit Batch code..."
+                    }
+                    className="flex-1 min-w-[180px] h-[30px] px-2.5 rounded-[4px] font-mono font-bold !text-[11.5px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#0d1a33] text-slate-800 dark:text-slate-100 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
+                  />
+                  <button
+                    type="button"
+                    data-testid="edit-order-add-batch-btn"
+                    onClick={() => handleAddBatchToEditOrder(editOrderNewBatchInput)}
+                    className="h-[30px] px-2.5 rounded-[4px] bg-emerald-600 hover:bg-emerald-500 text-white !text-[11px] font-bold leading-none inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Plus size={12} />
+                    <span>{isThai ? "เพิ่ม Batch" : "Add Batch"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditOrderStockSearch("");
+                      setEditOrderBatchSwapTargetId((prev) =>
+                        prev === "__ADD__" ? null : "__ADD__"
+                      );
+                    }}
+                    className={`h-[30px] px-2.5 rounded-[4px] border !text-[11px] font-semibold leading-none inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 ${
+                      editOrderBatchSwapTargetId === "__ADD__"
+                        ? "bg-blue-600 border-blue-600 text-white"
+                        : "bg-white dark:bg-[#111e38] border-[#b9c9d2] dark:border-[#2a4a75] text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-[#162a4a]"
+                    }`}
+                  >
+                    <Search size={11} />
+                    <span>{isThai ? "เลือกจากสต๊อก" : "Pick from Stock"}</span>
+                  </button>
+                </div>
+
+                {/* Inline Live Stock Picker Drawer (for Swapping or Adding Real Stock Batches) */}
+                {editOrderBatchSwapTargetId &&
+                  (() => {
+                    const q = editOrderStockSearch.trim().toUpperCase();
+                    const existingDraftSet = new Set(
+                      editOrderBatches.map((b) => cleanBarcode(b.batch).toUpperCase())
+                    );
+                    const filteredCoils = stockBalanceAvailableCoils
+                      .filter((c) => {
+                        const bk = String(c.batch || "").trim().toUpperCase();
+                        if (!bk || bk === "-") return false;
+                        if (existingDraftSet.has(bk)) return false;
+                        if (q) {
+                          const hay = `${bk} ${c.grade || ""} ${c.certThickness || ""} ${
+                            c.width || ""
+                          } ${c.location || ""} ${c.materialNo || ""}`.toUpperCase();
+                          return hay.includes(q);
+                        }
+                        // Default: prioritize matching thickness / width / grade if entered
+                        const mMat = editOrderForm.material.trim().toUpperCase();
+                        const mGrade = editOrderForm.grade.trim().toUpperCase();
+                        if (mMat && c.materialNo && c.materialNo.toUpperCase() === mMat) {
+                          return true;
+                        }
+                        if (mGrade && c.grade && c.grade.toUpperCase().includes(mGrade)) {
+                          return true;
+                        }
+                        return !mMat && !mGrade;
+                      })
+                      .slice(0, 30);
+
+                    const fallbackCoils =
+                      filteredCoils.length === 0 && !q
+                        ? stockBalanceAvailableCoils
+                            .filter((c) => {
+                              const bk = String(c.batch || "").trim().toUpperCase();
+                              return Boolean(bk && bk !== "-" && !existingDraftSet.has(bk));
+                            })
+                            .slice(0, 30)
+                        : filteredCoils;
+
+                    return (
+                      <div className="rounded-[5px] border border-blue-400/50 bg-blue-50/40 dark:bg-[#09162b] p-2.5 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-blue-800 dark:text-blue-300">
+                            {editOrderBatchSwapTargetId === "__ADD__"
+                              ? isThai
+                                ? "เลือก Batch จากสต๊อกจริงเพื่อเพิ่มเข้าใบสั่ง"
+                                : "Pick Live Stock Batch to Add"
+                              : isThai
+                              ? "เลือก Batch ใหม่จากสต๊อกจริงเพื่อเปลี่ยนแทน"
+                              : "Pick Live Stock Batch to Replace"}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setEditOrderBatchSwapTargetId(null)}
+                            className="p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          value={editOrderStockSearch}
+                          onChange={(e) => setEditOrderStockSearch(e.target.value)}
+                          placeholder={
+                            isThai
+                              ? "ค้นหาด้วยรหัส Batch, Grade, ความหนา, กว้าง หรือ Location..."
+                              : "Search Batch, Grade, Thickness, Width, or Location..."
+                          }
+                          className="w-full h-[28px] px-2.5 rounded-[4px] !text-[11px] border border-blue-300 dark:border-[#2a4a75] bg-white dark:bg-[#0d1a33] text-slate-800 dark:text-slate-100 focus:outline-none"
+                        />
+                        <div className="max-h-40 overflow-y-auto divide-y divide-slate-200 dark:divide-[#1e3a5f] rounded-[4px] border border-[#d9e0e5] dark:border-[#1e3a5f] bg-white dark:bg-[#0d1a33]">
+                          {fallbackCoils.length === 0 ? (
+                            <div className="py-3 text-center text-[11px] text-slate-400">
+                              {isThai
+                                ? "ไม่พบม้วนเหล็กที่ตรงกับคำค้นหาในสต๊อกคงเหลือ"
+                                : "No matching coils in active stock"}
+                            </div>
+                          ) : (
+                            fallbackCoils.map((coil) => (
+                              <button
+                                key={coil.batch}
+                                type="button"
+                                onClick={() =>
+                                  handleSelectStockCoilForEditOrder(
+                                    editOrderBatchSwapTargetId,
+                                    coil
+                                  )
+                                }
+                                className="w-full px-2.5 py-1.5 text-left hover:bg-blue-50 dark:hover:bg-[#15294a] flex items-center justify-between gap-2 text-[11px] cursor-pointer transition-colors"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="font-mono font-bold text-blue-700 dark:text-blue-300">
+                                    {coil.batch}
+                                  </span>
+                                  <span className="text-slate-600 dark:text-slate-300 truncate">
+                                    {coil.grade || "-"} · {coil.certThickness || "-"}x
+                                    {coil.width || "-"}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0 font-mono text-[10.5px]">
+                                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                                    {Number(coil.weightKg || 0).toLocaleString()} kg
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 font-bold">
+                                    {coil.location || "-"}
+                                  </span>
+                                </div>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+              </div>
             </div>
 
             <div className="px-4 py-3 border-t border-[#d9e0e5] dark:border-[#1e3a5f] flex flex-wrap items-center justify-between gap-2">
@@ -14906,7 +20282,12 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                     (o) => o.orderNo.toUpperCase() === editOrderModalNo.toUpperCase()
                   );
                   const modalKey = editOrderModalNo.toUpperCase();
-                  if (!modalOrd || !isOrderOfficeConfirmed(modalOrd)) return null;
+                  if (
+                    !modalOrd ||
+                    (!isOrderOfficeConfirmed(modalOrd) && !modalOrd.sentToFloor)
+                  ) {
+                    return null;
+                  }
                   if (unlockedConfirmedOrdersMap[modalKey]) {
                     return (
                       <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
@@ -14918,18 +20299,8 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setUnlockedConfirmedOrdersMap((prev) => ({
-                          ...prev,
-                          [modalKey]: true,
-                        }));
-                        setFloorOrderLocked(modalKey, false);
                         setEditOrderModalNo(null);
-                        showToast(
-                          isThai
-                            ? `ปลดล็อกแก้ไข Batch สำหรับ Order ${editOrderModalNo} แล้ว`
-                            : `Unlocked batch editing for Order ${editOrderModalNo}`,
-                          "info"
-                        );
+                        void handleRequestUnlockConfirmedOrder(modalOrd);
                       }}
                       className="h-[30px] px-3 rounded-[4px] !text-[11px] font-bold leading-none border border-amber-500/50 bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 inline-flex items-center gap-1.5 cursor-pointer"
                     >
@@ -15325,7 +20696,10 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                   {isThai ? "ตำแหน่งที่กำลังเลือก" : "Current Selection"}
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[12px] font-bold text-[#087eaf] dark:text-[#38bdf8]">
-                  {relocatePickerDoor
+                  {relocatePickerGroup === MACHINE_FRONT_STAGING_GROUP_ID
+                    ? relocatePickerStagingSpot ||
+                      (isThai ? "ฝากวางหน้าเครื่อง" : "Machine-Front Storage")
+                    : relocatePickerDoor
                     ? `${relocatePickerDoor}${relocatePickerRow ? ` · R${relocatePickerRow}` : ""}${relocatePickerLevel ? ` · L${relocatePickerLevel}` : ""}`
                     : relocatePickerGroup || (isThai ? "ยังไม่เลือก" : "None")}
                 </div>
@@ -15341,22 +20715,33 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                       : "text-slate-400 dark:text-slate-500"
                   }`}
                 >
-                  {relocatePickerComposedLocation || (isThai ? "กดเลือกบนผัง 2D" : "Pick on 2D")}
+                  {relocatePickerComposedLocation ||
+                    (relocatePickerGroup === MACHINE_FRONT_STAGING_GROUP_ID
+                      ? isThai
+                        ? "เลือกจุดฝากวางด้านล่าง"
+                        : "Select spot below"
+                      : isThai
+                      ? "กดเลือกบนผัง 2D"
+                      : "Pick on 2D")}
                 </div>
               </div>
             </div>
 
             {/* Modal Scrollable Body */}
             <div className="p-2.5 sm:p-3 space-y-2.5 overflow-y-auto flex-1">
-              {/* STEP 1: อาคารปลายทาง */}
+              {/* STEP 1: อาคารปลายทาง หรือ ฝากวางหน้าเครื่อง */}
               <div className="space-y-1">
                 <div className="text-[10.5px] font-bold text-[#32363a] dark:text-slate-100 flex items-center gap-1.5">
                   <span className="w-3.5 h-3.5 rounded-full bg-purple-600 text-white text-[9px] font-bold inline-flex items-center justify-center shrink-0">
                     1
                   </span>
-                  <span>{isThai ? "เลือกอาคารปลายทาง" : "Step 1: Select Destination Building"}</span>
+                  <span>
+                    {isThai
+                      ? "เลือกอาคารปลายทาง หรือ Storage ฝากวางหน้าเครื่อง"
+                      : "Step 1: Select Destination Building or Machine-Front Storage"}
+                  </span>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-1">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1">
                   {BUILDING_GROUPS.map((grp) => {
                     const isSelected = relocatePickerGroup === grp.id;
                     const count = relocateOccupancyCounts.byGroup[grp.id] || 0;
@@ -15366,6 +20751,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                         type="button"
                         onClick={() => {
                           setRelocatePickerGroup(grp.id);
+                          setRelocatePickerStagingSpot("");
                           setRelocatePickerDoor(grp.doors.length === 1 ? grp.doors[0] : "");
                           setRelocatePickerRow(null);
                           setRelocatePickerLevel(null);
@@ -15401,12 +20787,134 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                       </button>
                     );
                   })}
+
+                  {/* Machine-Front Staging Option Card */}
+                  {(() => {
+                    const isSelected = relocatePickerGroup === MACHINE_FRONT_STAGING_GROUP_ID;
+                    const totalStaging = relocateOccupancyCounts.stagingTotal || 0;
+                    return (
+                      <button
+                        type="button"
+                        data-testid="relocate-picker-machine-front-group"
+                        onClick={() => {
+                          setRelocatePickerGroup(MACHINE_FRONT_STAGING_GROUP_ID);
+                          setRelocatePickerDoor("");
+                          setRelocatePickerRow(null);
+                          setRelocatePickerLevel(null);
+                          setRelocatePickerSeq(null);
+                        }}
+                        className={`px-2 py-1.5 rounded-[4px] border text-left transition-colors cursor-pointer ${
+                          isSelected
+                            ? "bg-amber-600 text-white border-amber-500 shadow-xs"
+                            : "bg-amber-50/70 dark:bg-amber-950/25 text-amber-900 dark:text-amber-200 border-amber-300/80 dark:border-amber-700/70 hover:border-amber-500"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="!text-[10.5px] font-bold leading-tight truncate">
+                            {isThai ? "ฝากวางหน้าเครื่อง" : "Machine-Front"}
+                          </span>
+                          <span
+                            className={`text-[9px] font-mono font-bold px-1 py-0.5 rounded-[3px] leading-none shrink-0 ${
+                              isSelected
+                                ? "bg-white/25 text-white"
+                                : "bg-amber-200/80 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200"
+                            }`}
+                          >
+                            {totalStaging}
+                          </span>
+                        </div>
+                        <div
+                          className={`text-[9.5px] leading-tight mt-0.5 truncate ${
+                            isSelected ? "text-amber-100" : "text-amber-700/85 dark:text-amber-300/80"
+                          }`}
+                        >
+                          {isThai ? "CL03–06 · SM01–04 · ถนน" : "CL03–06 · SM01–04 · Road"}
+                        </div>
+                      </button>
+                    );
+                  })()}
                 </div>
               </div>
 
+              {/* STEP 2 (Machine-Front Staging Spots) */}
+              {relocatePickerGroup === MACHINE_FRONT_STAGING_GROUP_ID && (
+                <div
+                  data-testid="relocate-picker-machine-front-spots"
+                  className="pt-2 border-t border-[#e5eaee] dark:border-[#1e3a5f] space-y-2"
+                >
+                  <div className="text-[10.5px] font-bold text-[#32363a] dark:text-slate-100 flex items-center gap-1.5">
+                    <span className="w-3.5 h-3.5 rounded-full bg-amber-600 text-white text-[9px] font-bold inline-flex items-center justify-center shrink-0">
+                      2
+                    </span>
+                    <span>
+                      {isThai
+                        ? "เลือกจุด Storage ฝากวางหน้าเครื่อง (CL03–CL06, SM01–SM04, ถนน E, ถนน H)"
+                        : "Step 2: Select Machine-Front Staging Spot"}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {(
+                      [
+                        { category: "CL" as const, titleTh: "เครื่อง CL (4 เครื่อง)", titleEn: "CL Machines (4)" },
+                        { category: "SM" as const, titleTh: "เครื่อง SM (4 เครื่อง)", titleEn: "SM Machines (4)" },
+                        { category: "ROAD" as const, titleTh: "ถนนฝากวาง (2 จุด)", titleEn: "Staging Roads (2)" },
+                      ]
+                    ).map((grp) => {
+                      const spots = MACHINE_FRONT_STAGING_SPOTS.filter(
+                        (s) => s.category === grp.category
+                      );
+                      return (
+                        <div
+                          key={grp.category}
+                          className="p-2 rounded-[5px] border border-[#d9e0e5] dark:border-[#1e3a5f] bg-[#f8fafc] dark:bg-[#0c1930] space-y-1.5"
+                        >
+                          <div className="text-[10px] font-bold text-[#556b82] dark:text-slate-300">
+                            {isThai ? grp.titleTh : grp.titleEn}
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {spots.map((spot) => {
+                              const isSelected = relocatePickerStagingSpot === spot.code;
+                              const count =
+                                relocateOccupancyCounts.byStagingSpot[spot.code] || 0;
+                              return (
+                                <button
+                                  key={spot.id}
+                                  type="button"
+                                  data-testid={`relocate-picker-staging-spot-${spot.id}`}
+                                  onClick={() => setRelocatePickerStagingSpot(spot.code)}
+                                  className={`h-[34px] px-2 rounded-[4px] border !text-[11px] font-bold leading-none inline-flex items-center justify-between gap-1 cursor-pointer transition-colors ${
+                                    isSelected
+                                      ? "bg-amber-600 text-white border-amber-500 shadow-xs ring-1 ring-amber-500/30"
+                                      : "bg-white dark:bg-[#111e38] text-[#1d2d3e] dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-amber-400"
+                                  }`}
+                                >
+                                  <span className="truncate">{spot.shortLabel}</span>
+                                  <span
+                                    className={`text-[9.5px] font-mono px-1 py-0.5 rounded-[3px] leading-none shrink-0 ${
+                                      isSelected
+                                        ? "bg-white/25 text-white"
+                                        : "bg-slate-200/80 dark:bg-[#152646] text-slate-600 dark:text-slate-300"
+                                    }`}
+                                  >
+                                    {count}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* STEP 2: ประตู */}
               {(() => {
-                const selectedGroupCfg = getBuildingGroupById(relocatePickerGroup);
+                const selectedGroupCfg =
+                  relocatePickerGroup && relocatePickerGroup !== MACHINE_FRONT_STAGING_GROUP_ID
+                    ? getBuildingGroupById(relocatePickerGroup)
+                    : null;
                 if (!selectedGroupCfg) return null;
                 return (
                   <div className="pt-2 border-t border-[#e5eaee] dark:border-[#1e3a5f] space-y-1">
@@ -15460,7 +20968,9 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
               })()}
 
               {/* STEP 3: แถว */}
-              {relocatePickerGroup && relocatePickerDoor && (
+              {relocatePickerGroup &&
+                relocatePickerGroup !== MACHINE_FRONT_STAGING_GROUP_ID &&
+                relocatePickerDoor && (
                 <div className="pt-2 border-t border-[#e5eaee] dark:border-[#1e3a5f] space-y-1">
                   <div className="text-[10.5px] font-bold text-[#32363a] dark:text-slate-100 flex items-center gap-1.5">
                     <span className="w-3.5 h-3.5 rounded-full bg-purple-600 text-white text-[9px] font-bold inline-flex items-center justify-center shrink-0">
@@ -15820,7 +21330,13 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                   </span>
                 ) : (
                   <span className="text-slate-400 font-semibold">
-                    {isThai ? "กดเลือกตำแหน่งว่างบนผัง 2D" : "Tap open slot on 2D layout"}
+                    {relocatePickerGroup === MACHINE_FRONT_STAGING_GROUP_ID
+                      ? isThai
+                        ? "กรุณาเลือกจุดฝากวางหน้าเครื่องด้านบน"
+                        : "Select a Machine-Front spot above"
+                      : isThai
+                      ? "กดเลือกตำแหน่งว่างบนผัง 2D"
+                      : "Tap open slot on 2D layout"}
                   </span>
                 )}
               </div>

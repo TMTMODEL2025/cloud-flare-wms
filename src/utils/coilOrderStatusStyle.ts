@@ -1,16 +1,18 @@
-export type OrderStatusTone = "red" | "yellow" | "green";
+export type OrderStatusTone = "red" | "yellow" | "green" | "gray";
 export type BatchTextTone = "green" | "red" | "default";
 
 export interface FloorOrderStatusInput {
   isOfficeConfirmed: boolean;
   hasFloorSelection: boolean;
   isFloorLocked: boolean;
+  isAllIssued?: boolean;
 }
 
 export interface StagingOrderStatusInput {
   isOfficeConfirmed: boolean;
   isSentToFloor: boolean;
   pendingConfirmCount: number;
+  isAllIssued?: boolean;
 }
 
 export interface ConfirmedBatchTextInput {
@@ -28,7 +30,45 @@ export interface OrderHeaderToneClasses {
 }
 
 /**
+ * Determines whether a Pick List Order has been completely issued/scanned out.
+ */
+export function isCoilOrderFullyIssued(order: {
+  status?: string;
+  items?: Array<{ batch?: string; status?: string }>;
+  officeConfirmed?: boolean;
+  officeConfirmedBatches?: string[];
+}): boolean {
+  if (order.status === "completed") return true;
+  const items = Array.isArray(order.items) ? order.items : [];
+  if (items.length === 0) return false;
+
+  const validItems = items.filter((i) => {
+    const b = String(i.batch || "").trim();
+    return Boolean(b && b !== "-");
+  });
+  if (validItems.length === 0) return false;
+
+  if (
+    order.officeConfirmed &&
+    Array.isArray(order.officeConfirmedBatches) &&
+    order.officeConfirmedBatches.length > 0
+  ) {
+    const issuedBatchSet = new Set(
+      validItems
+        .filter((i) => i.status === "issued")
+        .map((i) => String(i.batch || "").trim().toUpperCase())
+    );
+    return order.officeConfirmedBatches.every((b) =>
+      issuedBatchSet.has(String(b || "").trim().toUpperCase())
+    );
+  }
+
+  return items.every((i) => i.status === "issued");
+}
+
+/**
  * Determine order header status tone on the Floor ("จ่ายออก") tab:
+ * - gray: all required coils have been fully issued/scanned out
  * - green: confirmed by Staging ("- เตรียมเบิก") and ready to scan out
  * - yellow: floor has selected Batch(es), awaiting confirmation from Staging
  * - red: sent to floor for selection, not yet selected
@@ -36,6 +76,7 @@ export interface OrderHeaderToneClasses {
 export function getFloorOrderStatusTone(
   input: FloorOrderStatusInput
 ): OrderStatusTone {
+  if (input.isAllIssued) return "gray";
   if (input.isOfficeConfirmed) return "green";
   if (input.hasFloorSelection || input.isFloorLocked) return "yellow";
   return "red";
@@ -43,6 +84,7 @@ export function getFloorOrderStatusTone(
 
 /**
  * Determine order header status tone on the Staging ("- เตรียมเบิก") tab:
+ * - gray: all required coils have been fully issued/scanned out
  * - green: confirmed to floor and ready to scan out
  * - yellow: sent to floor, awaiting selection or confirmation
  * - red: not yet sent to floor
@@ -50,6 +92,7 @@ export function getFloorOrderStatusTone(
 export function getStagingOrderStatusTone(
   input: StagingOrderStatusInput
 ): OrderStatusTone {
+  if (input.isAllIssued) return "gray";
   if (input.isOfficeConfirmed) return "green";
   if (input.isSentToFloor || input.pendingConfirmCount > 0) return "yellow";
   return "red";
@@ -72,6 +115,14 @@ export const ORDER_HEADER_TONE_CLASSES: Record<
   OrderStatusTone,
   OrderHeaderToneClasses
 > = {
+  gray: {
+    cardBorder: "border-slate-300/95 dark:border-slate-600/80",
+    mobileStripBg: "bg-slate-200/80 dark:bg-slate-800/80",
+    theadBg: "!bg-slate-200/80 dark:!bg-slate-800/80",
+    theadBorder: "!border-slate-300/95 dark:!border-slate-600/80",
+    theadText: "!text-slate-600 dark:!text-slate-300",
+    orderNoText: "text-slate-600 dark:text-slate-300",
+  },
   green: {
     cardBorder: "border-emerald-500/75 dark:border-emerald-500/60",
     mobileStripBg: "bg-emerald-50/90 dark:bg-emerald-950/50",
@@ -103,3 +154,4 @@ export function getOrderHeaderToneClasses(
 ): OrderHeaderToneClasses {
   return ORDER_HEADER_TONE_CLASSES[tone];
 }
+

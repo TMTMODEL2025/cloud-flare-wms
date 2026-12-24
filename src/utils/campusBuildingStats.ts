@@ -10,7 +10,10 @@ import {
   RmStockRecord,
 } from "../services/rmDataService";
 import { SlitWarehouseSpaceCloudDoc } from "../services/slitDataService";
-import { parseCoilLocationTo3D } from "../components/coil3d/coilWarehouseLayout";
+import {
+  isMachineFrontStagingLocation,
+  parseCoilLocationTo3D,
+} from "../components/coil3d/coilWarehouseLayout";
 import { parseFac03StackLocation } from "../components/RmWarehouse3DView";
 
 export type CampusBuildingId = "05" | "03" | "H" | "I" | "E" | "F";
@@ -300,7 +303,7 @@ export function buildCampusBuildingSnapshots({
     if (c.status === "issued") continue;
     const tons = getRecordWeightTons(c.weightKg || c.actualWeightKg || c.initialWeightKg);
     const rawLoc = String(c.location || "").trim();
-    if (!isValidScannedCoilLocation(rawLoc)) {
+    if (!isValidScannedCoilLocation(rawLoc) || isMachineFrontStagingLocation(rawLoc)) {
       unassignedCoilTons += tons;
       unassignedCoilCount++;
       continue;

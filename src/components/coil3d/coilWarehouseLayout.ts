@@ -112,6 +112,93 @@ export const BUILDING_GROUPS: BuildingGroupConfig[] = [
   },
 ];
 
+export const MACHINE_FRONT_STAGING_GROUP_ID = "MACHINE_FRONT" as const;
+
+export type MachineFrontStagingCategory = "CL" | "SM" | "ROAD";
+
+export interface MachineFrontStagingSpot {
+  id: string;
+  /** Canonical saved location string (no DB schema change — stored in existing `location` field) */
+  code: string;
+  shortLabel: string;
+  labelTh: string;
+  labelEn: string;
+  category: MachineFrontStagingCategory;
+}
+
+/**
+ * Storage ฝากวางหน้าเครื่อง (Machine-Front Staging / Buffer Zones):
+ * - เครื่อง CL 4 เครื่อง: CL03, CL04, CL05, CL06
+ * - เครื่อง SM 4 เครื่อง: SM01, SM02, SM03, SM04
+ * - ถนน: ถนน E, ถนน H
+ */
+export const MACHINE_FRONT_STAGING_SPOTS: MachineFrontStagingSpot[] = [
+  { id: "CL03", code: "หน้าเครื่อง CL03", shortLabel: "CL03", labelTh: "หน้าเครื่อง CL03", labelEn: "Machine CL03", category: "CL" },
+  { id: "CL04", code: "หน้าเครื่อง CL04", shortLabel: "CL04", labelTh: "หน้าเครื่อง CL04", labelEn: "Machine CL04", category: "CL" },
+  { id: "CL05", code: "หน้าเครื่อง CL05", shortLabel: "CL05", labelTh: "หน้าเครื่อง CL05", labelEn: "Machine CL05", category: "CL" },
+  { id: "CL06", code: "หน้าเครื่อง CL06", shortLabel: "CL06", labelTh: "หน้าเครื่อง CL06", labelEn: "Machine CL06", category: "CL" },
+  { id: "SM01", code: "หน้าเครื่อง SM01", shortLabel: "SM01", labelTh: "หน้าเครื่อง SM01", labelEn: "Machine SM01", category: "SM" },
+  { id: "SM02", code: "หน้าเครื่อง SM02", shortLabel: "SM02", labelTh: "หน้าเครื่อง SM02", labelEn: "Machine SM02", category: "SM" },
+  { id: "SM03", code: "หน้าเครื่อง SM03", shortLabel: "SM03", labelTh: "หน้าเครื่อง SM03", labelEn: "Machine SM03", category: "SM" },
+  { id: "SM04", code: "หน้าเครื่อง SM04", shortLabel: "SM04", labelTh: "หน้าเครื่อง SM04", labelEn: "Machine SM04", category: "SM" },
+  { id: "ROAD_E", code: "ถนน E", shortLabel: "ถนน E", labelTh: "ถนน E", labelEn: "Road E", category: "ROAD" },
+  { id: "ROAD_H", code: "ถนน H", shortLabel: "ถนน H", labelTh: "ถนน H", labelEn: "Road H", category: "ROAD" },
+];
+
+const MACHINE_FRONT_STAGING_ALIAS_MAP: Record<string, string> = {
+  CL03: "หน้าเครื่อง CL03",
+  CL04: "หน้าเครื่อง CL04",
+  CL05: "หน้าเครื่อง CL05",
+  CL06: "หน้าเครื่อง CL06",
+  SM01: "หน้าเครื่อง SM01",
+  SM02: "หน้าเครื่อง SM02",
+  SM03: "หน้าเครื่อง SM03",
+  SM04: "หน้าเครื่อง SM04",
+  "ROADE": "ถนน E",
+  "ROAD E": "ถนน E",
+  "ถนนE": "ถนน E",
+  "ถนน E": "ถนน E",
+  "ROADH": "ถนน H",
+  "ROAD H": "ถนน H",
+  "ถนนH": "ถนน H",
+  "ถนน H": "ถนน H",
+};
+
+/**
+ * Normalizes any Machine-Front Staging location string (canonical or shorthand like "CL03", "SM01",
+ * "ฝากวาง CL03", "หน้าเครื่อง CL03", "ถนน E", "ถนนE", "ROAD E") to its canonical code.
+ * Returns null if the location is NOT a Machine-Front Staging spot.
+ */
+export function normalizeMachineFrontStagingLocation(rawLocation?: string): string | null {
+  const cleaned = String(rawLocation || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toUpperCase();
+  if (!cleaned) return null;
+
+  const direct = MACHINE_FRONT_STAGING_ALIAS_MAP[cleaned];
+  if (direct) return direct;
+
+  // Strip common Thai/English staging prefixes (e.g. "ฝากวางหน้าเครื่อง CL03", "หน้าเครื่อง CL03", "STAGE-CL03")
+  const stripped = cleaned
+    .replace(/^(ฝากวางหน้าเครื่อง|ฝากวาง|หน้าเครื่อง|STAGE|STAGING|BUFFER)[\s\-_:\/]*/i, "")
+    .trim();
+  if (stripped && MACHINE_FRONT_STAGING_ALIAS_MAP[stripped]) {
+    return MACHINE_FRONT_STAGING_ALIAS_MAP[stripped];
+  }
+  return null;
+}
+
+export function isMachineFrontStagingLocation(rawLocation?: string): boolean {
+  return normalizeMachineFrontStagingLocation(rawLocation) !== null;
+}
+
+export function getMachineFrontStagingSpot(rawLocation?: string): MachineFrontStagingSpot | null {
+  const canonical = normalizeMachineFrontStagingLocation(rawLocation);
+  if (!canonical) return null;
+  return MACHINE_FRONT_STAGING_SPOTS.find((s) => s.code === canonical) || null;
+}
+
 // Physical 3D dimensions (in meters)
 export const COIL_OUTER_RADIUS = 0.62;
 export const COIL_INNER_RADIUS = 0.25;
@@ -250,6 +337,9 @@ export function hasAssignedWarehouseLocation(rawLocation?: string): boolean {
     /^2000+/.test(cleaned)
   ) {
     return false;
+  }
+  if (isMachineFrontStagingLocation(cleaned)) {
+    return true;
   }
   if (/[\u0E00-\u0E7F]/.test(cleaned)) return false;
 
@@ -650,7 +740,12 @@ export function getRowLevelOccupancy(
   const totalRowCapacity = getMaxCoilsPerRow(baseCapacity);
 
   const rowCoils = activeCoils
-    .filter((c) => c.status !== "issued" && hasAssignedWarehouseLocation(c.location))
+    .filter(
+      (c) =>
+        c.status !== "issued" &&
+        hasAssignedWarehouseLocation(c.location) &&
+        !isMachineFrontStagingLocation(c.location)
+    )
     .filter((c) => {
       const p = parseCoilLocationTo3D(c.location);
       return p.door === door && p.row === row;
@@ -836,6 +931,20 @@ export function validateCoilPlacementLocation(
   excludeBatches: string[] = [],
   customBaseSlotsPerRow?: number
 ): CoilPlacementValidationResult {
+  const stagingCode = normalizeMachineFrontStagingLocation(targetLocation);
+  if (stagingCode) {
+    return {
+      valid: true,
+      door: stagingCode,
+      row: 1,
+      level: 1,
+      slotIndex: 1,
+      requiredBaseSlots: [],
+      missingBaseSlots: [],
+      recommendedLocation: stagingCode,
+    };
+  }
+
   const parsed = parseCoilLocationTo3D(targetLocation);
   const excludeSet = new Set(
     excludeBatches.map((b) => String(b || "").trim().toUpperCase()).filter(Boolean)
@@ -984,7 +1093,7 @@ export function getGroupCoilCounts(
   };
 
   for (const coil of activeCoils) {
-    if (!hasAssignedWarehouseLocation(coil.location)) continue;
+    if (!hasAssignedWarehouseLocation(coil.location) || isMachineFrontStagingLocation(coil.location)) continue;
     const parsed = parseCoilLocationTo3D(coil.location);
     result[parsed.groupId].count += 1;
     result[parsed.groupId].weightTons += Number(coil.weightKg || 0) / 1000;
@@ -1010,7 +1119,7 @@ export function buildBuildingWarehouseLayout(
   let maxRowFound = baseGroup.defaultRowsPerDoor;
 
   for (const coil of activeCoils) {
-    if (!hasAssignedWarehouseLocation(coil.location)) continue;
+    if (!hasAssignedWarehouseLocation(coil.location) || isMachineFrontStagingLocation(coil.location)) continue;
     const parsed = parseCoilLocationTo3D(coil.location);
     if (parsed.groupId === baseGroup.id) {
       groupCoils.push({ coil, parsed });

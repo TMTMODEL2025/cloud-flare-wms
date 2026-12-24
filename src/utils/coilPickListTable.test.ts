@@ -7,7 +7,11 @@ import {
   getEffectiveFloorCandidateBatches,
   getPendingOfficeConfirmBatches,
   isOrderOfficeConfirmed,
+  normalizeImportShiftWhStatus,
+  resolveWhShiftInfo,
   sortCoilStagingOrdersByPasteOrder,
+  summarizeOrdersByShift,
+  toggleImportShiftWhStatus,
 } from "./coilPickListTable";
 import type { CoilStagingOrder } from "../services/coilDataService";
 
@@ -396,4 +400,77 @@ test("sortCoilStagingOrdersByPasteOrder keeps legacy orders before newly pasted 
     result.map((o) => o.orderNo),
     ["1020176588", "1020176512", "1020176599", "1020176502"]
   );
+});
+
+test("WH shift checkbox defaults unchecked to Day Shift and checked to Night Shift", () => {
+  assert.equal(normalizeImportShiftWhStatus(""), "");
+  assert.equal(normalizeImportShiftWhStatus("1101"), "");
+  assert.equal(normalizeImportShiftWhStatus("เช้า"), "");
+  assert.equal(normalizeImportShiftWhStatus("ดึก"), "ดึก");
+  assert.equal(normalizeImportShiftWhStatus("กะดึก"), "ดึก");
+
+  assert.equal(toggleImportShiftWhStatus(false), "");
+  assert.equal(resolveWhShiftInfo(toggleImportShiftWhStatus(false)).isNightShift, false);
+  assert.equal(resolveWhShiftInfo(toggleImportShiftWhStatus(false)).labelTh, "กะเช้า");
+
+  assert.equal(toggleImportShiftWhStatus(true), "ดึก");
+  assert.equal(resolveWhShiftInfo(toggleImportShiftWhStatus(true)).isNightShift, true);
+  assert.equal(resolveWhShiftInfo(toggleImportShiftWhStatus(true)).labelTh, "กะดึก");
+});
+
+test("summarizeOrdersByShift accurately separates and totals Day Shift and Night Shift orders", () => {
+  const dayOrder = makeMinimalOrder("1020200001", {
+    plannedCoilQty: 2,
+    items: [
+      {
+        id: "D1",
+        batch: "",
+        coilNo: "-",
+        grade: "SS400",
+        thickness: "2.0",
+        width: "1219",
+        weightKg: 10000,
+        sourceLocation: "-",
+        status: "pending",
+        whStatus: undefined,
+      },
+      {
+        id: "D2",
+        batch: "",
+        coilNo: "-",
+        grade: "SS400",
+        thickness: "2.0",
+        width: "1219",
+        weightKg: 10000,
+        sourceLocation: "-",
+        status: "pending",
+        whStatus: "",
+      },
+    ],
+  });
+  const nightOrder = makeMinimalOrder("1020200002", {
+    plannedCoilQty: 3,
+    items: [
+      {
+        id: "N1",
+        batch: "BATCH00001",
+        coilNo: "C1",
+        grade: "SS400",
+        thickness: "2.0",
+        width: "1219",
+        weightKg: 10000,
+        sourceLocation: "E7/1/1/1",
+        status: "pending",
+        whStatus: "ดึก",
+      },
+    ],
+  });
+
+  const summary = summarizeOrdersByShift([dayOrder, nightOrder]);
+  assert.deepEqual(summary, {
+    dayOrderCount: 1,
+    nightOrderCount: 1,
+    dayCoilCount: 2,
+    nightCoilCount: 3,
+  });
 });

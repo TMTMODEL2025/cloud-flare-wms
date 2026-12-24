@@ -38,6 +38,7 @@ import {
   getGroupCoilCounts,
   getMaxCoilsPerRow,
   hasAssignedWarehouseLocation,
+  isMachineFrontStagingLocation,
   parseCoilLocationTo3D,
 } from "./coilWarehouseLayout";
 import {
@@ -143,9 +144,14 @@ export const CoilWarehouse3DView: React.FC<CoilWarehouse3DViewProps> = ({
     }
   };
 
-  // Only display coils that have been scanned into a genuine warehouse Location
+  // Only display coils that have been scanned into a genuine 3D warehouse building Location
   const locatedCoils = useMemo(
-    () => activeCoils.filter((c) => hasAssignedWarehouseLocation(c.location)),
+    () =>
+      activeCoils.filter(
+        (c) =>
+          hasAssignedWarehouseLocation(c.location) &&
+          !isMachineFrontStagingLocation(c.location)
+      ),
     [activeCoils]
   );
 
