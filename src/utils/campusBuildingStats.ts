@@ -15,7 +15,7 @@ import { parseFac03StackLocation } from "../components/RmWarehouse3DView";
 
 export type CampusBuildingId = "05" | "03" | "H" | "I" | "E" | "F";
 export type CampusModuleKey = "coil" | "slit" | "rm";
-export type CampusLoadLevel = "normal" | "moderate" | "warning" | "critical";
+export type CampusLoadLevel = "empty" | "normal" | "moderate" | "warning" | "critical";
 
 export interface CampusBuildingPlacement {
   id: CampusBuildingId;
@@ -190,14 +190,17 @@ export function uvToWorldXZ(u: number, v: number): { x: number; z: number } {
   };
 }
 
-export function getLoadStatusMeta(occupancyPct: number): {
+export function getLoadStatusMeta(
+  occupancyPct: number,
+  usedTons?: number
+): {
   level: CampusLoadLevel;
   labelTh: string;
   colorHex: string;
   badgeTextClass: string;
   barClass: string;
 } {
-  if (occupancyPct >= 95) {
+  if (occupancyPct >= 90) {
     return {
       level: "critical",
       labelTh: "หนาแน่นสูง",
@@ -206,30 +209,39 @@ export function getLoadStatusMeta(occupancyPct: number): {
       barClass: "bg-[#dc2626]",
     };
   }
-  if (occupancyPct >= 85) {
+  if (occupancyPct >= 75) {
     return {
       level: "warning",
       labelTh: "ใกล้เต็ม",
-      colorHex: "#d97706",
+      colorHex: "#f59e0b",
       badgeTextClass: "text-[#b45309] dark:text-amber-400",
-      barClass: "bg-[#d97706]",
+      barClass: "bg-[#f59e0b]",
     };
   }
-  if (occupancyPct >= 65) {
+  if (occupancyPct >= 50) {
     return {
       level: "moderate",
       labelTh: "ปานกลาง",
-      colorHex: "#087eaf",
-      badgeTextClass: "text-[#075985] dark:text-[#38bdf8]",
-      barClass: "bg-[#087eaf]",
+      colorHex: "#0284c7",
+      badgeTextClass: "text-[#0369a1] dark:text-[#38bdf8]",
+      barClass: "bg-[#0284c7]",
+    };
+  }
+  if (occupancyPct > 0 || (typeof usedTons === "number" && usedTons > 0)) {
+    return {
+      level: "normal",
+      labelTh: "ปกติ",
+      colorHex: "#16a34a",
+      badgeTextClass: "text-[#15803d] dark:text-emerald-400",
+      barClass: "bg-[#16a34a]",
     };
   }
   return {
-    level: "normal",
-    labelTh: "ปกติ",
-    colorHex: "#107e3e",
-    badgeTextClass: "text-[#107e3e] dark:text-emerald-400",
-    barClass: "bg-[#107e3e]",
+    level: "empty",
+    labelTh: "ว่าง",
+    colorHex: "#94a3b8",
+    badgeTextClass: "text-slate-500 dark:text-slate-400",
+    barClass: "bg-slate-400",
   };
 }
 
@@ -247,8 +259,9 @@ function sumCoilZoneCapacity(zones: CoilLayoutZone[], matcher: (code: string) =>
 }
 
 function pct(used: number, max: number): number {
-  if (!max || max <= 0) return 0;
-  return Math.max(0, Math.min(100, Math.round((used / max) * 100)));
+  if (!max || max <= 0 || used <= 0) return 0;
+  const raw = Math.round((used / max) * 100);
+  return Math.max(1, Math.min(100, raw));
 }
 
 export interface AggregateCampusInput {
@@ -606,7 +619,7 @@ export function buildCampusBuildingSnapshots({
     }
 
     const occupancyPct = pct(usedTons, maxCapacityTons);
-    const loadMeta = getLoadStatusMeta(occupancyPct);
+    const loadMeta = getLoadStatusMeta(occupancyPct, usedTons);
 
     return {
       placement,

@@ -115,10 +115,11 @@ const MODULE_META: Record<
 };
 
 const LEGEND_ITEMS = [
-  { label: "<65% ปกติ", hex: "#107e3e" },
-  { label: "65–84% ปานกลาง", hex: "#087eaf" },
-  { label: "85–94% ใกล้เต็ม", hex: "#d97706" },
-  { label: "≥95% หนาแน่นสูง", hex: "#dc2626" },
+  { label: "0% ว่าง", hex: "#94a3b8" },
+  { label: "1–49% ปกติ", hex: "#16a34a" },
+  { label: "50–74% ปานกลาง", hex: "#0284c7" },
+  { label: "75–89% ใกล้เต็ม", hex: "#f59e0b" },
+  { label: "≥90% หนาแน่นสูง", hex: "#dc2626" },
 ];
 
 // Pre-allocated scratch math helpers (zero GC inside render loop)
@@ -302,19 +303,20 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
 
   const hoveredSnapshot = tooltip ? snapshotById.get(tooltip.buildingId) || null : null;
   const selectedSnapshot = selectedId ? snapshotById.get(selectedId) || null : null;
-  const overallStatus = getLoadStatusMeta(aggregation.overallOccupancyPct);
+  const overallStatus = getLoadStatusMeta(
+    aggregation.overallOccupancyPct,
+    aggregation.totalUsedTons
+  );
   const allLoaded = isLoadedFlags.coil && isLoadedFlags.rm && isLoadedFlags.slit;
   const hasUnassigned = aggregation.unassignedCoilCount > 0 || aggregation.unassignedRmCount > 0;
 
-  // Push live inventory status colors into 3D roofs
+  // Push live inventory status colors into 3D roofs (animated smoothly in renderTick)
   useEffect(() => {
     const rigs = rigsRef.current;
     for (const b of aggregation.buildings) {
       const rig = rigs.get(b.placement.id);
       if (!rig) continue;
       rig.statusColor.set(b.statusColorHex);
-      rig.roofMat.color.copy(rig.statusColor).lerp(new THREE.Color("#f8fafc"), 0.22);
-      rig.roofMat.emissive.copy(rig.statusColor);
     }
     requestRenderRef.current?.();
   }, [aggregation]);
@@ -554,7 +556,7 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         scene.add(root);
 
         const accentColor = new THREE.Color(p.accentHex);
-        const statusColor = new THREE.Color("#107e3e");
+        const statusColor = new THREE.Color("#94a3b8");
 
         // Pitched industrial gable roof seated flush on the exact aerial photo footprint
         const baseRoofY = 0.02;
@@ -563,11 +565,11 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         const ridgeH = Math.min(0.74, p.depth * 0.26);
         const roofGeo = createGableRoofGeometry(p.width, p.depth, ridgeH);
         const roofMat = new THREE.MeshStandardMaterial({
-          color: statusColor.clone().lerp(new THREE.Color("#f8fafc"), 0.22),
+          color: statusColor.clone(),
           emissive: statusColor.clone(),
-          emissiveIntensity: 0.18,
-          roughness: 0.38,
-          metalness: 0.24,
+          emissiveIntensity: 0.24,
+          roughness: 0.52,
+          metalness: 0.06,
         });
         const roofMesh = new THREE.Mesh(roofGeo, roofMat);
         roofMesh.castShadow = !isSoftwareGl;
@@ -630,7 +632,7 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         const rig = rigs.get(b.placement.id);
         if (!rig) continue;
         rig.statusColor.set(b.statusColorHex);
-        rig.roofMat.color.copy(rig.statusColor).lerp(new THREE.Color("#f8fafc"), 0.22);
+        rig.roofMat.color.copy(rig.statusColor);
         rig.roofMat.emissive.copy(rig.statusColor);
       }
 
@@ -744,11 +746,26 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         const activeHover = hoveredIdRef.current;
         const activeSelect = selectedIdRef.current;
 
-        // Animate subtle roof lift and hover/selection highlights
+        // Animate subtle roof lift, live color shifts, and hover/selection highlights
+        const colorStep = 1 - Math.exp(-7.0 * dt);
         rigs.forEach((rig) => {
           const isHovered = rig.id === activeHover;
           const isSelected = rig.id === activeSelect;
           rig.targetRoofLift = isSelected ? 0.36 : isHovered ? 0.2 : 0;
+
+          // Smoothly transition roof color when live inventory utilization crosses thresholds
+          const colorDist =
+            Math.abs(rig.roofMat.color.r - rig.statusColor.r) +
+            Math.abs(rig.roofMat.color.g - rig.statusColor.g) +
+            Math.abs(rig.roofMat.color.b - rig.statusColor.b);
+          if (colorDist > 0.008) {
+            rig.roofMat.color.lerp(rig.statusColor, colorStep);
+            rig.roofMat.emissive.lerp(rig.statusColor, colorStep);
+            needsMoreFrames = true;
+          } else {
+            rig.roofMat.color.copy(rig.statusColor);
+            rig.roofMat.emissive.copy(rig.statusColor);
+          }
 
           rig.currentRoofLift = THREE.MathUtils.damp(
             rig.currentRoofLift,
@@ -768,16 +785,16 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
             _scratchColor.copy(_selectedBorderColor);
             rig.edgeMat.color.copy(_scratchColor);
             rig.edgeMat.opacity = 1;
-            rig.roofMat.emissiveIntensity = 0.45;
+            rig.roofMat.emissiveIntensity = 0.48;
           } else if (isHovered) {
             _scratchColor.copy(_hoverBorderColor);
             rig.edgeMat.color.copy(_scratchColor);
             rig.edgeMat.opacity = 0.96;
-            rig.roofMat.emissiveIntensity = 0.34;
+            rig.roofMat.emissiveIntensity = 0.38;
           } else {
             rig.edgeMat.color.set("#ffffff");
-            rig.edgeMat.opacity = 0.72;
-            rig.roofMat.emissiveIntensity = 0.18;
+            rig.edgeMat.opacity = 0.78;
+            rig.roofMat.emissiveIntensity = 0.24;
           }
         });
 
