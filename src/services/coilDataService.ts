@@ -2431,7 +2431,7 @@ export async function clearCoilSapChunksFromCloud(): Promise<void> {
   setCoilCache(COIL_SAP_CHUNKS_COLLECTION, { items: [], chunkCount: 0 });
 }
 
-function isValidScannedCoilLocation(loc: unknown): boolean {
+export function isValidScannedCoilLocation(loc: unknown): boolean {
   const s = String(loc ?? "").trim().toUpperCase();
   if (!s || s === "-" || s === "SAP-STOCK" || s === "2E09" || s === "2E07" || /^2000+/.test(s)) {
     return false;

@@ -55,6 +55,7 @@ import type { AdminWorkforceTab } from "./components/AdminWorkforcePortal";
 import { LoginGateModal } from "./components/LoginGateModal";
 import { AccessDeniedView } from "./components/AccessDeniedView";
 import { RbacActionScope } from "./components/RbacActionScope";
+import { OverviewCampus3DMap } from "./components/OverviewCampus3DMap";
 import {
   getPermittedSubTabsForModule,
   getRbacMenuMeta,
@@ -692,6 +693,9 @@ function DashboardView({
 
   return (
     <>
+      {/* 3D Aerial Campus Inventory Map Hero */}
+      <OverviewCampus3DMap canNavigate={canNavigate} onNavigate={onNavigate} />
+
       {/* 4 KPIs Top Bar */}
       <div className="kpi-grid">
         <KpiCard
