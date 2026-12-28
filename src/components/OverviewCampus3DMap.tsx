@@ -1,13 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import * as THREE from "three";
-import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import {
   Building2,
-  Compass,
   RotateCcw,
   ChevronDown,
   ChevronUp,
+  MoveHorizontal,
+  ZoomIn,
+  ZoomOut,
   X,
   ArrowRight,
   Lock,
@@ -45,8 +46,13 @@ import {
   getLoadStatusMeta,
   uvToWorldXZ,
 } from "../utils/campusBuildingStats";
-
-type CameraPresetId = "iso" | "top" | "low";
+import {
+  FIXED_CAMPUS_CAMERA,
+  clampPanX,
+  clampZoom,
+  computeHorizontalPanMetrics,
+  getFixedCameraVectors,
+} from "../utils/campusMapPan";
 
 interface OverviewCampus3DMapProps {
   canNavigate?: (menuId: string) => boolean;
@@ -57,6 +63,11 @@ interface TooltipState {
   buildingId: CampusBuildingId;
   x: number;
   y: number;
+}
+
+interface PanUiState {
+  canPan: boolean;
+  zoom: number;
 }
 
 interface BuildingMeshRig {
@@ -74,15 +85,6 @@ interface BuildingMeshRig {
   accentColor: THREE.Color;
   statusColor: THREE.Color;
 }
-
-const CAMERA_PRESETS: Record<
-  CameraPresetId,
-  { pos: [number, number, number]; target: [number, number, number] }
-> = {
-  iso: { pos: [0.6, 21.5, 28.0], target: [0.0, 0.2, 1.4] },
-  top: { pos: [0.0, 38.0, 7.2], target: [0.0, 0, 1.2] },
-  low: { pos: [-13.5, 10.5, 24.5], target: [0.8, 0.5, 1.6] },
-};
 
 const MODULE_META: Record<
   CampusModuleKey,
@@ -123,7 +125,6 @@ const LEGEND_ITEMS = [
 ];
 
 // Pre-allocated scratch math helpers (zero GC inside render loop)
-const _scratchVec = new THREE.Vector3();
 const _scratchColor = new THREE.Color();
 const _hoverBorderColor = new THREE.Color("#0ea5e9");
 const _selectedBorderColor = new THREE.Color("#f59e0b");
@@ -194,23 +195,28 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
   const [hoveredId, setHoveredId] = useState<CampusBuildingId | null>(null);
   const [selectedId, setSelectedId] = useState<CampusBuildingId | null>(null);
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
-  const [activePreset, setActivePreset] = useState<CameraPresetId>("iso");
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [webglFailed, setWebglFailed] = useState(false);
   const [contextLost, setContextLost] = useState(false);
   const [mapTextureReady, setMapTextureReady] = useState(false);
+  const [panUiState, setPanUiState] = useState<PanUiState>({
+    canPan: false,
+    zoom: FIXED_CAMPUS_CAMERA.minZoom,
+  });
 
-  // Refs for Three.js imperative engine & direct DOM label projection
+  // Refs for Three.js imperative engine
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const labelRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const rigsRef = useRef<Map<CampusBuildingId, BuildingMeshRig>>(new Map());
   const hoveredIdRef = useRef<CampusBuildingId | null>(null);
   const selectedIdRef = useRef<CampusBuildingId | null>(null);
   const requestRenderRef = useRef<(() => void) | null>(null);
-  const transitionToRef = useRef<
-    ((pos: [number, number, number], target: [number, number, number]) => void) | null
-  >(null);
+  const panControlsRef = useRef<{
+    panToWorldX: (worldX: number) => void;
+    nudge: (direction: -1 | 1) => void;
+    adjustZoom: (delta: number) => void;
+    reset: () => void;
+  } | null>(null);
 
   // Keep refs in sync
   useEffect(() => {
@@ -321,29 +327,29 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
     requestRenderRef.current?.();
   }, [aggregation]);
 
-  // Helper to smoothly focus a specific building or preset
+  // Smoothly slide horizontally to center a selected building (angle stays fixed)
   const focusBuilding = useCallback((id: CampusBuildingId) => {
     const placement = CAMPUS_BUILDING_PLACEMENTS.find((p) => p.id === id);
     if (!placement) return;
     setSelectedId(id);
     setTooltip(null);
-    const { x, z } = uvToWorldXZ(placement.u, placement.v);
-    transitionToRef.current?.([x + 3.8, 10.5, z + 11.8], [x, 1.0, z]);
+    const { x } = uvToWorldXZ(placement.u, placement.v);
+    panControlsRef.current?.panToWorldX(x);
   }, []);
 
-  const applyPreset = useCallback((preset: CameraPresetId) => {
-    setActivePreset(preset);
-    const p = CAMERA_PRESETS[preset];
-    transitionToRef.current?.(p.pos, p.target);
+  const nudgePan = useCallback((direction: -1 | 1) => {
+    panControlsRef.current?.nudge(direction);
+  }, []);
+
+  const adjustZoom = useCallback((delta: number) => {
+    panControlsRef.current?.adjustZoom(delta);
   }, []);
 
   const resetView = useCallback(() => {
     setSelectedId(null);
     setHoveredId(null);
     setTooltip(null);
-    setActivePreset("iso");
-    const p = CAMERA_PRESETS.iso;
-    transitionToRef.current?.(p.pos, p.target);
+    panControlsRef.current?.reset();
   }, []);
 
   // Close modal with Escape key
@@ -377,7 +383,10 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
       const rendererStr = debugExt
         ? String(probeGl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL) || "")
         : "";
-      const isSoftwareGl = /SwiftShader|llvmpipe|Software|Mesa/i.test(rendererStr);
+      probeGl.getExtension("WEBGL_lose_context")?.loseContext();
+      const isSoftwareGl = /SwiftShader|llvmpipe|softpipe|Software|Basic Render|Mesa/i.test(
+        rendererStr
+      );
 
       renderer = new THREE.WebGLRenderer({
         antialias: !isSoftwareGl,
@@ -399,7 +408,8 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
       renderer.domElement.style.width = "100%";
       renderer.domElement.style.height = "100%";
       renderer.domElement.style.display = "block";
-      renderer.domElement.style.touchAction = "none";
+      // Allow vertical touch page scroll while supporting horizontal left-right map panning
+      renderer.domElement.style.touchAction = "pan-y";
       container.innerHTML = "";
       container.appendChild(renderer.domElement);
 
@@ -636,77 +646,54 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         rig.roofMat.emissive.copy(rig.statusColor);
       }
 
-      // Camera & OrbitControls
-      const camera = new THREE.PerspectiveCamera(36, initW / initH, 0.5, 220);
-      camera.position.set(...CAMERA_PRESETS.iso.pos);
+      // Fixed-angle 3D Camera (NO 360° orbit rotation; strictly horizontal left-right pan + bounded zoom)
+      const camera = new THREE.PerspectiveCamera(
+        FIXED_CAMPUS_CAMERA.fovDeg,
+        initW / initH,
+        0.5,
+        220
+      );
 
-      const controls = new OrbitControls(camera, renderer.domElement);
-      controls.target.set(...CAMERA_PRESETS.iso.target);
-      controls.enableDamping = !isSoftwareGl;
-      controls.dampingFactor = 0.075;
-      controls.minDistance = 8.5;
-      controls.maxDistance = 54;
-      controls.maxPolarAngle = Math.PI * 0.445;
-      controls.minPolarAngle = 0.14;
-      controls.enablePan = true;
-      controls.panSpeed = 0.85;
-      controls.update();
+      let viewportW = initW;
+      let viewportH = initH;
+      let currentZoom: number = FIXED_CAMPUS_CAMERA.minZoom;
+      let targetZoom: number = FIXED_CAMPUS_CAMERA.minZoom;
+      let currentPanX = 0;
+      let targetPanX = 0;
+      let panMetrics = computeHorizontalPanMetrics(viewportW, viewportH, currentZoom);
 
-      // Scripted camera transition state (canceled immediately on user grab)
-      const camGoalPos = new THREE.Vector3();
-      const camGoalTarget = new THREE.Vector3();
-      let isTransitioning = false;
-
-      controls.addEventListener("start", () => {
-        isTransitioning = false;
-      });
-      controls.addEventListener("change", () => {
-        requestRender();
-      });
-
-      const transitionTo = (pos: [number, number, number], target: [number, number, number]) => {
-        camGoalPos.set(pos[0], pos[1], pos[2]);
-        camGoalTarget.set(target[0], target[1], target[2]);
-        isTransitioning = true;
-        requestRender();
+      const applyCameraTransform = () => {
+        const vecs = getFixedCameraVectors(currentPanX, currentZoom);
+        camera.position.set(vecs.position[0], vecs.position[1], vecs.position[2]);
+        camera.lookAt(vecs.target[0], vecs.target[1], vecs.target[2]);
       };
-      transitionToRef.current = transitionTo;
+      applyCameraTransform();
+
+      let lastSyncedUi: PanUiState = {
+        canPan: false,
+        zoom: FIXED_CAMPUS_CAMERA.minZoom,
+      };
+      const syncPanUiState = (force = false) => {
+        const next: PanUiState = {
+          canPan: panMetrics.canPan,
+          zoom: Math.round(targetZoom * 100) / 100,
+        };
+        if (
+          force ||
+          next.canPan !== lastSyncedUi.canPan ||
+          next.zoom !== lastSyncedUi.zoom
+        ) {
+          lastSyncedUi = next;
+          setPanUiState(next);
+        }
+      };
+      syncPanUiState(true);
 
       // Raycaster (Layer 1 only — invisible proxy boxes)
       const raycaster = new THREE.Raycaster();
       raycaster.layers.set(1);
       const pointerNdc = new THREE.Vector2();
-      let pointerDownX = 0;
-      let pointerDownY = 0;
       let lastRayTime = 0;
-
-      const projectLabels = () => {
-        const w = container.clientWidth;
-        const h = container.clientHeight;
-        if (w <= 0 || h <= 0) return;
-
-        rigs.forEach((rig) => {
-          const el = labelRefs.current[rig.id];
-          if (!el) return;
-          _scratchVec.set(
-            rig.worldX,
-            rig.labelAnchorY + rig.currentRoofLift,
-            rig.worldZ
-          );
-          _scratchVec.project(camera);
-          const visible = _scratchVec.z >= -1 && _scratchVec.z <= 1;
-          if (!visible) {
-            el.style.opacity = "0";
-            el.style.pointerEvents = "none";
-            return;
-          }
-          const px = (_scratchVec.x * 0.5 + 0.5) * w;
-          const py = (-_scratchVec.y * 0.5 + 0.5) * h;
-          el.style.opacity = "1";
-          el.style.pointerEvents = "auto";
-          el.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) translate(-50%, -100%)`;
-        });
-      };
 
       // Coalesced on-demand render scheduler with WebGL fenceSync pacing on software GL
       let rafId = 0;
@@ -722,26 +709,34 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         lastTime = now;
         let needsMoreFrames = false;
 
-        // Smooth camera preset / focus transition
-        if (isTransitioning) {
-          const lambda = 7.5;
-          camera.position.x = THREE.MathUtils.damp(camera.position.x, camGoalPos.x, lambda, dt);
-          camera.position.y = THREE.MathUtils.damp(camera.position.y, camGoalPos.y, lambda, dt);
-          camera.position.z = THREE.MathUtils.damp(camera.position.z, camGoalPos.z, lambda, dt);
-          controls.target.x = THREE.MathUtils.damp(controls.target.x, camGoalTarget.x, lambda, dt);
-          controls.target.y = THREE.MathUtils.damp(controls.target.y, camGoalTarget.y, lambda, dt);
-          controls.target.z = THREE.MathUtils.damp(controls.target.z, camGoalTarget.z, lambda, dt);
-
-          const distPos = camera.position.distanceTo(camGoalPos);
-          const distTgt = controls.target.distanceTo(camGoalTarget);
-          if (distPos < 0.04 && distTgt < 0.04) {
-            camera.position.copy(camGoalPos);
-            controls.target.copy(camGoalTarget);
-            isTransitioning = false;
-          } else {
+        // Smooth horizontal pan & zoom damping (instant settle on software GL)
+        if (isSoftwareGl) {
+          currentZoom = targetZoom;
+          panMetrics = computeHorizontalPanMetrics(viewportW, viewportH, currentZoom);
+          targetPanX = clampPanX(targetPanX, panMetrics.maxPanX);
+          currentPanX = targetPanX;
+        } else {
+          const zoomLambda = 9.0;
+          const panLambda = 11.0;
+          if (Math.abs(currentZoom - targetZoom) > 0.002) {
+            currentZoom = THREE.MathUtils.damp(currentZoom, targetZoom, zoomLambda, dt);
             needsMoreFrames = true;
+          } else {
+            currentZoom = targetZoom;
           }
+          panMetrics = computeHorizontalPanMetrics(viewportW, viewportH, currentZoom);
+          targetPanX = clampPanX(targetPanX, panMetrics.maxPanX);
+          if (Math.abs(currentPanX - targetPanX) > 0.015) {
+            currentPanX = THREE.MathUtils.damp(currentPanX, targetPanX, panLambda, dt);
+            needsMoreFrames = true;
+          } else {
+            currentPanX = targetPanX;
+          }
+          currentPanX = clampPanX(currentPanX, panMetrics.maxPanX);
         }
+
+        applyCameraTransform();
+        syncPanUiState();
 
         const activeHover = hoveredIdRef.current;
         const activeSelect = selectedIdRef.current;
@@ -798,9 +793,7 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
           }
         });
 
-        controls.update();
         renderer.render(scene, camera);
-        projectLabels();
 
         if (isSoftwareGl && gl2 && typeof gl2.fenceSync === "function") {
           const sync = gl2.fenceSync(gl2.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -837,7 +830,36 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
       };
       requestRenderRef.current = requestRender;
 
-      // Pointer raycasting for hover tooltip & click-to-select
+      // Expose horizontal pan & zoom actions to React UI controls
+      panControlsRef.current = {
+        panToWorldX: (worldX: number) => {
+          const metrics = computeHorizontalPanMetrics(viewportW, viewportH, targetZoom);
+          targetPanX = clampPanX(worldX, metrics.maxPanX);
+          requestRender();
+        },
+        nudge: (direction: -1 | 1) => {
+          const metrics = computeHorizontalPanMetrics(viewportW, viewportH, targetZoom);
+          if (!metrics.canPan) return;
+          const step = Math.max(4.5, metrics.visibleHalfWidth * 0.65);
+          targetPanX = clampPanX(targetPanX + direction * step, metrics.maxPanX);
+          requestRender();
+        },
+        adjustZoom: (delta: number) => {
+          targetZoom = clampZoom(targetZoom + delta);
+          const metrics = computeHorizontalPanMetrics(viewportW, viewportH, targetZoom);
+          targetPanX = clampPanX(targetPanX, metrics.maxPanX);
+          syncPanUiState(true);
+          requestRender();
+        },
+        reset: () => {
+          targetZoom = FIXED_CAMPUS_CAMERA.minZoom;
+          targetPanX = 0;
+          syncPanUiState(true);
+          requestRender();
+        },
+      };
+
+      // Pointer raycasting + horizontal-only left/right drag panning (zero 360° rotation)
       const getHitBuildingId = (clientX: number, clientY: number): CampusBuildingId | null => {
         const rect = renderer.domElement.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return null;
@@ -849,18 +871,80 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         return (hits[0].object.userData?.buildingId as CampusBuildingId) || null;
       };
 
+      let activePointerId: number | null = null;
+      let pointerDownX = 0;
+      let pointerDownY = 0;
+      let dragStartPanX = 0;
+      let isHorizontalPanning = false;
+      let didPanDrag = false;
+
       const onPointerDown = (e: PointerEvent) => {
+        if (e.button !== 0 && e.pointerType === "mouse") return;
+        activePointerId = e.pointerId;
         pointerDownX = e.clientX;
         pointerDownY = e.clientY;
+        dragStartPanX = targetPanX;
+        isHorizontalPanning = false;
+        didPanDrag = false;
       };
 
       const onPointerMove = (e: PointerEvent) => {
+        // Horizontal drag panning when map extends beyond viewport width
+        if (activePointerId === e.pointerId) {
+          const dx = e.clientX - pointerDownX;
+          const dy = e.clientY - pointerDownY;
+
+          if (!isHorizontalPanning && panMetrics.canPan) {
+            if (e.pointerType === "touch") {
+              if (Math.hypot(dx, dy) > 6) {
+                if (Math.abs(dx) >= Math.abs(dy)) {
+                  isHorizontalPanning = true;
+                  didPanDrag = true;
+                } else {
+                  // Vertical swipe: release so page scrolls naturally
+                  activePointerId = null;
+                  return;
+                }
+              }
+            } else if (Math.abs(dx) > 3) {
+              isHorizontalPanning = true;
+              didPanDrag = true;
+              try {
+                renderer.domElement.setPointerCapture(e.pointerId);
+              } catch {
+                // Ignore if pointer capture unavailable
+              }
+            }
+          }
+
+          if (isHorizontalPanning && panMetrics.canPan) {
+            const nextX = clampPanX(
+              dragStartPanX - dx * panMetrics.worldPerPixel,
+              panMetrics.maxPanX
+            );
+            targetPanX = nextX;
+            currentPanX = nextX;
+            renderer.domElement.style.cursor = "grabbing";
+            if (hoveredIdRef.current !== null) {
+              setHoveredId(null);
+              setTooltip(null);
+            }
+            requestRender();
+            return;
+          }
+        }
+
+        // Hover raycasting (throttled)
         const now = performance.now();
         if (now - lastRayTime < 28) return;
         lastRayTime = now;
 
         const hitId = getHitBuildingId(e.clientX, e.clientY);
-        renderer.domElement.style.cursor = hitId ? "pointer" : "grab";
+        renderer.domElement.style.cursor = hitId
+          ? "pointer"
+          : panMetrics.canPan
+          ? "grab"
+          : "default";
         if (hitId) {
           const rect = wrapperRef.current?.getBoundingClientRect();
           if (rect) {
@@ -878,24 +962,62 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
       };
 
       const onPointerLeave = () => {
-        renderer.domElement.style.cursor = "grab";
+        if (!isHorizontalPanning) {
+          renderer.domElement.style.cursor = panMetrics.canPan ? "grab" : "default";
+        }
         setHoveredId(null);
         setTooltip(null);
       };
 
-      const onPointerUp = (e: PointerEvent) => {
+      const finishPointer = (e: PointerEvent, allowClick: boolean) => {
+        if (activePointerId !== e.pointerId) return;
+        const wasDragging = didPanDrag;
         const moved = Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY);
-        if (moved > 6) return;
-        const hitId = getHitBuildingId(e.clientX, e.clientY);
-        if (hitId) {
-          focusBuilding(hitId);
+        activePointerId = null;
+        isHorizontalPanning = false;
+        didPanDrag = false;
+        try {
+          if (renderer.domElement.hasPointerCapture(e.pointerId)) {
+            renderer.domElement.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // Ignore release errors
         }
+        renderer.domElement.style.cursor = panMetrics.canPan ? "grab" : "default";
+        syncPanUiState();
+
+        if (allowClick && !wasDragging && moved <= 6) {
+          const hitId = getHitBuildingId(e.clientX, e.clientY);
+          if (hitId) {
+            focusBuilding(hitId);
+          }
+        }
+      };
+
+      const onPointerUp = (e: PointerEvent) => finishPointer(e, true);
+      const onPointerCancel = (e: PointerEvent) => finishPointer(e, false);
+
+      // Horizontal trackpad / Shift+Wheel panning (leaves normal vertical page scrolling untouched)
+      const onWheel = (e: WheelEvent) => {
+        if (!panMetrics.canPan) return;
+        const isHorizontalIntent =
+          Math.abs(e.deltaX) > Math.abs(e.deltaY) || (e.shiftKey && Math.abs(e.deltaY) > 0);
+        if (!isHorizontalIntent) return;
+        e.preventDefault();
+        const deltaPx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        targetPanX = clampPanX(
+          targetPanX + deltaPx * panMetrics.worldPerPixel * 0.9,
+          panMetrics.maxPanX
+        );
+        requestRender();
       };
 
       renderer.domElement.addEventListener("pointerdown", onPointerDown);
       renderer.domElement.addEventListener("pointermove", onPointerMove);
       renderer.domElement.addEventListener("pointerleave", onPointerLeave);
       renderer.domElement.addEventListener("pointerup", onPointerUp);
+      renderer.domElement.addEventListener("pointercancel", onPointerCancel);
+      renderer.domElement.addEventListener("wheel", onWheel, { passive: false });
 
       // Context loss & restore handling
       const onContextLost = (e: Event) => {
@@ -931,9 +1053,15 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         for (const entry of entries) {
           const w = Math.max(Math.floor(entry.contentRect.width), 300);
           const h = Math.max(Math.floor(entry.contentRect.height), 220);
+          viewportW = w;
+          viewportH = h;
           camera.aspect = w / h;
           camera.updateProjectionMatrix();
           renderer.setSize(w, h, false);
+          panMetrics = computeHorizontalPanMetrics(viewportW, viewportH, currentZoom);
+          targetPanX = clampPanX(targetPanX, panMetrics.maxPanX);
+          currentPanX = clampPanX(currentPanX, panMetrics.maxPanX);
+          syncPanUiState(true);
           requestRender();
         }
       });
@@ -951,9 +1079,10 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         renderer.domElement.removeEventListener("pointermove", onPointerMove);
         renderer.domElement.removeEventListener("pointerleave", onPointerLeave);
         renderer.domElement.removeEventListener("pointerup", onPointerUp);
+        renderer.domElement.removeEventListener("pointercancel", onPointerCancel);
+        renderer.domElement.removeEventListener("wheel", onWheel);
         renderer.domElement.removeEventListener("webglcontextlost", onContextLost);
         renderer.domElement.removeEventListener("webglcontextrestored", onContextRestored);
-        controls.dispose();
         if (mapTex) mapTex.dispose();
         for (const item of disposables) {
           item.dispose();
@@ -961,7 +1090,7 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         renderer.dispose();
         rigsRef.current.clear();
         requestRenderRef.current = null;
-        transitionToRef.current = null;
+        panControlsRef.current = null;
       };
     } catch {
       setWebglFailed(true);
@@ -1000,8 +1129,14 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
                 ผังอาคารคลังสินค้า 3D
               </h2>
               <span className="!text-[11px] text-slate-500 dark:text-slate-400">
-                6 อาคารหลัก · ชี้ดูสรุป คลิกดูรายละเอียด
+                6 อาคารหลัก · ตรึงมุมมองคงที่ · คลิกดูรายละเอียด
               </span>
+              {!showFallback2D && panUiState.canPan && (
+                <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800/70 text-[#0369a1] dark:text-sky-300 !text-[10.5px] font-medium leading-none">
+                  <MoveHorizontal size={11} />
+                  เลื่อนดูซ้าย-ขวาได้
+                </span>
+              )}
             </div>
             <div className="!text-[11px] text-slate-500 dark:text-slate-400 truncate">
               สีหลังคาอาคารอ้างอิงจากเปอร์เซ็นต์ความจุและน้ำหนักคงคลังจริง (ตัน)
@@ -1041,69 +1176,25 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         </div>
       </div>
 
-      {/* Main Hero Interactive 3D Viewport */}
+      {/* Main Hero Interactive 3D Viewport (Fixed Angle + Horizontal Pan Only) */}
       <div
         ref={wrapperRef}
-        className="relative w-full h-[360px] sm:h-[420px] lg:h-[480px] select-none bg-[#e5ecf3] dark:bg-[#0f172a]"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            nudgePan(-1);
+          } else if (e.key === "ArrowRight") {
+            e.preventDefault();
+            nudgePan(1);
+          }
+        }}
+        className="relative w-full h-[360px] sm:h-[420px] lg:h-[480px] select-none bg-[#e5ecf3] dark:bg-[#0f172a] focus:outline-none"
       >
         {!showFallback2D ? (
           <>
             {/* Isolated WebGL Canvas Mount — zero backdrop-filter inside */}
             <div ref={mountRef} className="absolute inset-0 w-full h-full" />
-
-            {/* Projected DOM Building Labels (positioned via direct transform in RAF) */}
-            <div className="absolute inset-0 pointer-events-none overflow-hidden">
-              {aggregation.buildings.map((b) => {
-                const isSelected = selectedId === b.placement.id;
-                const isHovered = hoveredId === b.placement.id;
-                return (
-                  <button
-                    key={b.placement.id}
-                    ref={(el) => {
-                      labelRefs.current[b.placement.id] = el;
-                    }}
-                    type="button"
-                    onClick={() => focusBuilding(b.placement.id)}
-                    onMouseEnter={() => setHoveredId(b.placement.id)}
-                    onMouseLeave={() => setHoveredId((prev) => (prev === b.placement.id ? null : prev))}
-                    style={{
-                      opacity: 0,
-                      borderColor: isSelected
-                        ? "#f59e0b"
-                        : isHovered
-                        ? "#0ea5e9"
-                        : b.statusColorHex,
-                    }}
-                    className={`absolute left-0 top-0 pointer-events-auto cursor-pointer rounded-md border px-2 py-1 text-left shadow-md transition-colors duration-150 ${
-                      isSelected
-                        ? "bg-slate-900 text-white"
-                        : "bg-white/95 text-slate-900 hover:bg-slate-900 hover:text-white dark:bg-slate-900/95 dark:text-slate-100"
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5 whitespace-nowrap">
-                      <span
-                        className="inline-block w-2 h-2 rounded-xs shrink-0"
-                        style={{ backgroundColor: b.statusColorHex }}
-                      />
-                      <span className="!text-[11px] font-bold !leading-none">
-                        {b.placement.nameTh}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between gap-2 whitespace-nowrap tabular-nums">
-                      <span className="!text-[10.5px] font-semibold opacity-90 !leading-none">
-                        {formatTons(b.usedTons, 0)} ตัน
-                      </span>
-                      <span
-                        className="!text-[10.5px] font-bold !leading-none"
-                        style={{ color: isSelected ? "#fbbf24" : b.statusColorHex }}
-                      >
-                        {b.occupancyPct}%
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
 
             {!mapTextureReady && (
               <div className="absolute top-3 left-3 px-2.5 py-1 rounded bg-white/92 dark:bg-slate-900/92 border border-slate-200 dark:border-slate-700 !text-[11px] text-slate-600 dark:text-slate-300 shadow-sm pointer-events-none">
@@ -1112,56 +1203,55 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
             )}
           </>
         ) : (
-          /* Graceful 2D Interactive Fallback if WebGL unavailable or lost */
-          <div className="relative w-full h-full overflow-hidden bg-slate-900">
-            <img
-              src={CAMPUS_MAP_IMAGE_URL}
-              alt="ผังอาคารคลังสินค้า"
-              className="w-full h-full object-cover opacity-90"
-            />
-            {aggregation.buildings.map((b) => (
-              <button
-                key={b.placement.id}
-                type="button"
-                onClick={() => setSelectedId(b.placement.id)}
-                onMouseEnter={(e) => {
-                  const rect = wrapperRef.current?.getBoundingClientRect();
-                  if (rect) {
-                    setHoveredId(b.placement.id);
-                    setTooltip({
-                      buildingId: b.placement.id,
-                      x: e.clientX - rect.left,
-                      y: e.clientY - rect.top,
-                    });
-                  }
-                }}
-                onMouseLeave={() => {
-                  setHoveredId(null);
-                  setTooltip(null);
-                }}
-                style={{
-                  left: `${b.placement.u * 100}%`,
-                  top: `${b.placement.v * 100}%`,
-                  borderColor: b.statusColorHex,
-                }}
-                className="absolute -translate-x-1/2 -translate-y-1/2 rounded-md border-2 bg-white/95 dark:bg-slate-900/95 px-2.5 py-1.5 shadow-lg cursor-pointer hover:scale-105 transition-transform"
-              >
-                <div className="flex items-center gap-1.5 whitespace-nowrap">
-                  <span
-                    className="w-2.5 h-2.5 rounded-xs shrink-0"
-                    style={{ backgroundColor: b.statusColorHex }}
+          /* Graceful 2D Interactive Fallback with horizontal scroll — unobstructed hotspots only (hover/click for details) */
+          <div className="relative w-full h-full overflow-x-auto overflow-y-hidden bg-slate-900">
+            <div className="relative h-full min-w-[760px] w-full">
+              <img
+                src={CAMPUS_MAP_IMAGE_URL}
+                alt="ผังอาคารคลังสินค้า"
+                className="w-full h-full object-cover opacity-90"
+              />
+              {aggregation.buildings.map((b) => {
+                const isActive = hoveredId === b.placement.id || selectedId === b.placement.id;
+                return (
+                  <button
+                    key={b.placement.id}
+                    type="button"
+                    aria-label={b.placement.nameTh}
+                    onClick={() => setSelectedId(b.placement.id)}
+                    onMouseEnter={(e) => {
+                      const rect = wrapperRef.current?.getBoundingClientRect();
+                      if (rect) {
+                        setHoveredId(b.placement.id);
+                        setTooltip({
+                          buildingId: b.placement.id,
+                          x: e.clientX - rect.left,
+                          y: e.clientY - rect.top,
+                        });
+                      }
+                    }}
+                    onMouseLeave={() => {
+                      setHoveredId(null);
+                      setTooltip(null);
+                    }}
+                    style={{
+                      left: `${b.placement.u * 100}%`,
+                      top: `${b.placement.v * 100}%`,
+                      width: `${Math.max(4, (b.placement.width / CAMPUS_MAP_WORLD_WIDTH) * 100)}%`,
+                      height: `${Math.max(5, (b.placement.depth / CAMPUS_MAP_WORLD_DEPTH) * 100)}%`,
+                      borderColor: isActive ? "#0ea5e9" : b.statusColorHex,
+                      backgroundColor: isActive
+                        ? `${b.statusColorHex}55`
+                        : `${b.statusColorHex}28`,
+                      transform: `translate(-50%, -50%) rotate(${-b.placement.rotY}rad)`,
+                    }}
+                    className="absolute rounded-sm border-2 cursor-pointer transition-colors"
                   />
-                  <span className="!text-[11px] font-bold text-slate-900 dark:text-slate-100 !leading-none">
-                    {b.placement.nameTh}
-                  </span>
-                </div>
-                <div className="mt-1 !text-[10.5px] font-semibold tabular-nums text-slate-600 dark:text-slate-300 !leading-none">
-                  {formatTons(b.usedTons, 0)} / {formatTons(b.maxCapacityTons, 0)} ตัน ({b.occupancyPct}%)
-                </div>
-              </button>
-            ))}
-            <div className="absolute top-3 left-3 px-2.5 py-1 rounded bg-amber-50 border border-amber-200 text-amber-900 !text-[11px] font-medium">
-              โหมดแผนที่ 2D (อุปกรณ์ไม่รองรับ WebGL)
+                );
+              })}
+            </div>
+            <div className="sticky left-3 bottom-3 inline-block px-2.5 py-1 rounded bg-amber-50 border border-amber-200 text-amber-900 !text-[11px] font-medium">
+              โหมดแผนที่ 2D (เลื่อนซ้าย-ขวาได้)
             </div>
           </div>
         )}
@@ -1246,34 +1336,39 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
           <div className="pointer-events-auto rounded-lg border border-slate-300/90 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 shadow-md overflow-hidden max-w-full">
             {!dockCollapsed ? (
               <div className="px-2.5 py-2 flex flex-wrap items-center gap-x-3 gap-y-2">
-                {/* Camera Presets */}
+                {/* Fixed-Angle Zoom & Center Controls (Drag left-right to pan; no 360° rotation) */}
                 {!showFallback2D && (
                   <div className="flex items-center gap-1">
-                    <Compass size={13} className="text-slate-500 dark:text-slate-400 mr-0.5 shrink-0" />
-                    {(
-                      [
-                        { id: "iso", label: "มุมรวม" },
-                        { id: "top", label: "มุมบน" },
-                        { id: "low", label: "มุมเฉียง" },
-                      ] as const
-                    ).map((preset) => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        onClick={() => applyPreset(preset.id)}
-                        className={`px-2 py-1 rounded border !text-[11px] !leading-none font-medium cursor-pointer transition-colors ${
-                          activePreset === preset.id
-                            ? "bg-[#087eaf] border-[#087eaf] text-white"
-                            : "bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
-                        }`}
-                      >
-                        {preset.label}
-                      </button>
-                    ))}
+                    <button
+                      type="button"
+                      disabled={panUiState.zoom <= FIXED_CAMPUS_CAMERA.minZoom}
+                      onClick={() => adjustZoom(-FIXED_CAMPUS_CAMERA.zoomStep)}
+                      title="ซูมออก"
+                      className={`px-1.5 py-1 rounded border flex items-center transition-colors ${
+                        panUiState.zoom > FIXED_CAMPUS_CAMERA.minZoom
+                          ? "bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+                          : "bg-slate-100 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/60 text-slate-400 dark:text-slate-500 cursor-not-allowed"
+                      }`}
+                    >
+                      <ZoomOut size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={panUiState.zoom >= FIXED_CAMPUS_CAMERA.maxZoom}
+                      onClick={() => adjustZoom(FIXED_CAMPUS_CAMERA.zoomStep)}
+                      title="ซูมเข้า (เพื่อดูใกล้และเลื่อนซ้าย-ขวา)"
+                      className={`px-1.5 py-1 rounded border flex items-center transition-colors ${
+                        panUiState.zoom < FIXED_CAMPUS_CAMERA.maxZoom
+                          ? "bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+                          : "bg-slate-100 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/60 text-slate-400 dark:text-slate-500 cursor-not-allowed"
+                      }`}
+                    >
+                      <ZoomIn size={12} />
+                    </button>
                     <button
                       type="button"
                       onClick={resetView}
-                      title="รีเซ็ตมุมกล้อง"
+                      title="รีเซ็ตกลับตำแหน่งกึ่งกลาง"
                       className="px-1.5 py-1 rounded border bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer flex items-center"
                     >
                       <RotateCcw size={12} />

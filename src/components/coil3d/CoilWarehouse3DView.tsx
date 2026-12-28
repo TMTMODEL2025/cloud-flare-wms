@@ -122,6 +122,7 @@ export const CoilWarehouse3DView: React.FC<CoilWarehouse3DViewProps> = ({
   const [pendingFocusBatch, setPendingFocusBatch] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [isSearchDropdownOpen, setIsSearchDropdownOpen] = useState<boolean>(false);
   const [searchFeedback, setSearchFeedback] = useState<{
     type: "found" | "not_found";
     message: string;
@@ -276,7 +277,7 @@ export const CoilWarehouse3DView: React.FC<CoilWarehouse3DViewProps> = ({
     engineRef.current?.setCraneDemo(craneDemoEnabled);
   }, [craneDemoEnabled]);
 
-  // When a cross-building Batch Search switched building groups, focus once new layout arrives
+  // When a cross-building Batch Search switched building groups, focus once new layout arrives (without opening detail popup)
   useEffect(() => {
     if (!pendingFocusBatch) return;
     const match = layout.occupiedSlots.find(
@@ -286,7 +287,7 @@ export const CoilWarehouse3DView: React.FC<CoilWarehouse3DViewProps> = ({
           String(s.coil.coilNo || "").toUpperCase() === pendingFocusBatch)
     );
     if (match) {
-      setSelectedSlotKey(match.slotKey);
+      setSelectedSlotKey(null);
       setFocusedSlotKey(match.slotKey);
       engineRef.current?.focusOnSlot(match);
       setPendingFocusBatch(null);
@@ -328,6 +329,10 @@ export const CoilWarehouse3DView: React.FC<CoilWarehouse3DViewProps> = ({
     const parsed = parseCoilLocationTo3D(coil.location);
     const batchUpper = String(coil.batch || "").toUpperCase();
 
+    // Hide dropdown & close any open detail inspector so the 3D Layout stays unobstructed
+    setIsSearchDropdownOpen(false);
+    setSelectedSlotKey(null);
+
     // Clear restrictive filters so the found coil is never dimmed
     setDoorFilter("ALL");
     setRowFilter("ALL");
@@ -350,20 +355,20 @@ export const CoilWarehouse3DView: React.FC<CoilWarehouse3DViewProps> = ({
       (s) => s.coil && String(s.coil.batch || "").toUpperCase() === batchUpper
     );
     if (slot) {
-      setSelectedSlotKey(slot.slotKey);
       setFocusedSlotKey(slot.slotKey);
       engineRef.current?.focusOnSlot(slot);
       setSearchFeedback({
         type: "found",
         message: isThai
-          ? `โฟกัส Batch ${coil.batch} · ประตู ${slot.door} แถว ${slot.row} ชั้น L${slot.level} ช่อง S${slot.slotIndex}`
-          : `Focused ${coil.batch} at Door ${slot.door} Row ${slot.row} L${slot.level}`,
+          ? `โฟกัส Batch ${coil.batch} · ประตู ${slot.door} แถว ${slot.row}${parsed.zone ? ` โซน ${parsed.zone}` : ` ชั้น L${slot.level} ช่อง S${slot.slotIndex}`}`
+          : `Focused ${coil.batch} at Door ${slot.door} Row ${slot.row}${parsed.zone ? ` Zone ${parsed.zone}` : ` L${slot.level}`}`,
       });
     }
   };
 
   const handleBatchSearchSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    setIsSearchDropdownOpen(false);
     const q = searchQuery.trim().toUpperCase();
     if (!q) {
       setSearchFeedback(null);
@@ -475,8 +480,10 @@ export const CoilWarehouse3DView: React.FC<CoilWarehouse3DViewProps> = ({
               <input
                 type="text"
                 value={searchQuery}
+                onFocus={() => setIsSearchDropdownOpen(true)}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
+                  setIsSearchDropdownOpen(true);
                   if (!e.target.value.trim()) setSearchFeedback(null);
                 }}
                 placeholder={
@@ -491,7 +498,9 @@ export const CoilWarehouse3DView: React.FC<CoilWarehouse3DViewProps> = ({
                   type="button"
                   onClick={() => {
                     setSearchQuery("");
+                    setIsSearchDropdownOpen(false);
                     setSearchFeedback(null);
+                    setFocusedSlotKey(null);
                   }}
                   className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
                   aria-label="Clear search"
@@ -510,7 +519,7 @@ export const CoilWarehouse3DView: React.FC<CoilWarehouse3DViewProps> = ({
           </form>
 
           {/* Instant Search Suggestions Dropdown */}
-          {searchSuggestions.length > 0 && (
+          {isSearchDropdownOpen && searchSuggestions.length > 0 && (
             <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-[#0d1629] border border-[#2a426d] rounded-[6px] shadow-xl overflow-hidden">
               {searchSuggestions.map((coil) => {
                 const parsed = parseCoilLocationTo3D(coil.location);
@@ -520,6 +529,7 @@ export const CoilWarehouse3DView: React.FC<CoilWarehouse3DViewProps> = ({
                     type="button"
                     onClick={() => {
                       setSearchQuery(coil.batch);
+                      setIsSearchDropdownOpen(false);
                       focusCoilRecord(coil);
                     }}
                     className="w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-[#192949] text-[11.5px] border-b border-[#1b2d4d] last:border-b-0 cursor-pointer"
@@ -534,7 +544,7 @@ export const CoilWarehouse3DView: React.FC<CoilWarehouse3DViewProps> = ({
                       </div>
                     </div>
                     <span className="px-1.5 py-0.5 rounded-[3px] bg-blue-500/20 text-sky-300 font-bold text-[10px] shrink-0">
-                      {parsed.door}/{parsed.row}
+                      {parsed.door}/{parsed.row}{parsed.zone ? `/${parsed.zone}` : ""}
                     </span>
                   </button>
                 );

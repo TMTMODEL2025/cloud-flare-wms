@@ -30,6 +30,36 @@ export const MAX_STACK_LEVEL = 4;
 export type StackLevel = 1 | 2 | 3 | 4;
 export const STACK_LEVELS: StackLevel[] = [1, 2, 3, 4];
 
+export const COIL_ROW_ZONES = ["A", "B", "C"] as const;
+export type CoilRowZone = (typeof COIL_ROW_ZONES)[number];
+
+export function normalizeCoilRowZone(raw?: string | null): CoilRowZone | null {
+  const cleaned = String(raw || "")
+    .trim()
+    .toUpperCase()
+    .replace(/^ZONE[\s\-_]*/, "");
+  if (cleaned === "A" || cleaned === "B" || cleaned === "C") {
+    return cleaned;
+  }
+  return null;
+}
+
+export function buildCoilZoneLocation(
+  door?: string | null,
+  row?: string | number | null,
+  zone?: string | null
+): string {
+  const cleanDoor = String(door || "")
+    .trim()
+    .toUpperCase();
+  const cleanRow = String(row ?? "")
+    .trim()
+    .toUpperCase();
+  const cleanZone = normalizeCoilRowZone(zone);
+  if (!cleanDoor || !cleanRow || !cleanZone) return "";
+  return `${cleanDoor}/${cleanRow}/${cleanZone}`;
+}
+
 export function clampBaseSlotsPerRow(value?: number): number {
   const n = Math.round(Number(value));
   if (!Number.isFinite(n) || n <= 0) return DEFAULT_BASE_SLOTS_PER_ROW;
@@ -301,6 +331,7 @@ export interface ParsedCoilLocation {
   groupId: BuildingGroupId;
   door: string;
   row: number;
+  zone?: CoilRowZone;
   explicitLevel?: number;
   explicitSlotIndex?: number;
   rawLocation: string;
@@ -421,21 +452,27 @@ export function parseCoilLocationTo3D(rawLocation?: string): ParsedCoilLocation 
     }
   }
 
-  // Optional explicit level (parts[2], e.g. 1..4; parse higher integers too so validation can reject > 4)
+  // Optional zone (parts[2] = "A" | "B" | "C", e.g. "E7/1/A") or explicit numeric level (parts[2] = 1..4)
+  let zone: CoilRowZone | undefined;
   let explicitLevel: number | undefined;
   if (third) {
-    const lvMatch = third.match(/\d+/);
-    if (lvMatch) {
-      const lv = parseInt(lvMatch[0], 10);
-      if (Number.isFinite(lv) && lv >= 1 && lv <= 99) {
-        explicitLevel = lv;
+    const parsedZone = normalizeCoilRowZone(third);
+    if (parsedZone) {
+      zone = parsedZone;
+    } else {
+      const lvMatch = third.match(/\d+/);
+      if (lvMatch) {
+        const lv = parseInt(lvMatch[0], 10);
+        if (Number.isFinite(lv) && lv >= 1 && lv <= 99) {
+          explicitLevel = lv;
+        }
       }
     }
   }
 
   // Optional explicit sequence slot (parts[3], e.g. 1..50)
   let explicitSlotIndex: number | undefined;
-  if (fourth) {
+  if (fourth && !zone) {
     const slotMatch = fourth.match(/\d+/);
     if (slotMatch) {
       const slot = parseInt(slotMatch[0], 10);
@@ -449,6 +486,7 @@ export function parseCoilLocationTo3D(rawLocation?: string): ParsedCoilLocation 
     groupId,
     door,
     row,
+    zone,
     explicitLevel,
     explicitSlotIndex,
     rawLocation: cleaned,
@@ -946,6 +984,17 @@ export function validateCoilPlacementLocation(
   }
 
   const parsed = parseCoilLocationTo3D(targetLocation);
+  if (parsed.zone) {
+    return {
+      valid: true,
+      door: parsed.door,
+      row: parsed.row,
+      level: 1,
+      requiredBaseSlots: [],
+      missingBaseSlots: [],
+      recommendedLocation: `${parsed.door}/${parsed.row}/${parsed.zone}`,
+    };
+  }
   const excludeSet = new Set(
     excludeBatches.map((b) => String(b || "").trim().toUpperCase()).filter(Boolean)
   );

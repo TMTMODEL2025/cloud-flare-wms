@@ -66,17 +66,16 @@ import { CoilInboundPlanView } from "./CoilInboundPlanView";
 import {
   BUILDING_GROUPS,
   BuildingGroupId,
+  COIL_ROW_ZONES,
+  CoilRowZone,
   DEFAULT_BASE_SLOTS_PER_ROW,
   MACHINE_FRONT_STAGING_GROUP_ID,
   MACHINE_FRONT_STAGING_SPOTS,
-  MAX_BASE_SLOTS_PER_ROW,
-  MAX_STACK_LEVEL,
-  MIN_BASE_SLOTS_PER_ROW,
   STACK_LEVELS,
   StackLevel,
+  buildCoilZoneLocation,
   clampBaseSlotsPerRow,
   getMaxCoilsPerRow,
-  getRowLevelOccupancy,
   hasAssignedWarehouseLocation,
   isMachineFrontStagingLocation,
   normalizeMachineFrontStagingLocation,
@@ -2020,13 +2019,11 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   const [inboundMachine, setInboundMachine] = useState<string>("CL01");
   const [inboundScanInput, setInboundScanInput] = useState<string>("");
   const [showInboundManualBatchInput, setShowInboundManualBatchInput] = useState<boolean>(false);
-  const [inboundLocation, setInboundLocation] = useState<string>("");
   const [inboundBuilding, setInboundBuilding] = useState<string>("");
   const [inboundMachineFrontSpot, setInboundMachineFrontSpot] = useState<string>("");
   const [isInboundMachineFrontMode, setIsInboundMachineFrontMode] = useState<boolean>(false);
   const [inboundRow, setInboundRow] = useState<string>("");
-  const [inboundLevel, setInboundLevel] = useState<StackLevel | null>(null);
-  const [inboundManualLocationOverride, setInboundManualLocationOverride] = useState<string | null>(null);
+  const [inboundZone, setInboundZone] = useState<CoilRowZone | "">("");
   const [inboundSearch, setInboundSearch] = useState<string>("");
   const INBOUND_PAGE_SIZE = 20;
   const [inboundPage, setInboundPage] = useState<number>(1);
@@ -2071,23 +2068,15 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     if (cleanB !== inboundBuilding) {
       setInboundBuilding(cleanB);
       setInboundRow("");
-      setInboundLevel(null);
-      setInboundManualLocationOverride(null);
-      setInboundLocation("");
+      setInboundZone("");
     }
-    focusInboundBatchInput();
   };
 
   const handleSelectInboundMachineFrontMode = () => {
     setIsInboundMachineFrontMode(true);
     setInboundBuilding("");
     setInboundRow("");
-    setInboundLevel(null);
-    setInboundManualLocationOverride(null);
-    if (!inboundMachineFrontSpot.trim()) {
-      setInboundLocation("");
-    }
-    focusInboundBatchInput();
+    setInboundZone("");
   };
 
   const handleSelectInboundMachineFrontSpot = (spotCode: string) => {
@@ -2096,26 +2085,20 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     setInboundMachineFrontSpot(canonical);
     setInboundBuilding("");
     setInboundRow("");
-    setInboundLevel(null);
-    setInboundManualLocationOverride(null);
-    setInboundLocation(canonical);
-    focusInboundBatchInput();
+    setInboundZone("");
   };
 
-  const handleSelectInboundRow = (rowVal: string, shouldFocusBatch = true) => {
+  const handleSelectInboundRow = (rowVal: string) => {
     const cleanR = rowVal.replace(/^\//, "").replace(/[^0-9A-Za-z]/g, "").trim().toUpperCase();
     if (cleanR !== inboundRow) {
       setInboundRow(cleanR);
-      setInboundLevel(null);
-      setInboundManualLocationOverride(null);
-      setInboundLocation("");
-    }
-    if (shouldFocusBatch) {
-      focusInboundBatchInput();
+      setInboundZone("");
     }
   };
 
-  // (handleSelectInboundLevel is declared below after inboundRowOccupancy so it can validate Level 2 base support live)
+  const handleSelectInboundZone = (zone: CoilRowZone) => {
+    setInboundZone(zone);
+  };
 
   // ============================================================================
   // Shared Machine & Order State for Tab 3 (เตรียมเบิก) and Tab 2 (จ่ายออก)
@@ -2938,26 +2921,9 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
   const hasSelectedInboundStaging = Boolean(inboundMachineFrontSpot.trim());
   const hasSelectedInboundDoor = !hasSelectedInboundStaging && Boolean(inboundBuilding.trim());
   const hasSelectedInboundRow = hasSelectedInboundDoor && Boolean(inboundRow.trim());
+  const hasSelectedInboundZone = hasSelectedInboundRow && Boolean(inboundZone);
 
-  // Live Door/Row/Level/Seq occupancy & automatic recommendation (computed only after Door + Row are selected)
-  const inboundRowOccupancy = useMemo(() => {
-    if (!hasSelectedInboundDoor || !hasSelectedInboundRow) return null;
-    return getRowLevelOccupancy(
-      inboundBuilding,
-      inboundRow,
-      activeStockCoils,
-      warehouseBaseSlotsPerRow
-    );
-  }, [
-    hasSelectedInboundDoor,
-    hasSelectedInboundRow,
-    inboundBuilding,
-    inboundRow,
-    activeStockCoils,
-    warehouseBaseSlotsPerRow,
-  ]);
-
-  // Quick occupancy counts per Door, per Row, and per Machine-Front Staging spot
+  // Quick occupancy counts per Door, per Row, per Zone (A/B/C), and per Machine-Front Staging spot
   const inboundDoorCoilCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const c of activeStockCoils) {
@@ -3002,128 +2968,31 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     return counts;
   }, [activeStockCoils, hasSelectedInboundDoor, inboundBuilding]);
 
-  const effectiveInboundLevel: StackLevel | null = useMemo(() => {
-    if (!inboundRowOccupancy || inboundLevel === null) {
-      return null;
+  const inboundSelectedRowZoneCounts = useMemo(() => {
+    const counts: Record<CoilRowZone, number> = { A: 0, B: 0, C: 0 };
+    if (!hasSelectedInboundDoor || !hasSelectedInboundRow) return counts;
+    const targetDoor = inboundBuilding.trim().toUpperCase();
+    const targetRowNum = parseInt(inboundRow.replace(/\D/g, ""), 10);
+    if (!Number.isFinite(targetRowNum) || targetRowNum < 1) return counts;
+    for (const c of activeStockCoils) {
+      if (!hasAssignedWarehouseLocation(c.location) || isMachineFrontStagingLocation(c.location)) {
+        continue;
+      }
+      const p = parseCoilLocationTo3D(c.location);
+      if (p.door === targetDoor && p.row === targetRowNum && p.zone) {
+        counts[p.zone] = (counts[p.zone] || 0) + 1;
+      }
     }
-    // Strictly enforce base support for upper levels (2..4): never stay on an unsupported level
-    if (inboundLevel >= 2 && !inboundRowOccupancy.levels[inboundLevel].canPlace) {
-      return inboundRowOccupancy.recommendedLevel;
-    }
-    // If operator chose a level that just became completely full, auto-advance to recommended level
-    if (
-      inboundRowOccupancy.levels[inboundLevel].isFull &&
-      inboundRowOccupancy.recommendedLevel !== inboundLevel &&
-      !inboundRowOccupancy.isRowCompletelyFull
-    ) {
-      return inboundRowOccupancy.recommendedLevel;
-    }
-    return inboundLevel;
-  }, [inboundLevel, inboundRowOccupancy]);
-
-  const effectiveInboundSeq: number | null =
-    inboundRowOccupancy && effectiveInboundLevel !== null
-      ? inboundRowOccupancy.levels[effectiveInboundLevel].nextSeq ??
-        inboundRowOccupancy.level1.nextSeq
-      : null;
-
-  const autoComposedInboundLocation =
-    inboundRowOccupancy && effectiveInboundLevel !== null && effectiveInboundSeq !== null
-      ? `${inboundRowOccupancy.door}/${inboundRowOccupancy.row}/${effectiveInboundLevel}/${effectiveInboundSeq}`
-      : "";
+    return counts;
+  }, [activeStockCoils, hasSelectedInboundDoor, hasSelectedInboundRow, inboundBuilding, inboundRow]);
 
   const effectiveInboundLocation = hasSelectedInboundStaging
     ? inboundMachineFrontSpot.trim()
-    : inboundRowOccupancy && effectiveInboundLevel !== null
-    ? inboundManualLocationOverride !== null && inboundManualLocationOverride.trim() !== ""
-      ? inboundManualLocationOverride.trim().toUpperCase()
-      : autoComposedInboundLocation
+    : hasSelectedInboundZone
+    ? buildCoilZoneLocation(inboundBuilding, inboundRow, inboundZone)
     : "";
 
-  const isInboundLocationComplete = Boolean(
-    hasSelectedInboundStaging
-      ? effectiveInboundLocation
-      : hasSelectedInboundDoor &&
-          hasSelectedInboundRow &&
-          effectiveInboundLevel !== null &&
-          effectiveInboundLocation
-  );
-
-  // Synced active coordinates (Door / Row / Level / Seq) derived from effectiveInboundLocation
-  const selectedInboundCoords = useMemo(() => {
-    if (!inboundRowOccupancy || !effectiveInboundLocation || effectiveInboundLevel === null) {
-      return null;
-    }
-    const raw = effectiveInboundLocation.trim().toUpperCase();
-    const parsed = parseCoilLocationTo3D(raw);
-    const parts = raw.includes("/") ? raw.split("/").map((p) => p.trim()) : [];
-    const rawLvNum = parts[2] ? parseInt(parts[2].replace(/\D/g, ""), 10) : NaN;
-    const rawSeqNum = parts[3] ? parseInt(parts[3].replace(/\D/g, ""), 10) : NaN;
-
-    const levelNum =
-      Number.isFinite(rawLvNum) && rawLvNum >= 1
-        ? rawLvNum
-        : parsed.explicitLevel ?? effectiveInboundLevel;
-
-    const validLevel: StackLevel | null =
-      levelNum >= 1 && levelNum <= MAX_STACK_LEVEL ? (levelNum as StackLevel) : null;
-
-    const seqNum =
-      Number.isFinite(rawSeqNum) && rawSeqNum >= 1
-        ? rawSeqNum
-        : parsed.explicitSlotIndex ??
-          (validLevel
-            ? inboundRowOccupancy.levels[validLevel].nextSeq ?? effectiveInboundSeq
-            : null);
-
-    const matchesCurrentRow =
-      parsed.door === inboundRowOccupancy.door && parsed.row === inboundRowOccupancy.row;
-
-    const isAutoRecommended =
-      matchesCurrentRow &&
-      validLevel === inboundRowOccupancy.recommendedLevel &&
-      seqNum === inboundRowOccupancy.recommendedSeq;
-
-    const isOccupiedSlot =
-      matchesCurrentRow &&
-      validLevel !== null &&
-      seqNum !== null &&
-      inboundRowOccupancy.levels[validLevel].occupiedSlots.includes(seqNum);
-
-    return {
-      door: parsed.door,
-      row: parsed.row,
-      level: levelNum,
-      validLevel,
-      seq: seqNum,
-      matchesCurrentRow,
-      isAutoRecommended,
-      isOccupiedSlot,
-      fullCode: raw || autoComposedInboundLocation,
-    };
-  }, [
-    effectiveInboundLocation,
-    autoComposedInboundLocation,
-    effectiveInboundLevel,
-    effectiveInboundSeq,
-    inboundRowOccupancy,
-  ]);
-
-  const inboundPlacementValidation = useMemo(() => {
-    if (!isInboundLocationComplete) return null;
-    return validateCoilPlacementLocation(
-      effectiveInboundLocation,
-      activeStockCoils,
-      inboundScanInput.trim() ? [inboundScanInput.trim()] : [],
-      warehouseBaseSlotsPerRow
-    );
-  }, [
-    isInboundLocationComplete,
-    effectiveInboundLocation,
-    activeStockCoils,
-    inboundScanInput,
-    warehouseBaseSlotsPerRow,
-  ]);
+  const isInboundLocationComplete = Boolean(effectiveInboundLocation);
 
   const filteredRelocateCoils = useMemo(
     () => filterRelocateCoils(activeStockCoils, relocateScanInput),
@@ -3247,50 +3116,6 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
     setIsRelocatePickerOpen(true);
   };
 
-  const handleSelectInboundLevel = (level: StackLevel) => {
-    if (!inboundRowOccupancy) return;
-    const lvInfo = inboundRowOccupancy.levels[level];
-    if (level >= 2 && !lvInfo.canPlace) {
-      const lowerLv = level - 1;
-      playBeep("error");
-      showToast(
-        isThai
-          ? lvInfo.isFull
-            ? `ไม่สามารถวางชั้นที่ ${level} แถว ${inboundRowOccupancy.door}/${inboundRowOccupancy.row} ได้ — ชั้นที่ ${level} เต็มแล้ว`
-            : `ไม่สามารถวางชั้นที่ ${level} ได้ — ต้องมีฐานชั้นที่ ${lowerLv} วางติดกันอย่างน้อย 2 ลูกก่อน (เช่น ชั้น ${lowerLv} ลูกที่ 1 และลูกที่ 2)`
-          : lvInfo.isFull
-          ? `Level ${level} in ${inboundRowOccupancy.door}/${inboundRowOccupancy.row} is full`
-          : `Cannot select Level ${level} — requires at least 2 adjacent Level ${lowerLv} base coils`,
-        "error"
-      );
-      focusInboundBatchInput();
-      return;
-    }
-    setInboundLevel(level);
-    setInboundManualLocationOverride(null);
-    focusInboundBatchInput();
-  };
-
-  // Keep already-selected inboundLevel valid if live stock changes (never auto-selects when null)
-  useEffect(() => {
-    if (!inboundRowOccupancy || inboundLevel === null) return;
-    if (inboundLevel >= 2 && !inboundRowOccupancy.levels[inboundLevel].canPlace) {
-      setInboundLevel(inboundRowOccupancy.recommendedLevel);
-    } else if (
-      inboundRowOccupancy.levels[inboundLevel].isFull &&
-      inboundRowOccupancy.recommendedLevel !== inboundLevel &&
-      !inboundRowOccupancy.isRowCompletelyFull
-    ) {
-      setInboundLevel(inboundRowOccupancy.recommendedLevel);
-    }
-  }, [inboundLevel, inboundRowOccupancy]);
-
-  useEffect(() => {
-    if (!hasSelectedInboundStaging && inboundManualLocationOverride === null) {
-      setInboundLocation(autoComposedInboundLocation);
-    }
-  }, [hasSelectedInboundStaging, autoComposedInboundLocation, inboundManualLocationOverride]);
-
   const availableCoils = useMemo(
     () => activeStockCoils.filter((c) => c.status === "available"),
     [activeStockCoils]
@@ -3372,40 +3197,47 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       return;
     }
 
-    // Strictly block saving if neither Machine-Front Staging nor Door/Row/Level has been selected yet
+    // Strictly block saving if neither Machine-Front Staging nor Door/Row/Zone (A, B, C) has been selected yet
     if (!hasSelectedInboundStaging) {
       if (!hasSelectedInboundDoor) {
         showToast(
           isThai
-            ? "กรุณาเลือกประตูที่วาง หรือจุดฝากวางหน้าเครื่อง (ขั้นตอนที่ 2) ก่อนบันทึกรับเข้า"
-            : "Please select a Door or Machine-Front Staging spot (Step 2) before saving",
+            ? "กรุณาเลือกอาคาร/ประตู หรือจุดฝากวางหน้าเครื่อง (ขั้นตอนที่ 2) ก่อนกดบันทึก"
+            : "Please select a Building/Door or Machine-Front Staging spot (Step 2) before saving",
           "warning"
         );
         playBeep("warning");
-        focusInboundBatchInput();
         return;
       }
       if (!hasSelectedInboundRow) {
         showToast(
           isThai
-            ? `กรุณาเลือกแถวที่จะวางของประตู ${inboundBuilding} (ขั้นตอนที่ 3) ก่อนบันทึกรับเข้า`
+            ? `กรุณาเลือกแถวของประตู ${inboundBuilding} (ขั้นตอนที่ 3) ก่อนกดบันทึก`
             : `Please select a Row in Door ${inboundBuilding} (Step 3) before saving`,
           "warning"
         );
         playBeep("warning");
-        focusInboundBatchInput();
+        return;
+      }
+      if (!hasSelectedInboundZone) {
+        showToast(
+          isThai
+            ? `กรุณาเลือกโซน A, B หรือ C ของ ${inboundBuilding}/${inboundRow} (ขั้นตอนที่ 4) ก่อนกดบันทึก`
+            : `Please select Zone A, B, or C for ${inboundBuilding}/${inboundRow} (Step 4) before saving`,
+          "warning"
+        );
+        playBeep("warning");
         return;
       }
     }
     if (!isInboundLocationComplete || !effectiveInboundLocation) {
       showToast(
         isThai
-          ? `กรุณาเลือกชั้นหรือช่องวางในแถว ${inboundBuilding}/${inboundRow} (ขั้นตอนที่ 4) ก่อนบันทึกรับเข้า`
-          : `Please select a Level or Slot in ${inboundBuilding}/${inboundRow} (Step 4) before saving`,
+          ? "กรุณาเลือก อาคาร/ประตู → แถว → โซน (A/B/C) ให้ครบก่อนกดบันทึก"
+          : "Please complete Door → Row → Zone (A/B/C) before saving",
         "warning"
       );
       playBeep("warning");
-      focusInboundBatchInput();
       return;
     }
 
@@ -3480,27 +3312,6 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       return;
     }
 
-    // Strictly enforce Level 2+ pyramid base-support rule before saving
-    const placementValidation = validateCoilPlacementLocation(
-      finalLocation,
-      activeStockCoils,
-      [resolvedBatch],
-      warehouseBaseSlotsPerRow
-    );
-    if (!placementValidation.valid) {
-      playBeep("error");
-      showToast(
-        isThai
-          ? placementValidation.reasonTh ||
-              "ไม่สามารถวางชั้นที่ 2 ได้ — ต้องมีฐานชั้นที่ 1 รองรับครบ 2 ลูกก่อน"
-          : placementValidation.reasonEn ||
-              "Cannot place on Level 2 — requires 2 supporting Level 1 base coils",
-        "error"
-      );
-      focusInboundBatchInput();
-      return;
-    }
-
     const hasExistingSap = Boolean(existingRecord?.hasSapData || sapMaster);
     const preservedWeight =
       sapMaster && sapMaster.weightKg > 0
@@ -3509,10 +3320,11 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
         ? existingRecord.weightKg
         : 0;
 
-    // Immediately clear input & reset manual location override so next scan auto-advances sequence
+    // Immediately clear scanned Batch input (keep Door/Row/Zone selected for quick consecutive scans)
     setInboundScanInput("");
-    setInboundManualLocationOverride(null);
-    focusInboundBatchInput();
+    if (showInboundManualBatchInput) {
+      focusInboundBatchInput();
+    }
 
     inFlightInboundBatchesRef.current.add(resolvedBatch);
     try {
@@ -6174,7 +5986,6 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
       updatedAt: new Date().toISOString(),
     });
     setRelocateTargetLocation(code);
-    setInboundLocation(code);
     setNewZoneCode("");
     setNewZoneName("");
     setIsAddZoneModalOpen(false);
@@ -9334,7 +9145,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
               </div>
             )}
 
-            {/* STEP 1: Barcode Scan Primary + Optional Manual Batch Entry */}
+            {/* STEP 1 -> 2 -> 3 -> 4 -> SAVE: Batch Scan -> Building/Door -> Row -> Zone (A, B, C) -> Save */}
             <form onSubmit={(e) => handleInboundSubmit(e)} className="pt-0.5 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2">
                 <label className="text-[11.5px] sm:text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 flex-nowrap whitespace-nowrap shrink-0">
@@ -9344,7 +9155,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                   <span>
                     {isThai ? (
                       <>
-                        <span className="sm:hidden">สแกน / รหัส Batch</span>
+                        <span className="sm:hidden">สแกน Batch</span>
                         <span className="hidden sm:inline">สแกนบาร์โค้ด / รหัส Batch</span>
                       </>
                     ) : (
@@ -9356,26 +9167,20 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                   className={`inline-flex items-center gap-1 sm:gap-1.5 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-lg border text-[10px] sm:text-[11px] font-bold whitespace-nowrap ${
                     !isInboundLocationComplete
                       ? "bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300"
-                      : inboundPlacementValidation && !inboundPlacementValidation.valid
-                      ? "bg-red-500/10 border-red-500/30 text-red-700 dark:text-red-300"
                       : "bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
                   }`}
                 >
                   <MapPin
                     size={11}
                     className={`shrink-0 sm:w-[12px] sm:h-[12px] ${
-                      !isInboundLocationComplete
-                        ? "text-amber-500"
-                        : inboundPlacementValidation && !inboundPlacementValidation.valid
-                        ? "text-red-500"
-                        : "text-emerald-500"
+                      !isInboundLocationComplete ? "text-amber-500" : "text-emerald-500"
                     }`}
                   />
                   <span>
                     {isThai ? (
                       <>
                         <span className="sm:hidden">ปลายทาง:</span>
-                        <span className="hidden sm:inline">ตำแหน่งปลายทาง:</span>
+                        <span className="hidden sm:inline">ตำแหน่งจัดเก็บ:</span>
                       </>
                     ) : (
                       "Target:"
@@ -9388,7 +9193,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                       ? (
                         <>
                           <span className="sm:hidden">ยังไม่ครบ</span>
-                          <span className="hidden sm:inline">ยังเลือกพิกัดไม่ครบ</span>
+                          <span className="hidden sm:inline">เลือก ประตู → แถว → โซน</span>
                         </>
                       )
                       : "Incomplete"}
@@ -9396,32 +9201,27 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                 </div>
               </div>
 
-              {/* Primary Action Row: Scan Button First + Optional Manual Key-in Toggle (Single clean row on mobile) */}
+              {/* Primary Action Row: Scan Button First + Optional Manual Key-in Toggle */}
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => setIsCameraOpen(true)}
-                  className="flex-1 min-w-0 h-[32px] px-2.5 sm:px-3.5 rounded-[4px] !text-[11px] sm:!text-[11.5px] font-semibold leading-none bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white shadow-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                  className="flex-1 min-w-0 h-[34px] px-2.5 sm:px-3.5 rounded-[4px] !text-[11.5px] font-semibold leading-none bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white shadow-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <Camera size={13} className="shrink-0 sm:w-[14px] sm:h-[14px]" />
+                  <Camera size={14} className="shrink-0" />
                   <span className="truncate">
-                    {isInboundLocationComplete ? (
-                      isThai ? (
+                    {inboundScanInput.trim()
+                      ? isThai
+                        ? `สแกน Batch ใหม่ (ปัจจุบัน: ${inboundScanInput.trim()})`
+                        : `Rescan Batch (${inboundScanInput.trim()})`
+                      : isThai
+                      ? (
                         <>
-                          <span className="sm:hidden">สแกน ({effectiveInboundLocation})</span>
-                          <span className="hidden sm:inline">สแกนบาร์โค้ด Batch (เข้าที่ {effectiveInboundLocation})</span>
+                          <span className="sm:hidden">สแกน Batch</span>
+                          <span className="hidden sm:inline">สแกนบาร์โค้ด Batch</span>
                         </>
-                      ) : (
-                        `Scan Batch (${effectiveInboundLocation})`
                       )
-                    ) : isThai ? (
-                      <>
-                        <span className="sm:hidden">สแกน Batch</span>
-                        <span className="hidden sm:inline">สแกนบาร์โค้ด Batch</span>
-                      </>
-                    ) : (
-                      "Scan Batch Barcode"
-                    )}
+                      : "Scan Batch Barcode"}
                   </span>
                 </button>
 
@@ -9434,7 +9234,7 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                       focusInboundBatchInput();
                     }
                   }}
-                  className={`h-[32px] px-2.5 sm:px-3 rounded-[4px] !text-[11px] sm:!text-[11.5px] font-semibold leading-none border flex items-center justify-center gap-1 sm:gap-1.5 shrink-0 transition-colors cursor-pointer whitespace-nowrap ${
+                  className={`h-[34px] px-2.5 sm:px-3 rounded-[4px] !text-[11px] sm:!text-[11.5px] font-semibold leading-none border flex items-center justify-center gap-1 sm:gap-1.5 shrink-0 transition-colors cursor-pointer whitespace-nowrap ${
                     showInboundManualBatchInput
                       ? "bg-slate-200/80 dark:bg-slate-800 text-slate-800 dark:text-slate-100 border-slate-300 dark:border-slate-600"
                       : "bg-[#f5f7f9] dark:bg-[#0c1930] text-slate-700 dark:text-slate-200 border-[#b9c9d2] dark:border-[#1e3a5f] hover:border-emerald-400 hover:text-emerald-600 dark:hover:text-emerald-400"
@@ -9464,47 +9264,25 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                 </button>
               </div>
 
-              {/* Pending Scanned Batch Bar (when scanned before selecting location while manual input is hidden) */}
+              {/* Scanned Batch Confirmation Strip (when manual key-in is hidden) */}
               {!showInboundManualBatchInput && inboundScanInput.trim() && (
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 p-2 rounded-[6px] bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70">
-                  <div className="flex items-center justify-between sm:justify-start gap-2 min-w-0">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <Barcode size={14} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
-                      <span className="text-[11.5px] font-semibold text-slate-600 dark:text-slate-300 shrink-0">
-                        {isThai ? "Batch ที่สแกนได้:" : "Scanned Batch:"}
-                      </span>
-                      <span className="font-mono text-[12.5px] font-bold text-emerald-700 dark:text-emerald-300 truncate">
-                        {inboundScanInput}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setInboundScanInput("")}
-                      title={isThai ? "ล้างรหัส Batch" : "Clear Batch"}
-                      className="p-1 rounded-[4px] text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer shrink-0"
-                    >
-                      <X size={13} />
-                    </button>
+                <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-[6px] bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <CheckCircle2 size={15} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span className="text-[11.5px] font-semibold text-slate-600 dark:text-slate-300 shrink-0">
+                      {isThai ? "Batch ที่สแกนได้:" : "Scanned Batch:"}
+                    </span>
+                    <span className="font-mono text-[13px] font-black text-emerald-700 dark:text-emerald-300 truncate">
+                      {inboundScanInput}
+                    </span>
                   </div>
                   <button
-                    type="submit"
-                    disabled={!isInboundLocationComplete}
-                    className={`h-[30px] px-3 rounded-[4px] !text-[11px] font-semibold leading-none flex items-center justify-center gap-1.5 shrink-0 transition-colors whitespace-nowrap ${
-                      isInboundLocationComplete
-                        ? "bg-emerald-600 hover:bg-emerald-500 text-white shadow-xs cursor-pointer"
-                        : "bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-300 dark:border-slate-700 cursor-not-allowed"
-                    }`}
+                    type="button"
+                    onClick={() => setInboundScanInput("")}
+                    title={isThai ? "ล้างรหัส Batch" : "Clear Batch"}
+                    className="p-1 rounded-[4px] text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer shrink-0"
                   >
-                    {isInboundLocationComplete ? <Plus size={13} /> : <Lock size={12} />}
-                    <span>
-                      {isInboundLocationComplete
-                        ? isThai
-                          ? `บันทึกรับเข้า (${effectiveInboundLocation})`
-                          : `Save (${effectiveInboundLocation})`
-                        : isThai
-                        ? "กรุณาเลือกพิกัดให้ครบ"
-                        : "Select Location First"}
-                    </span>
+                    <X size={13} />
                   </button>
                 </div>
               )}
@@ -9532,1019 +9310,523 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                       </button>
                     )}
                   </div>
-                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-1.5">
-                    <div className="relative flex-1 flex items-center">
-                      <Barcode size={15} className="absolute left-2.5 text-emerald-500" />
-                      <input
-                        ref={inboundBatchInputRef}
-                        type="text"
-                        maxLength={10}
-                        value={inboundScanInput}
-                        onChange={(e) => setInboundScanInput(e.target.value.toUpperCase())}
-                        placeholder={
-                          isInboundLocationComplete
-                            ? isThai
-                              ? `พิมพ์รหัส Batch (A-Z, 0-9 ไม่เกิน 10 หลัก) เข้าที่ ${effectiveInboundLocation}...`
-                              : `Type Batch (A-Z, 0-9 max 10 chars) into ${effectiveInboundLocation}...`
-                            : isThai
-                            ? "พิมพ์รหัส Batch แล้วเลือก ประตู → แถว → ชั้น ด้านล่างให้ครบก่อนบันทึก..."
-                            : "Type Batch, then select Door → Row → Level below before saving..."
-                        }
-                        className="w-full h-[40px] sm:h-[32px] pl-8 pr-3 rounded-[4px] !text-[13px] sm:!text-[12px] font-mono font-bold border border-emerald-500 dark:border-emerald-500 bg-white dark:bg-[#111e38] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={!isInboundLocationComplete}
-                      title={
-                        !isInboundLocationComplete
-                          ? isThai
-                            ? "กรุณาเลือก ประตู แถว และชั้น ให้ครบก่อนบันทึกรับเข้า"
-                            : "Select Door, Row, and Level before saving"
-                          : undefined
+                  <div className="relative flex items-center">
+                    <Barcode size={15} className="absolute left-2.5 text-emerald-500" />
+                    <input
+                      ref={inboundBatchInputRef}
+                      type="text"
+                      maxLength={10}
+                      value={inboundScanInput}
+                      onChange={(e) => setInboundScanInput(e.target.value.toUpperCase())}
+                      placeholder={
+                        isThai
+                          ? "พิมพ์รหัส Batch (A-Z, 0-9 ไม่เกิน 10 หลัก) แล้วเลือก ประตู → แถว → โซน A/B/C ด้านล่าง..."
+                          : "Type Batch (A-Z, 0-9 max 10 chars), then select Door → Row → Zone A/B/C below..."
                       }
-                      className={`h-[40px] sm:h-[32px] px-3.5 rounded-[4px] !text-[12.5px] sm:!text-[11.5px] font-semibold leading-none shadow-xs flex items-center justify-center gap-1.5 shrink-0 transition-colors whitespace-nowrap ${
-                        isInboundLocationComplete
-                          ? "bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
-                          : "bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-300 dark:border-slate-700 cursor-not-allowed"
-                      }`}
-                    >
-                      {isInboundLocationComplete ? <Plus size={14} /> : <Lock size={13} />}
-                      <span>
-                        {isInboundLocationComplete
-                          ? isThai
-                            ? `บันทึกรับเข้า (${effectiveInboundLocation})`
-                            : `Save (${effectiveInboundLocation})`
-                          : isThai
-                          ? "กรุณาเลือกพิกัดให้ครบ"
-                          : "Select Location First"}
-                      </span>
-                    </button>
+                      className="w-full h-[38px] sm:h-[34px] pl-8 pr-3 rounded-[4px] !text-[13px] sm:!text-[12.5px] font-mono font-bold border border-emerald-500 dark:border-emerald-500 bg-white dark:bg-[#111e38] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                    />
                   </div>
                 </div>
               )}
-            </form>
 
-            {/* STEPS 2, 3, 4: Guided Door -> Row -> Level (Sequential Selection) */}
-            <div className="p-2.5 rounded-[6px] bg-[#f7f9fb] dark:bg-[#0c1930] border border-[#d9e0e5] dark:border-[#1e3a5f] space-y-2.5">
-              {/* STEP 2: Select Door or Machine-Front Staging Storage */}
-              <div>
-                <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 mb-1.5">
-                  <label className="text-[11.5px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 flex-nowrap whitespace-nowrap shrink-0">
-                    <span className="w-4 h-4 rounded-full bg-emerald-600 text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0">
-                      2
-                    </span>
-                    <Building2 size={13} className="text-emerald-500 shrink-0" />
-                    <span>
-                      {isThai ? (
-                        <>
-                          <span className="sm:hidden">เลือกประตู / ฝากวางหน้าเครื่อง</span>
-                          <span className="hidden sm:inline">เลือกประตูที่วาง หรือ Storage ฝากวางหน้าเครื่อง:</span>
-                        </>
-                      ) : (
-                        "Step 2: Select Door or Machine-Front Storage:"
-                      )}
-                    </span>
-                  </label>
-                  <span
-                    className={`inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded-[4px] border text-[10px] sm:text-[10.5px] font-semibold whitespace-nowrap ${
-                      isInboundLocationComplete
-                        ? hasSelectedInboundStaging
-                          ? "bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300"
-                          : "bg-emerald-500/15 border-emerald-500/30 text-emerald-600 dark:text-emerald-400"
-                        : "bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300"
-                    }`}
-                  >
-                    <Lock size={10} className="shrink-0" />
-                    <span>
-                      {isInboundLocationComplete
-                        ? isThai
-                          ? (
-                            <>
-                              <span className="sm:hidden">{effectiveInboundLocation}</span>
-                              <span className="hidden sm:inline">
-                                {hasSelectedInboundStaging
-                                  ? `ฝากวางหน้าเครื่อง: ${effectiveInboundLocation}`
-                                  : `พิกัดปัจจุบัน: ${effectiveInboundLocation}`}
-                              </span>
-                            </>
-                          )
-                          : `Active Slot: ${effectiveInboundLocation}`
-                        : hasSelectedInboundRow
-                        ? isThai
-                          ? (
-                            <>
-                              <span className="sm:hidden">{inboundBuilding}/{inboundRow} · รอเลือกชั้น</span>
-                              <span className="hidden sm:inline">ประตู {inboundBuilding} แถว {inboundRow} · รอเลือกชั้น</span>
-                            </>
-                          )
-                          : `Door ${inboundBuilding} Row ${inboundRow} · Select Level`
-                        : hasSelectedInboundDoor
-                        ? isThai
-                          ? (
-                            <>
-                              <span className="sm:hidden">{inboundBuilding} · รอเลือกแถว</span>
-                              <span className="hidden sm:inline">ประตู {inboundBuilding} · รอเลือกแถว</span>
-                            </>
-                          )
-                          : `Door ${inboundBuilding} · Select Row`
-                        : isInboundMachineFrontMode
-                        ? isThai
-                          ? "ฝากวางหน้าเครื่อง · รอเลือกจุดวาง"
-                          : "Machine-Front · Select Spot"
-                        : isThai
-                        ? "ยังไม่เลือกประตู/จุดวาง"
-                        : "No Location Selected"}
-                    </span>
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-8 gap-1.5">
-                  {INBOUND_BUILDINGS.map((doorCode) => {
-                    const isSelected = hasSelectedInboundDoor && inboundBuilding.toUpperCase() === doorCode;
-                    const doorCount = inboundDoorCoilCounts[doorCode] || 0;
-                    return (
-                      <button
-                        key={doorCode}
-                        type="button"
-                        onClick={() => handleSelectInboundBuilding(doorCode)}
-                        className={`h-[36px] sm:h-[30px] px-2 rounded-[4px] !text-[12px] sm:!text-[11.5px] font-bold leading-none border transition-colors cursor-pointer flex items-center justify-center gap-1 ${
-                          isSelected
-                            ? "bg-emerald-600 text-white border-emerald-500 shadow-xs ring-1 ring-emerald-500/30"
-                            : "bg-white dark:bg-[#111e38] text-slate-700 dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-emerald-400"
-                        }`}
-                      >
-                        <MapPin size={12} className={isSelected ? "text-white" : "text-emerald-500"} />
-                        <span>{doorCode}</span>
-                        <span
-                          className={`text-[9.5px] px-1 py-0.5 rounded-[3px] font-semibold leading-none ${
-                            isSelected
-                              ? "bg-white/20 text-white"
-                              : "bg-slate-100 dark:bg-[#0a1428] text-slate-500 dark:text-slate-400"
-                          }`}
-                        >
-                          {doorCount}
-                        </span>
-                      </button>
-                    );
-                  })}
-
-                  {/* Machine-Front Staging Door/Category Button (styled identically to Step 2 Door buttons) */}
-                  {(() => {
-                    const isMachineFrontActive =
-                      isInboundMachineFrontMode || hasSelectedInboundStaging;
-                    return (
-                      <button
-                        type="button"
-                        data-testid="inbound-door-machine-front-btn"
-                        onClick={handleSelectInboundMachineFrontMode}
-                        className={`h-[36px] sm:h-[30px] px-2 rounded-[4px] !text-[11.5px] sm:!text-[11px] font-bold leading-none border transition-colors cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap ${
-                          isMachineFrontActive
-                            ? "bg-amber-600 text-white border-amber-500 shadow-xs ring-1 ring-amber-500/30"
-                            : "bg-white dark:bg-[#111e38] text-slate-700 dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-amber-400"
-                        }`}
-                        title={
-                          isThai
-                            ? "เปิดเลือกจุด Storage ฝากวางหน้าเครื่อง (CL03–CL06, SM01–SM04, ถนน E, ถนน H)"
-                            : "Select Machine-Front Staging Spot (CL03–06, SM01–04, Road E/H)"
-                        }
-                      >
-                        <Layers
-                          size={12}
-                          className={`shrink-0 ${
-                            isMachineFrontActive ? "text-white" : "text-amber-500"
-                          }`}
-                        />
-                        <span className="truncate">
-                          {isThai ? "ฝากวางหน้าเครื่อง" : "Machine-Front"}
-                        </span>
-                        <span
-                          className={`text-[9.5px] px-1 py-0.5 rounded-[3px] font-semibold leading-none shrink-0 ${
-                            isMachineFrontActive
-                              ? "bg-white/25 text-white"
-                              : "bg-slate-100 dark:bg-[#0a1428] text-slate-500 dark:text-slate-400"
-                          }`}
-                        >
-                          {inboundMachineFrontTotalCount}
-                        </span>
-                      </button>
-                    );
-                  })()}
-                </div>
-
-                {/* Machine-Front Staging / Buffer Storage Spots (Expanded ONLY when 'ฝากวางหน้าเครื่อง' Door button is selected) */}
-                {(isInboundMachineFrontMode || hasSelectedInboundStaging) && (
-                  <div
-                    data-testid="inbound-machine-front-storage"
-                    className="mt-2 pt-2 border-t border-dashed border-[#d9e0e5] dark:border-[#1e3a5f] space-y-1.5"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-1">
-                      <span className="text-[10.5px] font-bold text-amber-800 dark:text-amber-300 flex items-center gap-1">
-                        <Layers size={12} className="text-amber-600 dark:text-amber-400 shrink-0" />
-                        <span>
-                          {isThai
-                            ? "เลือกจุด Storage ฝากวางหน้าเครื่อง (CL03–CL06, SM01–SM04, ถนน E, ถนน H)"
-                            : "Select Machine-Front Staging Spot (CL03–06, SM01–04, Road E/H)"}
-                        </span>
+              {/* STEPS 2, 3, 4: Guided Building/Door -> Row -> Zone (A, B, C) + Save */}
+              <div className="p-2.5 rounded-[6px] bg-[#f7f9fb] dark:bg-[#0c1930] border border-[#d9e0e5] dark:border-[#1e3a5f] space-y-2.5">
+                {/* STEP 2: Select Building / Door or Machine-Front Staging Storage */}
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 mb-1.5">
+                    <label className="text-[11.5px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 flex-nowrap whitespace-nowrap shrink-0">
+                      <span className="w-4 h-4 rounded-full bg-emerald-600 text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0">
+                        2
                       </span>
-                      <span className="text-[10px] text-slate-500 dark:text-slate-400">
-                        {isThai
-                          ? "เลือกจุดฝากวางแล้วสแกนรับเข้าได้ทันที"
-                          : "Select a staging spot to scan inbound immediately"}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-1.5">
-                      {(
-                        [
-                          {
-                            category: "CL" as const,
-                            titleTh: "เครื่อง CL (4 เครื่อง)",
-                            titleEn: "CL Machines (4)",
-                          },
-                          {
-                            category: "SM" as const,
-                            titleTh: "เครื่อง SM (4 เครื่อง)",
-                            titleEn: "SM Machines (4)",
-                          },
-                          {
-                            category: "ROAD" as const,
-                            titleTh: "ถนนฝากวาง (2 จุด)",
-                            titleEn: "Staging Roads (2)",
-                          },
-                        ]
-                      ).map((grp) => {
-                        const spots = MACHINE_FRONT_STAGING_SPOTS.filter(
-                          (s) => s.category === grp.category
-                        );
-                        return (
-                          <div
-                            key={grp.category}
-                            className="p-1.5 rounded-[4px] bg-white/80 dark:bg-[#111e38]/80 border border-[#e5eaee] dark:border-[#1e3a5f]"
-                          >
-                            <div className="text-[9.5px] font-bold text-[#556b82] dark:text-slate-400 mb-1">
-                              {isThai ? grp.titleTh : grp.titleEn}
-                            </div>
-                            <div
-                              className={`grid gap-1 ${
-                                grp.category === "ROAD"
-                                  ? "grid-cols-2"
-                                  : "grid-cols-2 sm:grid-cols-4 md:grid-cols-2 lg:grid-cols-4"
-                              }`}
-                            >
-                              {spots.map((spot) => {
-                                const isSelected =
-                                  hasSelectedInboundStaging &&
-                                  inboundMachineFrontSpot === spot.code;
-                                const spotCount = inboundStagingSpotCounts[spot.code] || 0;
-                                return (
-                                  <button
-                                    key={spot.id}
-                                    type="button"
-                                    data-testid={`inbound-staging-btn-${spot.id}`}
-                                    onClick={() => handleSelectInboundMachineFrontSpot(spot.code)}
-                                    className={`h-[30px] sm:h-[26px] px-1.5 rounded-[4px] !text-[11px] font-bold leading-none border transition-colors cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap ${
-                                      isSelected
-                                        ? "bg-amber-600 text-white border-amber-500 shadow-xs ring-1 ring-amber-500/30"
-                                        : "bg-[#f8fafc] dark:bg-[#0c1930] text-slate-700 dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-amber-400 hover:bg-amber-50/60 dark:hover:bg-amber-950/25"
-                                    }`}
-                                  >
-                                    <span>{spot.shortLabel}</span>
-                                    <span
-                                      className={`text-[9px] px-1 py-0.5 rounded-[3px] font-mono font-semibold leading-none ${
-                                        isSelected
-                                          ? "bg-white/25 text-white"
-                                          : "bg-slate-200/80 dark:bg-[#152646] text-slate-600 dark:text-slate-300"
-                                      }`}
-                                    >
-                                      {spotCount}
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {isInboundMachineFrontMode || hasSelectedInboundStaging ? (
-                hasSelectedInboundStaging ? (
-                  <div
-                    data-testid="inbound-staging-ready-banner"
-                    className="pt-2 border-t border-[#e5eaee] dark:border-[#1e3a5f]/80"
-                  >
-                    <div className="px-3 py-2 rounded-[5px] border border-amber-300 dark:border-amber-700/70 bg-amber-50/80 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-[11.5px] font-semibold text-amber-900 dark:text-amber-200">
-                        <CheckCircle2 size={15} className="text-amber-600 dark:text-amber-400 shrink-0" />
-                        <span>
-                          {isThai
-                            ? `เลือก Storage ฝากวางหน้าเครื่องแล้ว: ${effectiveInboundLocation} — พร้อมสแกนรับเข้าได้ทันที (ไม่ต้องระบุแถว/ชั้น)`
-                            : `Machine-Front Staging selected: ${effectiveInboundLocation} — ready to scan inbound (no Row/Level required)`}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setInboundMachineFrontSpot("");
-                          setInboundLocation("");
-                        }}
-                        className="h-[24px] px-2 rounded-[4px] border border-amber-400/70 dark:border-amber-600/70 bg-white dark:bg-[#111e38] text-[10.5px] font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 cursor-pointer whitespace-nowrap"
-                      >
-                        {isThai ? "ยกเลิกจุดฝากวาง" : "Clear Spot"}
-                      </button>
-                    </div>
-                  </div>
-                ) : null
-              ) : (
-                <>
-              {/* STEP 3: Select Row (Revealed only after Door is selected) */}
-              <div className="pt-2 border-t border-[#e5eaee] dark:border-[#1e3a5f]/80">
-                <label className="text-[11.5px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 flex-nowrap whitespace-nowrap mb-1.5">
-                  <span
-                    className={`w-4 h-4 rounded-full text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0 ${
-                      hasSelectedInboundDoor ? "bg-emerald-600" : "bg-slate-400 dark:bg-slate-600"
-                    }`}
-                  >
-                    3
-                  </span>
-                  <span>
-                    {hasSelectedInboundDoor
-                      ? isThai
-                        ? (
+                      <Building2 size={13} className="text-emerald-500 shrink-0" />
+                      <span>
+                        {isThai ? (
                           <>
-                            <span className="sm:hidden">เลือกแถว ({inboundBuilding})</span>
-                            <span className="hidden sm:inline">เลือกแถวที่จะวาง ประตู {inboundBuilding} (เช่น แถว 1):</span>
+                            <span className="sm:hidden">เลือกอาคาร / ประตู</span>
+                            <span className="hidden sm:inline">เลือกอาคาร / ประตู (E7, E8, H9...) หรือฝากวางหน้าเครื่อง:</span>
                           </>
-                        )
-                        : `Step 3: Select Row in Door ${inboundBuilding}:`
-                      : isThai
-                      ? (
-                        <>
-                          <span className="sm:hidden">เลือกแถว</span>
-                          <span className="hidden sm:inline">เลือกแถวที่จะวาง:</span>
-                        </>
-                      )
-                      : "Step 3: Select Row:"}
-                  </span>
-                </label>
-                {!hasSelectedInboundDoor ? (
-                  <div className="px-2.5 py-1.5 sm:py-2 rounded-[4px] border border-dashed border-slate-300 dark:border-slate-700 bg-white/60 dark:bg-[#0f1c33]/60 text-[10.5px] sm:text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                    <Info size={13} className="text-amber-500 shrink-0" />
-                    <span>
-                      {isThai ? (
-                        <>
-                          <span className="sm:hidden">เลือกประตูก่อน</span>
-                          <span className="hidden sm:inline">กรุณาเลือกประตูที่วางในขั้นตอนที่ 2 ก่อน เพื่อแสดงรายการแถวและจำนวนม้วนของประตูนั้น</span>
-                        </>
-                      ) : (
-                        "Select a Door in Step 2 first to view available rows and occupancy."
-                      )}
+                        ) : (
+                          "Step 2: Select Building / Door or Machine-Front Storage:"
+                        )}
+                      </span>
+                    </label>
+                    <span
+                      className={`inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded-[4px] border text-[10px] sm:text-[10.5px] font-semibold whitespace-nowrap ${
+                        isInboundLocationComplete
+                          ? hasSelectedInboundStaging
+                            ? "bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300"
+                            : "bg-emerald-500/15 border-emerald-500/30 text-emerald-600 dark:text-emerald-400"
+                          : "bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300"
+                      }`}
+                    >
+                      <MapPin size={10} className="shrink-0" />
+                      <span>
+                        {isInboundLocationComplete
+                          ? isThai
+                            ? (
+                              <>
+                                <span className="sm:hidden">{effectiveInboundLocation}</span>
+                                <span className="hidden sm:inline">
+                                  {hasSelectedInboundStaging
+                                    ? `ฝากวางหน้าเครื่อง: ${effectiveInboundLocation}`
+                                    : `ตำแหน่งที่เลือก: ${effectiveInboundLocation}`}
+                                </span>
+                              </>
+                            )
+                            : `Selected: ${effectiveInboundLocation}`
+                          : hasSelectedInboundRow
+                          ? isThai
+                            ? (
+                              <>
+                                <span className="sm:hidden">{inboundBuilding}/{inboundRow} · รอเลือกโซน</span>
+                                <span className="hidden sm:inline">ประตู {inboundBuilding} แถว {inboundRow} · รอเลือกโซน (A/B/C)</span>
+                              </>
+                            )
+                            : `Door ${inboundBuilding} Row ${inboundRow} · Select Zone`
+                          : hasSelectedInboundDoor
+                          ? isThai
+                            ? (
+                              <>
+                                <span className="sm:hidden">{inboundBuilding} · รอเลือกแถว</span>
+                                <span className="hidden sm:inline">ประตู {inboundBuilding} · รอเลือกแถว</span>
+                              </>
+                            )
+                            : `Door ${inboundBuilding} · Select Row`
+                          : isInboundMachineFrontMode
+                          ? isThai
+                            ? "ฝากวางหน้าเครื่อง · รอเลือกจุดวาง"
+                            : "Machine-Front · Select Spot"
+                          : isThai
+                          ? "ยังไม่เลือกอาคาร/ประตู"
+                          : "No Door Selected"}
+                      </span>
                     </span>
                   </div>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-1">
-                    {INBOUND_QUICK_ROWS.map((r) => {
-                      const rowNum = parseInt(r, 10);
-                      const isRowActive = hasSelectedInboundRow && inboundRow.toUpperCase() === r;
-                      const countInRow = inboundSelectedDoorRowCounts[rowNum] || 0;
-                      const maxRowCap = getMaxCoilsPerRow(warehouseBaseSlotsPerRow);
-                      const isFullRow = countInRow >= maxRowCap;
+                  <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-8 gap-1.5">
+                    {INBOUND_BUILDINGS.map((doorCode) => {
+                      const isSelected = hasSelectedInboundDoor && inboundBuilding.toUpperCase() === doorCode;
+                      const doorCount = inboundDoorCoilCounts[doorCode] || 0;
                       return (
                         <button
-                          key={r}
+                          key={doorCode}
                           type="button"
-                          onClick={() => handleSelectInboundRow(r, true)}
-                          className={`min-w-[46px] h-[34px] px-2 rounded-[4px] !text-[11px] font-bold border transition-colors cursor-pointer flex flex-col items-center justify-center leading-tight ${
-                            isRowActive
-                              ? "bg-emerald-600 text-white border-emerald-500 shadow-xs ring-1 ring-emerald-500/25"
-                              : isFullRow
-                              ? "bg-red-50 dark:bg-red-950/30 text-red-600 dark:text-red-300 border-red-200 dark:border-red-800/60"
+                          onClick={() => handleSelectInboundBuilding(doorCode)}
+                          className={`h-[36px] sm:h-[30px] px-2 rounded-[4px] !text-[12px] sm:!text-[11.5px] font-bold leading-none border transition-colors cursor-pointer flex items-center justify-center gap-1 ${
+                            isSelected
+                              ? "bg-emerald-600 text-white border-emerald-500 shadow-xs ring-1 ring-emerald-500/30"
                               : "bg-white dark:bg-[#111e38] text-slate-700 dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-emerald-400"
                           }`}
                         >
-                          <span>{isThai ? `แถว ${r}` : `R${r}`}</span>
+                          <MapPin size={12} className={isSelected ? "text-white" : "text-emerald-500"} />
+                          <span>{doorCode}</span>
                           <span
-                            className={`text-[9px] font-semibold ${
-                              isRowActive
-                                ? "text-emerald-100"
-                                : isFullRow
-                                ? "text-red-500 dark:text-red-400"
-                                : countInRow > 0
-                                ? "text-sky-600 dark:text-sky-400"
-                                : "text-slate-400"
+                            className={`text-[9.5px] px-1 py-0.5 rounded-[3px] font-semibold leading-none ${
+                              isSelected
+                                ? "bg-white/20 text-white"
+                                : "bg-slate-100 dark:bg-[#0a1428] text-slate-500 dark:text-slate-400"
                             }`}
                           >
-                            {countInRow > 0 ? `${countInRow}/${maxRowCap}` : isThai ? "ว่าง" : "Empty"}
+                            {doorCount}
                           </span>
                         </button>
                       );
                     })}
-                    <input
-                      type="text"
-                      value={inboundRow}
-                      onChange={(e) => handleSelectInboundRow(e.target.value, false)}
-                      placeholder={isThai ? "ระบุแถว..." : "Row..."}
-                      className="w-20 h-[34px] px-2 rounded-[4px] !text-[11px] font-mono font-bold border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#111e38] text-slate-900 dark:text-white"
-                      title={isThai ? "พิมพ์เลขแถวที่วางเองได้" : "Type custom row"}
-                    />
-                  </div>
-                )}
-              </div>
 
-              {/* STEP 4: Select Level (Revealed only after Door & Row are selected) */}
-              <div className="pt-2 sm:pt-2.5 border-t border-slate-200/70 dark:border-[#1e3a5f]/80 space-y-2 sm:space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2">
-                  <label className="text-[11.5px] sm:text-xs font-extrabold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 flex-nowrap whitespace-nowrap shrink-0">
-                    <span
-                      className={`w-4 h-4 sm:w-5 sm:h-5 rounded-full text-white text-[10px] sm:text-[11px] font-black inline-flex items-center justify-center shrink-0 ${
-                        inboundRowOccupancy ? "bg-emerald-600" : "bg-slate-400 dark:bg-slate-600"
-                      }`}
+                    {/* Machine-Front Staging Door/Category Button */}
+                    {(() => {
+                      const isMachineFrontActive =
+                        isInboundMachineFrontMode || hasSelectedInboundStaging;
+                      return (
+                        <button
+                          type="button"
+                          data-testid="inbound-door-machine-front-btn"
+                          onClick={handleSelectInboundMachineFrontMode}
+                          className={`h-[36px] sm:h-[30px] px-2 rounded-[4px] !text-[11.5px] sm:!text-[11px] font-bold leading-none border transition-colors cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap ${
+                            isMachineFrontActive
+                              ? "bg-amber-600 text-white border-amber-500 shadow-xs ring-1 ring-amber-500/30"
+                              : "bg-white dark:bg-[#111e38] text-slate-700 dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-amber-400"
+                          }`}
+                          title={
+                            isThai
+                              ? "เปิดเลือกจุด Storage ฝากวางหน้าเครื่อง (CL03–CL06, SM01–SM04, ถนน E, ถนน H)"
+                              : "Select Machine-Front Staging Spot (CL03–06, SM01–04, Road E/H)"
+                          }
+                        >
+                          <Layers
+                            size={12}
+                            className={`shrink-0 ${
+                              isMachineFrontActive ? "text-white" : "text-amber-500"
+                            }`}
+                          />
+                          <span className="truncate">
+                            {isThai ? "ฝากวางหน้าเครื่อง" : "Machine-Front"}
+                          </span>
+                          <span
+                            className={`text-[9.5px] px-1 py-0.5 rounded-[3px] font-semibold leading-none shrink-0 ${
+                              isMachineFrontActive
+                                ? "bg-white/25 text-white"
+                                : "bg-slate-100 dark:bg-[#0a1428] text-slate-500 dark:text-slate-400"
+                            }`}
+                          >
+                            {inboundMachineFrontTotalCount}
+                          </span>
+                        </button>
+                      );
+                    })()}
+                  </div>
+
+                  {/* Machine-Front Staging / Buffer Storage Spots */}
+                  {(isInboundMachineFrontMode || hasSelectedInboundStaging) && (
+                    <div
+                      data-testid="inbound-machine-front-storage"
+                      className="mt-2 pt-2 border-t border-dashed border-[#d9e0e5] dark:border-[#1e3a5f] space-y-1.5"
                     >
-                      4
-                    </span>
-                    <Layers
-                      size={13}
-                      className={`shrink-0 sm:w-[14px] sm:h-[14px] ${inboundRowOccupancy ? "text-emerald-500" : "text-slate-400"}`}
-                    />
-                    <span>
-                      {isThai ? (
-                        <>
-                          <span className="sm:hidden">เลือกชั้น</span>
-                          <span className="hidden sm:inline">เลือกชั้นที่จะวาง (ระบบแนะนำอัตโนมัติตามสถานะว่างของแถว):</span>
-                        </>
-                      ) : (
-                        "Step 4: Select Level (Auto-Recommended):"
-                      )}
-                    </span>
-                  </label>
-                  {inboundRowOccupancy && (
-                    <span
-                      className={`inline-flex items-center gap-1 sm:gap-1.5 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-lg text-[10px] sm:text-[11px] font-bold border ${
-                        inboundRowOccupancy.isRowCompletelyFull
-                          ? "bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 border-red-200 dark:border-red-800"
-                          : "bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800/70"
-                      }`}
-                    >
-                      <Sparkles size={11} className="shrink-0 sm:w-[12px] sm:h-[12px]" />
-                      <span>
-                        {isThai
-                          ? inboundRowOccupancy.reasonTh
-                          : inboundRowOccupancy.reasonEn}
-                      </span>
-                    </span>
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <span className="text-[10.5px] font-bold text-amber-800 dark:text-amber-300 flex items-center gap-1">
+                          <Layers size={12} className="text-amber-600 dark:text-amber-400 shrink-0" />
+                          <span>
+                            {isThai
+                              ? "เลือกจุด Storage ฝากวางหน้าเครื่อง (CL03–CL06, SM01–SM04, ถนน E, ถนน H)"
+                              : "Select Machine-Front Staging Spot (CL03–06, SM01–04, Road E/H)"}
+                          </span>
+                        </span>
+                        <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                          {isThai
+                            ? "เลือกจุดฝากวางแล้วกดบันทึกรับเข้าได้ทันที"
+                            : "Select a staging spot and press Save"}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            {
+                              category: "CL" as const,
+                              titleTh: "เครื่อง CL (4 เครื่อง)",
+                              titleEn: "CL Machines (4)",
+                            },
+                            {
+                              category: "SM" as const,
+                              titleTh: "เครื่อง SM (4 เครื่อง)",
+                              titleEn: "SM Machines (4)",
+                            },
+                            {
+                              category: "ROAD" as const,
+                              titleTh: "ถนนฝากวาง (2 จุด)",
+                              titleEn: "Staging Roads (2)",
+                            },
+                          ]
+                        ).map((grp) => {
+                          const spots = MACHINE_FRONT_STAGING_SPOTS.filter(
+                            (s) => s.category === grp.category
+                          );
+                          return (
+                            <div
+                              key={grp.category}
+                              className="p-1.5 rounded-[4px] bg-white/80 dark:bg-[#111e38]/80 border border-[#e5eaee] dark:border-[#1e3a5f]"
+                            >
+                              <div className="text-[9.5px] font-bold text-[#556b82] dark:text-slate-400 mb-1">
+                                {isThai ? grp.titleTh : grp.titleEn}
+                              </div>
+                              <div
+                                className={`grid gap-1 ${
+                                  grp.category === "ROAD"
+                                    ? "grid-cols-2"
+                                    : "grid-cols-2 sm:grid-cols-4 md:grid-cols-2 lg:grid-cols-4"
+                                }`}
+                              >
+                                {spots.map((spot) => {
+                                  const isSelected =
+                                    hasSelectedInboundStaging &&
+                                    inboundMachineFrontSpot === spot.code;
+                                  const spotCount = inboundStagingSpotCounts[spot.code] || 0;
+                                  return (
+                                    <button
+                                      key={spot.id}
+                                      type="button"
+                                      data-testid={`inbound-staging-btn-${spot.id}`}
+                                      onClick={() => handleSelectInboundMachineFrontSpot(spot.code)}
+                                      className={`h-[30px] sm:h-[26px] px-1.5 rounded-[4px] !text-[11px] font-bold leading-none border transition-colors cursor-pointer flex items-center justify-center gap-1 whitespace-nowrap ${
+                                        isSelected
+                                          ? "bg-amber-600 text-white border-amber-500 shadow-xs ring-1 ring-amber-500/30"
+                                          : "bg-[#f8fafc] dark:bg-[#0c1930] text-slate-700 dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-amber-400 hover:bg-amber-50/60 dark:hover:bg-amber-950/25"
+                                      }`}
+                                    >
+                                      <span>{spot.shortLabel}</span>
+                                      <span
+                                        className={`text-[9px] px-1 py-0.5 rounded-[3px] font-mono font-semibold leading-none ${
+                                          isSelected
+                                            ? "bg-white/25 text-white"
+                                            : "bg-slate-200/80 dark:bg-[#152646] text-slate-600 dark:text-slate-300"
+                                        }`}
+                                      >
+                                        {spotCount}
+                                      </span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
                   )}
                 </div>
 
-                {!inboundRowOccupancy ? (
-                  <div className="px-2.5 py-1.5 sm:px-3 sm:py-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 bg-white/60 dark:bg-[#0f1c33]/60 text-[10.5px] sm:text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 sm:gap-2">
-                    <Info size={13} className="text-amber-500 shrink-0 sm:w-[14px] sm:h-[14px]" />
-                    <span>
-                      {!hasSelectedInboundDoor
-                        ? isThai
-                          ? (
-                            <>
-                              <span className="sm:hidden">เลือกประตูและแถวก่อน</span>
-                              <span className="hidden sm:inline">กรุณาเลือกประตู (ขั้นตอนที่ 2) และแถว (ขั้นตอนที่ 3) ก่อน เพื่อคำนวณสถานะชั้นและแสดงผังช่องวางปัจจุบัน</span>
-                            </>
-                          )
-                          : "Select a Door (Step 2) and Row (Step 3) first to calculate level status and live row map."
-                        : isThai
-                        ? (
-                          <>
-                            <span className="sm:hidden">เลือกแถวก่อน</span>
-                            <span className="hidden sm:inline">กรุณาเลือกแถวในขั้นตอนที่ 3 ของประตู {inboundBuilding} ก่อน เพื่อคำนวณสถานะชั้นและแสดงผังช่องวางปัจจุบัน</span>
-                          </>
-                        )
-                        : `Select a Row in Door ${inboundBuilding} (Step 3) first to calculate level status and live row map.`}
-                    </span>
-                  </div>
-                ) : (
-                  <>
-
-                {/* Level 1 to Level 4 Cards (Strictly Max 4 Levels) */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5">
-                  {STACK_LEVELS.map((lv) => {
-                    const info = inboundRowOccupancy.levels[lv];
-                    const isBase = lv === 1;
-                    const isLocked = !isBase && !info.canPlace;
-                    const isSelected = effectiveInboundLevel === lv && (isBase || info.canPlace);
-                    const isRecommended =
-                      inboundRowOccupancy.recommendedLevel === lv &&
-                      (isBase || info.canPlace) &&
-                      !inboundRowOccupancy.isRowCompletelyFull;
-                    const pct =
-                      info.capacity > 0
-                        ? Math.min(100, Math.round((info.occupiedCount / info.capacity) * 100))
-                        : 100;
-
-                    const themeMap: Record<
-                      StackLevel,
-                      {
-                        subtitleTh: string;
-                        subtitleEn: string;
-                        selectedCard: string;
-                        hoverCard: string;
-                        badgeSelected: string;
-                        readyBadge: string;
-                        barColor: string;
-                        nextText: string;
-                      }
-                    > = {
-                      1: {
-                        subtitleTh: "วางฐานพื้น",
-                        subtitleEn: "Floor Base",
-                        selectedCard:
-                          "bg-emerald-50/90 dark:bg-emerald-950/40 border-emerald-500 ring-2 ring-emerald-500/25 shadow-xs",
-                        hoverCard: "hover:border-emerald-400",
-                        badgeSelected: "bg-emerald-600 text-white",
-                        readyBadge: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
-                        barColor: "bg-emerald-500",
-                        nextText: "text-emerald-700 dark:text-emerald-300",
-                      },
-                      2: {
-                        subtitleTh: "ซ้อนบนชั้น 1",
-                        subtitleEn: "Above L1",
-                        selectedCard:
-                          "bg-indigo-50/90 dark:bg-indigo-950/40 border-indigo-500 ring-2 ring-indigo-500/25 shadow-xs",
-                        hoverCard: "hover:border-indigo-400",
-                        badgeSelected: "bg-indigo-600 text-white",
-                        readyBadge: "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300",
-                        barColor: "bg-indigo-500",
-                        nextText: "text-indigo-700 dark:text-indigo-300",
-                      },
-                      3: {
-                        subtitleTh: "ซ้อนบนชั้น 2",
-                        subtitleEn: "Above L2",
-                        selectedCard:
-                          "bg-violet-50/90 dark:bg-violet-950/40 border-violet-500 ring-2 ring-violet-500/25 shadow-xs",
-                        hoverCard: "hover:border-violet-400",
-                        badgeSelected: "bg-violet-600 text-white",
-                        readyBadge: "bg-violet-500/15 text-violet-700 dark:text-violet-300",
-                        barColor: "bg-violet-500",
-                        nextText: "text-violet-700 dark:text-violet-300",
-                      },
-                      4: {
-                        subtitleTh: "ชั้นสูงสุด",
-                        subtitleEn: "Top (Max)",
-                        selectedCard:
-                          "bg-amber-50/90 dark:bg-amber-950/35 border-amber-500 ring-2 ring-amber-500/25 shadow-xs",
-                        hoverCard: "hover:border-amber-400",
-                        badgeSelected: "bg-amber-600 text-white",
-                        readyBadge: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
-                        barColor: "bg-amber-500",
-                        nextText: "text-amber-700 dark:text-amber-300",
-                      },
-                    };
-                    const t = themeMap[lv];
-
-                    return (
-                      <button
-                        key={`level-card-${lv}`}
-                        type="button"
-                        aria-disabled={isLocked}
-                        onClick={() => handleSelectInboundLevel(lv)}
-                        className={`text-left p-2 rounded-[6px] border transition-colors space-y-1.5 ${
-                          isLocked
-                            ? "bg-slate-50/80 dark:bg-[#0c162b] border-[#d9e0e5] dark:border-slate-800 opacity-75 cursor-not-allowed"
-                            : isSelected
-                            ? `${t.selectedCard} cursor-pointer`
-                            : `bg-white dark:bg-[#111e38] border-[#d9e0e5] dark:border-[#1e3a5f] ${t.hoverCard} cursor-pointer`
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span
-                              className={`px-2 py-0.5 rounded-md text-[11px] font-black inline-flex items-center gap-1 shrink-0 ${
-                                isSelected
-                                  ? t.badgeSelected
-                                  : isLocked
-                                  ? "bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
-                                  : "bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
-                              }`}
-                            >
-                              {isLocked && <Lock size={10} />}
-                              {isThai ? `ชั้นที่ ${lv}` : `Level ${lv}`}
-                            </span>
-                            <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 truncate">
-                              {isThai ? t.subtitleTh : t.subtitleEn}
-                            </span>
-                          </div>
-                          {isRecommended && (
-                            <span className="px-1.5 py-0.5 rounded text-[9.5px] font-extrabold bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/40 shrink-0">
-                              {isThai ? "แนะนำ" : "Auto"}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center justify-between gap-1 text-[10px]">
-                          <span className="text-slate-500 dark:text-slate-400">
-                            {info.occupiedCount}/{info.capacity} {isThai ? "ม้วน" : "coils"}
-                          </span>
-                          <span
-                            className={`px-1.5 py-0.5 rounded font-extrabold ${
-                              info.isFull
-                                ? "bg-red-500/15 text-red-600 dark:text-red-300"
-                                : isBase
-                                ? t.readyBadge
-                                : info.canPlace
-                                ? t.readyBadge
-                                : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                            }`}
-                          >
-                            {info.isFull
-                              ? isThai
-                                ? "เต็มแล้ว"
-                                : "Full"
-                              : isBase
-                              ? isThai
-                                ? `ว่าง ${info.availableCount}`
-                                : `${info.availableCount} Free`
-                              : info.canPlace
-                              ? isThai
-                                ? `ซ้อนได้ ${info.availableSupportedSlots.length}`
-                                : `${info.availableSupportedSlots.length} Ready`
-                              : isThai
-                              ? `ขาดฐานชั้น ${lv - 1}`
-                              : `Needs L${lv - 1}`}
+                {isInboundMachineFrontMode || hasSelectedInboundStaging ? (
+                  hasSelectedInboundStaging ? (
+                    <div
+                      data-testid="inbound-staging-ready-banner"
+                      className="pt-2 border-t border-[#e5eaee] dark:border-[#1e3a5f]/80"
+                    >
+                      <div className="px-3 py-2 rounded-[5px] border border-amber-300 dark:border-amber-700/70 bg-amber-50/80 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-[11.5px] font-semibold text-amber-900 dark:text-amber-200">
+                          <CheckCircle2 size={15} className="text-amber-600 dark:text-amber-400 shrink-0" />
+                          <span>
+                            {isThai
+                              ? `เลือกจุดฝากวางหน้าเครื่องแล้ว: ${effectiveInboundLocation} (ไม่ต้องเลือกแถว/โซน)`
+                              : `Machine-Front Staging selected: ${effectiveInboundLocation} (no Row/Zone required)`}
                           </span>
                         </div>
-
-                        <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                          <div
-                            className={`h-full rounded-full transition-all ${
-                              info.isFull ? "bg-red-500" : isLocked ? "bg-slate-400" : t.barColor
-                            }`}
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-
-                        <div className="flex items-center justify-between text-[10.5px] gap-1">
-                          {(isBase || info.canPlace) && info.nextSeq !== null ? (
-                            <span className={`font-mono font-extrabold ${t.nextText}`}>
-                              {isThai ? "ถัดไป:" : "Next:"}{" "}
-                              {inboundRowOccupancy.door}/{inboundRowOccupancy.row}/{lv}/{info.nextSeq}
-                            </span>
-                          ) : (
-                            <span className="text-[10px] font-bold text-amber-600 dark:text-amber-400 truncate">
-                              {info.isFull
-                                ? isThai
-                                  ? `ชั้น ${lv} เต็มแล้ว`
-                                  : `L${lv} Full`
-                                : isThai
-                                ? `ต้องมีชั้น ${lv - 1} ติดกัน 2 ลูก`
-                                : `Needs 2 adjacent L${lv - 1}`}
-                            </span>
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Live Mini Pyramid Slot Map (4 Tiers Max: L4 down to L1) */}
-                <div className="pt-1">
-                  {/* Visual Row Slot Occupancy Map */}
-                  <div className="p-2 sm:p-2.5 rounded-lg bg-white dark:bg-[#111e38] border border-slate-200 dark:border-[#1e3a5f] space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] sm:text-[10.5px] font-bold text-slate-500 dark:text-slate-400">
-                      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                        <span>
-                          {isThai
-                            ? `ผังช่องวางปัจจุบัน (สูงสุด ${MAX_STACK_LEVEL} ชั้น): ประตู ${inboundRowOccupancy.door} แถว ${inboundRowOccupancy.row}`
-                            : `Live Row Map (Max ${MAX_STACK_LEVEL} Levels): ${inboundRowOccupancy.door} Row ${inboundRowOccupancy.row}`}
-                        </span>
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#0a1428] border border-slate-200 dark:border-[#1e3a5f] text-[9.5px] sm:text-[10px]">
-                          <span className="text-slate-500 dark:text-slate-400">
-                            {isThai ? "ฐาน/แถว:" : "Base/Row:"}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleChangeWarehouseBaseSlots(warehouseBaseSlotsPerRow - 1)}
-                            disabled={warehouseBaseSlotsPerRow <= MIN_BASE_SLOTS_PER_ROW}
-                            className="w-4 h-4 rounded bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 disabled:opacity-40 inline-flex items-center justify-center cursor-pointer"
-                            title={isThai ? "ลดจำนวนลูกต่อแถว" : "Decrease coils per row"}
-                          >
-                            <Minus size={10} />
-                          </button>
-                          <span className="font-mono font-black text-emerald-700 dark:text-emerald-300 px-0.5">
-                            {warehouseBaseSlotsPerRow}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleChangeWarehouseBaseSlots(warehouseBaseSlotsPerRow + 1)}
-                            disabled={warehouseBaseSlotsPerRow >= MAX_BASE_SLOTS_PER_ROW}
-                            className="w-4 h-4 rounded bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 disabled:opacity-40 inline-flex items-center justify-center cursor-pointer"
-                            title={isThai ? "เพิ่มจำนวนลูกต่อแถว" : "Increase coils per row"}
-                          >
-                            <Plus size={10} />
-                          </button>
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 sm:gap-2 text-[9.5px] sm:text-[10px]">
-                        <span className="inline-flex items-center gap-1 font-extrabold text-fuchsia-700 dark:text-fuchsia-300">
-                          <span className="w-2.5 h-2.5 rounded-xs bg-fuchsia-600 ring-1 ring-fuchsia-300" />
-                          {isThai ? "กำลังเลือก" : "Selected"}
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <span className="w-2 h-2 rounded-xs bg-sky-500" />
-                          {isThai ? "มีม้วน" : "Used"}
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <span className="w-2 h-2 rounded-xs bg-emerald-500" />
-                          {isThai ? "ตำแหน่งถัดไป" : "Next"}
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <span className="w-2 h-2 rounded-xs bg-indigo-400" />
-                          {isThai ? "ซ้อนได้" : "Ready"}
-                        </span>
-                        <span className="inline-flex items-center gap-1 text-slate-600 sm:text-slate-500 dark:text-slate-200 dark:sm:text-slate-400">
-                          <span className="w-2 h-2 rounded-xs border border-dashed border-slate-500 sm:border-slate-400 dark:border-slate-300/90 dark:sm:border-slate-500 bg-slate-200 dark:bg-[#1a2d4f] dark:sm:bg-slate-800" />
-                          {isThai ? "ล็อก (ขาดฐาน)" : "No Base"}
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setInboundMachineFrontSpot("")}
+                          className="h-[24px] px-2 rounded-[4px] border border-amber-400/70 dark:border-amber-600/70 bg-white dark:bg-[#111e38] text-[10.5px] font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 cursor-pointer whitespace-nowrap"
+                        >
+                          {isThai ? "ยกเลิกจุดฝากวาง" : "Clear Spot"}
+                        </button>
                       </div>
                     </div>
-
-                    {/* Pyramid Tiers from Level 4 (Top) down to Level 1 (Floor Base) */}
-                    {([4, 3, 2, 1] as StackLevel[]).map((lv) => {
-                      const lvInfo = inboundRowOccupancy.levels[lv];
-                      const lowerInfo = lv >= 2 ? inboundRowOccupancy.levels[(lv - 1) as StackLevel] : null;
-                      const isActiveSelectedTier = Boolean(
-                        selectedInboundCoords &&
-                          selectedInboundCoords.matchesCurrentRow &&
-                          selectedInboundCoords.validLevel === lv
-                      );
-                      const labelColorClass = isActiveSelectedTier
-                        ? "text-fuchsia-700 dark:text-fuchsia-300 font-black"
-                        : lv === 1
-                        ? "text-emerald-600 dark:text-emerald-400"
-                        : lv === 2
-                        ? "text-indigo-500"
-                        : lv === 3
-                        ? "text-violet-500"
-                        : "text-amber-500";
-                      const readySlotClass =
-                        lv === 1
-                          ? "bg-slate-100 dark:bg-[#0a1428] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-fuchsia-400 cursor-pointer"
-                          : lv === 2
-                          ? "bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-300 border-indigo-400 dark:border-indigo-600 hover:bg-indigo-100 cursor-pointer"
-                          : lv === 3
-                          ? "bg-violet-50 dark:bg-violet-950/50 text-violet-600 dark:text-violet-300 border-violet-400 dark:border-violet-600 hover:bg-violet-100 cursor-pointer"
-                          : "bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-300 border-amber-400 dark:border-amber-600 hover:bg-amber-100 cursor-pointer";
-                      const indentPx = (lv - 1) * 14;
-                      const maxBaseCount = Math.max(1, inboundRowOccupancy.levels[1].capacity);
-                      const isValidationValid = inboundPlacementValidation
-                        ? inboundPlacementValidation.valid
-                        : true;
-
-                      return (
-                        <div
-                          key={`tier-${lv}`}
-                          className={`flex items-center gap-1 sm:gap-1.5 rounded-md px-1 py-0.5 transition-colors ${
-                            isActiveSelectedTier
-                              ? "bg-fuchsia-50/75 dark:bg-fuchsia-950/25"
-                              : ""
+                  ) : null
+                ) : (
+                  <>
+                    {/* STEP 3: Select Row (Revealed after Building/Door is selected) */}
+                    <div className="pt-2 border-t border-[#e5eaee] dark:border-[#1e3a5f]/80">
+                      <label className="text-[11.5px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 flex-nowrap whitespace-nowrap mb-1.5">
+                        <span
+                          className={`w-4 h-4 rounded-full text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0 ${
+                            hasSelectedInboundDoor ? "bg-emerald-600" : "bg-slate-400 dark:bg-slate-600"
                           }`}
                         >
-                          <span className={`w-[30px] sm:w-10 text-[9.5px] sm:text-[10px] font-bold shrink-0 whitespace-nowrap ${labelColorClass}`}>
-                            {isThai ? `ชั้น ${lv}` : `L${lv}`}
+                          3
+                        </span>
+                        <span>
+                          {hasSelectedInboundDoor
+                            ? isThai
+                              ? `เลือกแถว (${inboundBuilding}):`
+                              : `Step 3: Select Row in Door ${inboundBuilding}:`
+                            : isThai
+                            ? "เลือกแถว:"
+                            : "Step 3: Select Row:"}
+                        </span>
+                      </label>
+                      {!hasSelectedInboundDoor ? (
+                        <div className="px-2.5 py-1.5 sm:py-2 rounded-[4px] border border-dashed border-slate-300 dark:border-slate-700 bg-white/60 dark:bg-[#0f1c33]/60 text-[10.5px] sm:text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                          <Info size={13} className="text-amber-500 shrink-0" />
+                          <span>
+                            {isThai
+                              ? "กรุณาเลือกอาคาร/ประตูในขั้นตอนที่ 2 ก่อน เพื่อเลือกแถว"
+                              : "Select a Building/Door in Step 2 first to pick a Row."}
                           </span>
-                          <div
-                            className="flex flex-1 min-w-0 items-center justify-center sm:flex-none sm:justify-start gap-[2px] sm:gap-1 flex-nowrap sm:flex-wrap sm:pl-[var(--tier-indent)]"
-                            style={{ "--tier-indent": `${indentPx}px` } as React.CSSProperties}
-                          >
-                            {Array.from({ length: lvInfo.capacity }, (_, i) => i + 1).map((slotNum) => {
-                              const isUsed = lvInfo.occupiedSlots.includes(slotNum);
-                              const isSupported = lv === 1 || lvInfo.supportedSlots.includes(slotNum);
-                              const isSelectedSlot = Boolean(
-                                selectedInboundCoords &&
-                                  selectedInboundCoords.matchesCurrentRow &&
-                                  selectedInboundCoords.validLevel === lv &&
-                                  selectedInboundCoords.seq === slotNum
-                              );
-                              const isNextTarget =
-                                inboundRowOccupancy.recommendedLevel === lv &&
-                                inboundRowOccupancy.recommendedSeq === slotNum &&
-                                isSupported;
-                              const isLockedSlot = lv >= 2 && !isUsed && !isSupported;
-                              const missingBase =
-                                lowerInfo !== null
-                                  ? [slotNum, slotNum + 1].filter(
-                                      (s) => !lowerInfo.occupiedSlots.includes(s)
-                                    )
-                                  : [];
-
-                              const slotStateClass = isSelectedSlot
-                                ? isValidationValid
-                                  ? "bg-fuchsia-600 text-white border-fuchsia-300 ring-[1.5px] sm:ring-2 ring-fuchsia-400/90 sm:ring-fuchsia-400/75 ring-offset-1 ring-offset-white dark:ring-offset-[#111e38] shadow-[0_0_8px_rgba(217,70,239,0.65)] sm:shadow-sm scale-105 z-10 cursor-pointer"
-                                  : "bg-red-600 text-white border-red-300 ring-[1.5px] sm:ring-2 ring-red-400/90 sm:ring-red-400/75 ring-offset-1 ring-offset-white dark:ring-offset-[#111e38] shadow-[0_0_8px_rgba(239,68,68,0.65)] sm:shadow-sm scale-105 z-10 cursor-pointer"
-                                : isNextTarget
-                                ? "bg-emerald-600 text-white border-emerald-400 ring-2 ring-emerald-500/30 cursor-pointer"
-                                : isUsed
-                                ? "bg-sky-600 text-white border-sky-500 cursor-pointer"
-                                : isSupported
-                                ? readySlotClass
-                                : "bg-slate-200/80 sm:bg-slate-100/70 dark:bg-[#132240] dark:sm:bg-[#091224] text-slate-600 sm:text-slate-400/70 dark:text-slate-200/95 dark:sm:text-slate-400/70 border-dashed border-slate-500 sm:border-slate-300 dark:border-slate-400/85 dark:sm:border-slate-700 cursor-not-allowed opacity-100 sm:opacity-65";
-
-                              return (
-                                <button
-                                  key={`L${lv}-${slotNum}`}
-                                  type="button"
-                                  aria-pressed={isSelectedSlot}
-                                  aria-disabled={isLockedSlot}
-                                  onClick={() => {
-                                    if (lv >= 2 && !isSupported) {
-                                      playBeep("error");
-                                      showToast(
-                                        isThai
-                                          ? `ไม่สามารถวางชั้นที่ ${lv} ลูกที่ ${slotNum} (${inboundRowOccupancy.door}/${inboundRowOccupancy.row}/${lv}/${slotNum}) ได้ — ต้องมีฐานชั้นที่ ${lv - 1} ลูกที่ ${slotNum} และลูกที่ ${slotNum + 1} รองรับก่อน (ยังขาดลูกที่ ${missingBase.join(" และ ")})`
-                                          : `Cannot place on Level ${lv} Slot ${slotNum} — requires Level ${lv - 1} base coils #${slotNum} and #${slotNum + 1}`,
-                                        "error"
-                                      );
-                                      focusInboundBatchInput();
-                                      return;
-                                    }
-                                    const nextLoc = `${inboundRowOccupancy.door}/${inboundRowOccupancy.row}/${lv}/${slotNum}`;
-                                    setInboundLevel(lv);
-                                    setInboundManualLocationOverride(nextLoc);
-                                    setInboundLocation(nextLoc);
-                                    focusInboundBatchInput();
-                                  }}
-                                  title={
-                                    isSelectedSlot
-                                      ? isThai
-                                        ? `กำลังเลือก: ${inboundRowOccupancy.door}/${inboundRowOccupancy.row}/${lv}/${slotNum} (ชั้น ${lv} ลำดับ ${slotNum})`
-                                        : `Selected: ${inboundRowOccupancy.door}/${inboundRowOccupancy.row}/${lv}/${slotNum}`
-                                      : isLockedSlot
-                                      ? isThai
-                                        ? `วางไม่ได้: ชั้น ${lv} ลูกที่ ${slotNum} ต้องมีฐานชั้น ${lv - 1} ลูกที่ ${slotNum} และลูกที่ ${slotNum + 1} รองรับก่อน`
-                                        : `Locked: L${lv} #${slotNum} requires L${lv - 1} #${slotNum} & #${slotNum + 1}`
-                                      : `${inboundRowOccupancy.door}/${inboundRowOccupancy.row}/${lv}/${slotNum}`
-                                  }
-                                  style={
-                                    {
-                                      "--slot-w-mobile": `calc((100% - ${(maxBaseCount - 1) * 2}px) / ${maxBaseCount})`,
-                                    } as React.CSSProperties
-                                  }
-                                  className={`relative shrink-0 w-[var(--slot-w-mobile)] max-w-[26px] sm:w-7 sm:max-w-none h-[22px] sm:h-6 rounded-[4px] sm:rounded text-[9.5px] sm:text-[10px] leading-none font-mono font-black border transition-all inline-flex items-center justify-center ${slotStateClass}`}
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {INBOUND_QUICK_ROWS.map((r) => {
+                            const rowNum = parseInt(r, 10);
+                            const isRowActive = hasSelectedInboundRow && inboundRow.toUpperCase() === r;
+                            const countInRow = inboundSelectedDoorRowCounts[rowNum] || 0;
+                            return (
+                              <button
+                                key={r}
+                                type="button"
+                                onClick={() => handleSelectInboundRow(r)}
+                                className={`min-w-[50px] h-[36px] px-2 rounded-[4px] !text-[11.5px] font-bold border transition-colors cursor-pointer flex flex-col items-center justify-center leading-tight ${
+                                  isRowActive
+                                    ? "bg-emerald-600 text-white border-emerald-500 shadow-xs ring-1 ring-emerald-500/25"
+                                    : "bg-white dark:bg-[#111e38] text-slate-700 dark:text-slate-200 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-emerald-400"
+                                }`}
+                              >
+                                <span>{isThai ? `แถว ${r}` : `R${r}`}</span>
+                                <span
+                                  className={`text-[9px] font-semibold ${
+                                    isRowActive
+                                      ? "text-emerald-100"
+                                      : countInRow > 0
+                                      ? "text-sky-600 dark:text-sky-400"
+                                      : "text-slate-400"
+                                  }`}
                                 >
-                                  {slotNum}
-                                  {isSelectedSlot && isNextTarget && isValidationValid && (
-                                    <span
-                                      className="absolute -top-[3px] -right-[3px] sm:-top-1 sm:-right-1 w-[7px] h-[7px] sm:w-2 sm:h-2 rounded-full bg-emerald-400 border border-white dark:border-[#111e38]"
-                                      title={isThai ? "ตรงกับตำแหน่งถัดไป" : "Auto next slot"}
-                                    />
-                                  )}
-                                  {isSelectedSlot && isUsed && isValidationValid && (
-                                    <span
-                                      className="absolute -top-[3px] -right-[3px] sm:-top-1 sm:-right-1 w-[7px] h-[7px] sm:w-2 sm:h-2 rounded-full bg-sky-300 border border-white dark:border-[#111e38]"
-                                      title={isThai ? "ช่องนี้มีม้วนอยู่แล้ว" : "Slot already occupied"}
-                                    />
-                                  )}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      );
-                    })}
-
-                    {/* Selected Coordinate Summary Strip */}
-                    {!selectedInboundCoords ? (
-                      <div className="mt-1 px-2 py-1.5 sm:px-2.5 sm:py-1.5 rounded-lg border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/80 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 text-[10px] sm:text-[11px]">
-                        <div className="flex flex-wrap items-center gap-1 sm:gap-1.5">
-                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] sm:text-[10px] font-black bg-amber-500 text-white">
-                            <MapPin size={10} />
-                            {isThai ? "รอเลือกชั้น/ช่อง" : "Select Level/Slot"}
-                          </span>
-                          <span className="font-bold">
-                            {isThai
-                              ? `ประตู ${inboundRowOccupancy.door} · แถว ${inboundRowOccupancy.row} — กรุณาเลือกชั้นด้านบน หรือคลิกช่องที่ต้องการบนผัง`
-                              : `Door ${inboundRowOccupancy.door} · Row ${inboundRowOccupancy.row} — Select a level above or click a slot on the map`}
-                          </span>
-                        </div>
-                        {!inboundRowOccupancy.isRowCompletelyFull && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setInboundLevel(inboundRowOccupancy.recommendedLevel);
-                              setInboundManualLocationOverride(null);
-                              focusInboundBatchInput();
-                            }}
-                            className="text-[10px] sm:text-[10.5px] font-extrabold underline text-emerald-700 dark:text-emerald-300 hover:opacity-80 cursor-pointer"
-                          >
-                            {isThai
-                              ? `ใช้ตำแหน่งแนะนำ (${inboundRowOccupancy.recommendedLocation})`
-                              : `Use Recommended (${inboundRowOccupancy.recommendedLocation})`}
-                          </button>
-                        )}
-                      </div>
-                    ) : (
-                      <div
-                        className={`mt-1 px-2 py-1.5 sm:px-2.5 sm:py-1.5 rounded-lg border flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 text-[10px] sm:text-[11px] ${
-                          inboundPlacementValidation && !inboundPlacementValidation.valid
-                            ? "bg-red-50/90 dark:bg-red-950/35 border-red-200 dark:border-red-800/80 text-red-700 dark:text-red-300"
-                            : "bg-fuchsia-50/90 dark:bg-fuchsia-950/30 border-fuchsia-300/80 dark:border-fuchsia-700/70 text-fuchsia-900 dark:text-fuchsia-100"
-                        }`}
-                      >
-                        <div className="flex flex-wrap items-center gap-1 sm:gap-1.5">
-                          <span
-                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] sm:text-[10px] font-black text-white ${
-                              inboundPlacementValidation && !inboundPlacementValidation.valid
-                                ? "bg-red-600"
-                                : "bg-fuchsia-600"
-                            }`}
-                          >
-                            <MapPin size={10} />
-                            {isThai ? "กำลังเลือก" : "Selected"}
-                          </span>
-                          <span className="font-mono font-black text-[11px] sm:text-xs">
-                            {selectedInboundCoords.fullCode}
-                          </span>
-                          <span className="text-[9.5px] sm:text-[10.5px] opacity-90">
-                            {isThai
-                              ? `(ประตู ${selectedInboundCoords.door} · แถว ${selectedInboundCoords.row} · ชั้น ${selectedInboundCoords.level} · ลำดับ ${selectedInboundCoords.seq ?? "-"})`
-                              : `(Door ${selectedInboundCoords.door} · Row ${selectedInboundCoords.row} · L${selectedInboundCoords.level} · #${selectedInboundCoords.seq ?? "-"})`}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          {inboundPlacementValidation && !inboundPlacementValidation.valid ? (
-                            <>
-                              <span className="px-1.5 py-0.5 rounded bg-red-600/15 text-red-700 dark:text-red-300 text-[10px] font-extrabold">
-                                {isThai ? "พิกัดไม่ผ่านเงื่อนไข" : "Invalid Slot"}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setInboundLevel(inboundRowOccupancy.recommendedLevel);
-                                  setInboundManualLocationOverride(null);
-                                  focusInboundBatchInput();
-                                }}
-                                className="text-[10px] font-extrabold underline text-red-700 dark:text-red-200 hover:opacity-80 cursor-pointer"
-                              >
-                                {isThai
-                                  ? `ใช้พิกัดแนะนำ (${inboundPlacementValidation.recommendedLocation})`
-                                  : `Use Recommended (${inboundPlacementValidation.recommendedLocation})`}
+                                  {countInRow > 0
+                                    ? isThai
+                                      ? `${countInRow} ม้วน`
+                                      : `${countInRow}`
+                                    : isThai
+                                    ? "ว่าง"
+                                    : "Empty"}
+                                </span>
                               </button>
-                            </>
-                          ) : selectedInboundCoords.isOccupiedSlot ? (
-                            <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-700 dark:text-sky-300 text-[10px] font-extrabold">
-                              {isThai ? "ช่องนี้มีม้วนอยู่แล้ว" : "Occupied"}
-                            </span>
-                          ) : selectedInboundCoords.isAutoRecommended ? (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[10px] font-extrabold">
-                              {isThai ? "ตำแหน่งถัดไปอัตโนมัติ" : "Auto Next"}
-                            </span>
-                          ) : (
-                            <>
-                              <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/20 text-fuchsia-700 dark:text-fuchsia-300 text-[10px] font-extrabold">
-                                {isThai ? "เลือกช่องเอง" : "Custom Slot"}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setInboundLevel(inboundRowOccupancy.recommendedLevel);
-                                  setInboundManualLocationOverride(null);
-                                  focusInboundBatchInput();
-                                }}
-                                className="text-[10px] font-extrabold underline text-emerald-700 dark:text-emerald-300 hover:opacity-80 cursor-pointer"
-                              >
-                                {isThai
-                                  ? `กลับตำแหน่งถัดไป (${inboundRowOccupancy.recommendedLocation})`
-                                  : `Use Next (${inboundRowOccupancy.recommendedLocation})`}
-                              </button>
-                            </>
-                          )}
+                            );
+                          })}
+                          <input
+                            type="text"
+                            value={inboundRow}
+                            onChange={(e) => handleSelectInboundRow(e.target.value)}
+                            placeholder={isThai ? "ระบุแถว..." : "Row..."}
+                            className="w-20 h-[36px] px-2 rounded-[4px] !text-[11.5px] font-mono font-bold border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#111e38] text-slate-900 dark:text-white"
+                            title={isThai ? "พิมพ์เลขแถวเองได้" : "Type custom row"}
+                          />
                         </div>
-                        {inboundPlacementValidation && !inboundPlacementValidation.valid && (
-                          <div className="w-full pt-1 border-t border-red-200/70 dark:border-red-800/60 flex items-start gap-1.5 text-[10.5px] font-bold">
-                            <AlertTriangle size={13} className="shrink-0 mt-0.5 text-red-500" />
-                            <span>
-                              {isThai
-                                ? inboundPlacementValidation.reasonTh
-                                : inboundPlacementValidation.reasonEn}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                      )}
+                    </div>
 
-                    <p className="text-[10px] text-slate-500 dark:text-slate-400 pt-0.5 flex items-center gap-1">
-                      <ShieldCheck size={11} className="text-indigo-500 shrink-0" />
-                      <span>
-                        {isThai
-                          ? `จำกัดความสูงสูงสุด ${MAX_STACK_LEVEL} ชั้น · การวางชั้น 2–${MAX_STACK_LEVEL} ลูกที่ k ต้องมีฐานชั้นล่างลูกที่ k และ k+1 รองรับครบทั้ง 2 ลูก`
-                          : `Max ${MAX_STACK_LEVEL} levels · Upper levels (L2–L${MAX_STACK_LEVEL}) slot k require BOTH lower-level coils #k and #(k+1).`}
-                      </span>
-                    </p>
-                  </div>
-                </div>
+                    {/* STEP 4: Select Zone (A, B, C) */}
+                    <div className="pt-2 border-t border-[#e5eaee] dark:border-[#1e3a5f]/80 space-y-2">
+                      <label className="text-[11.5px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 flex-nowrap whitespace-nowrap">
+                        <span
+                          className={`w-4 h-4 rounded-full text-white text-[10px] font-bold inline-flex items-center justify-center shrink-0 ${
+                            hasSelectedInboundRow ? "bg-emerald-600" : "bg-slate-400 dark:bg-slate-600"
+                          }`}
+                        >
+                          4
+                        </span>
+                        <Layers
+                          size={13}
+                          className={`shrink-0 ${hasSelectedInboundRow ? "text-emerald-500" : "text-slate-400"}`}
+                        />
+                        <span>
+                          {hasSelectedInboundRow
+                            ? isThai
+                              ? `เลือกโซน (ประตู ${inboundBuilding} แถว ${inboundRow} — มี 3 โซน A, B, C):`
+                              : `Step 4: Select Zone (${inboundBuilding}/${inboundRow} — A, B, C):`
+                            : isThai
+                            ? "เลือกโซน (A, B, C):"
+                            : "Step 4: Select Zone (A, B, C):"}
+                        </span>
+                      </label>
+
+                      {!hasSelectedInboundRow ? (
+                        <div className="px-2.5 py-1.5 sm:py-2 rounded-[4px] border border-dashed border-slate-300 dark:border-slate-700 bg-white/60 dark:bg-[#0f1c33]/60 text-[10.5px] sm:text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                          <Info size={13} className="text-amber-500 shrink-0" />
+                          <span>
+                            {!hasSelectedInboundDoor
+                              ? isThai
+                                ? "กรุณาเลือกอาคาร/ประตู (ขั้นตอนที่ 2) และแถว (ขั้นตอนที่ 3) ก่อน"
+                                : "Select a Door (Step 2) and Row (Step 3) first."
+                              : isThai
+                              ? `กรุณาเลือกแถวของประตู ${inboundBuilding} (ขั้นตอนที่ 3) ก่อน เพื่อเลือกโซน A, B หรือ C`
+                              : `Select a Row in Door ${inboundBuilding} (Step 3) first to pick Zone A, B, or C.`}
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-3 gap-2">
+                          {COIL_ROW_ZONES.map((zone) => {
+                            const isSelected = inboundZone === zone;
+                            const zoneCount = inboundSelectedRowZoneCounts[zone] || 0;
+                            const previewCode = buildCoilZoneLocation(inboundBuilding, inboundRow, zone);
+                            return (
+                              <button
+                                key={zone}
+                                type="button"
+                                data-testid={`inbound-zone-btn-${zone}`}
+                                onClick={() => handleSelectInboundZone(zone)}
+                                className={`py-2.5 px-3 rounded-[6px] border transition-all cursor-pointer flex flex-col items-center justify-center gap-0.5 ${
+                                  isSelected
+                                    ? "bg-emerald-600 text-white border-emerald-500 shadow-sm ring-2 ring-emerald-500/25"
+                                    : "bg-white dark:bg-[#111e38] text-slate-800 dark:text-slate-100 border-[#d9e0e5] dark:border-[#1e3a5f] hover:border-emerald-400 hover:bg-emerald-50/40 dark:hover:bg-emerald-950/20"
+                                }`}
+                              >
+                                <span className="text-[14px] sm:text-[15px] font-black tracking-wide leading-tight">
+                                  {isThai ? `โซน ${zone}` : `Zone ${zone}`}
+                                </span>
+                                <span
+                                  className={`font-mono text-[10.5px] font-bold ${
+                                    isSelected
+                                      ? "text-emerald-100"
+                                      : "text-slate-500 dark:text-slate-400"
+                                  }`}
+                                >
+                                  {previewCode}
+                                </span>
+                                <span
+                                  className={`text-[10px] font-semibold mt-0.5 px-1.5 py-0.5 rounded-[3px] leading-none ${
+                                    isSelected
+                                      ? "bg-white/20 text-white"
+                                      : zoneCount > 0
+                                      ? "bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300"
+                                      : "bg-slate-100 dark:bg-[#0a1428] text-slate-400"
+                                  }`}
+                                >
+                                  {zoneCount > 0
+                                    ? isThai
+                                      ? `${zoneCount} ม้วน`
+                                      : `${zoneCount} coils`
+                                    : isThai
+                                    ? "ว่าง"
+                                    : "Empty"}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
                   </>
                 )}
+
+                {/* FINAL ACTION: Summary + Prominent Save Button */}
+                <div className="pt-2.5 border-t border-[#d9e0e5] dark:border-[#1e3a5f] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px]">
+                    <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                      <Barcode size={13} className={inboundScanInput.trim() ? "text-emerald-500" : "text-slate-400"} />
+                      <span className="font-semibold">{isThai ? "Batch:" : "Batch:"}</span>
+                      <span
+                        className={`font-mono font-black ${
+                          inboundScanInput.trim()
+                            ? "text-emerald-700 dark:text-emerald-300"
+                            : "text-slate-400 dark:text-slate-500"
+                        }`}
+                      >
+                        {inboundScanInput.trim() || (isThai ? "รอสแกน..." : "Pending...")}
+                      </span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                      <MapPin size={13} className={isInboundLocationComplete ? "text-emerald-500" : "text-slate-400"} />
+                      <span className="font-semibold">{isThai ? "ตำแหน่ง:" : "Location:"}</span>
+                      <span
+                        className={`font-mono font-black ${
+                          isInboundLocationComplete
+                            ? "text-emerald-700 dark:text-emerald-300"
+                            : "text-slate-400 dark:text-slate-500"
+                        }`}
+                      >
+                        {effectiveInboundLocation || (isThai ? "ยังไม่ครบ" : "Incomplete")}
+                      </span>
+                    </span>
+                  </div>
+
+                  <button
+                    type="submit"
+                    data-testid="inbound-save-btn"
+                    className={`h-[40px] sm:h-[36px] px-5 rounded-[5px] !text-[13px] font-extrabold leading-none flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap shadow-xs ${
+                      inboundScanInput.trim() && isInboundLocationComplete
+                        ? "bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white ring-2 ring-emerald-500/20"
+                        : "bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-300 dark:border-slate-700 hover:bg-slate-300/70 dark:hover:bg-slate-700/70"
+                    }`}
+                  >
+                    <CheckCircle2 size={15} className="shrink-0" />
+                    <span>
+                      {inboundScanInput.trim() && isInboundLocationComplete
+                        ? isThai
+                          ? `บันทึกรับเข้า (${effectiveInboundLocation})`
+                          : `Save Inbound (${effectiveInboundLocation})`
+                        : isThai
+                        ? "บันทึกรับเข้า"
+                        : "Save Inbound"}
+                    </span>
+                  </button>
+                </div>
               </div>
-                </>
-              )}
-            </div>
+            </form>
           </div>
 
           {/* Recent Inbound Coils Table (4 Columns: วัน-เวลารับเข้า, Batch, Location, สถานะ — Available & Scanned only, 20 items/page) */}
@@ -21407,9 +20689,63 @@ export const CoilManagement: React.FC<CoilManagementProps> = ({
                 if (activeMode === "inbound") {
                   const rawInbound = String(decodedText || "")
                     .replace(/[\x00-\x1F\x7F\u200B-\u200D\uFEFF]/g, "")
+                    .trim()
                     .toUpperCase();
-                  setInboundScanInput(rawInbound.slice(0, 10));
-                  handleInboundSubmit(undefined, rawInbound);
+                  if (!rawInbound) return;
+                  if (rawInbound.length > 10 || !/^[A-Z0-9]{1,10}$/.test(rawInbound)) {
+                    playBeep("error");
+                    showToast(
+                      isThai
+                        ? `รูปแบบรหัส Batch ไม่ถูกต้อง (${rawInbound}) — รับเฉพาะ A-Z, 0-9 ไม่เกิน 10 หลัก`
+                        : `Invalid Batch format (${rawInbound}) — only A-Z, 0-9 up to 10 chars`,
+                      "error"
+                    );
+                    return;
+                  }
+                  let resolvedCode = rawInbound;
+                  let existingRec = coilStock.find((c) => c.batch.toUpperCase() === rawInbound);
+                  if (!existingRec && !coilSapMap.has(rawInbound)) {
+                    const byCoilNo = coilStock.find(
+                      (c) => c.coilNo && c.coilNo !== "-" && c.coilNo.toUpperCase() === rawInbound
+                    );
+                    if (byCoilNo) {
+                      existingRec = byCoilNo;
+                      resolvedCode = byCoilNo.batch.toUpperCase();
+                    }
+                  }
+                  const alreadyIn = Boolean(
+                    inFlightInboundBatchesRef.current.has(resolvedCode) ||
+                      (existingRec &&
+                        (hasAssignedWarehouseLocation(existingRec.location) ||
+                          existingRec.status === "staged" ||
+                          existingRec.status === "issued"))
+                  );
+                  if (alreadyIn) {
+                    playBeep("error");
+                    const existingLoc =
+                      existingRec && hasAssignedWarehouseLocation(existingRec.location)
+                        ? existingRec.location
+                        : "-";
+                    showToast(
+                      isThai
+                        ? `Batch ${resolvedCode} เคยรับเข้าแล้ว (${existingLoc}) ห้ามสแกนรับเข้าซ้ำ`
+                        : `Batch ${resolvedCode} was already received (${existingLoc}). Duplicate blocked.`,
+                      "error"
+                    );
+                    return;
+                  }
+                  setInboundScanInput(resolvedCode);
+                  playBeep("success");
+                  showToast(
+                    isInboundLocationComplete
+                      ? isThai
+                        ? `สแกน Batch ${resolvedCode} แล้ว — กดปุ่ม "บันทึกรับเข้า (${effectiveInboundLocation})"`
+                        : `Scanned Batch ${resolvedCode} — press Save (${effectiveInboundLocation})`
+                      : isThai
+                      ? `สแกน Batch ${resolvedCode} แล้ว — เลือก อาคาร/ประตู → แถว → โซน (A/B/C) แล้วกดบันทึก`
+                      : `Scanned Batch ${resolvedCode} — select Door → Row → Zone (A/B/C) and press Save`,
+                    "info"
+                  );
                   return;
                 }
                 if (activeMode === "relocate_layout" && relocateCameraTarget === "location") {
