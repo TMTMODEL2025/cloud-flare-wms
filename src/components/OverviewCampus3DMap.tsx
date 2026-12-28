@@ -6,6 +6,8 @@ import {
   RotateCcw,
   ChevronDown,
   ChevronUp,
+  ChevronLeft,
+  ChevronRight,
   MoveHorizontal,
   ZoomIn,
   ZoomOut,
@@ -67,6 +69,8 @@ interface TooltipState {
 
 interface PanUiState {
   canPan: boolean;
+  canPanLeft: boolean;
+  canPanRight: boolean;
   zoom: number;
 }
 
@@ -125,6 +129,7 @@ const LEGEND_ITEMS = [
 ];
 
 // Pre-allocated scratch math helpers (zero GC inside render loop)
+const _scratchVec = new THREE.Vector3();
 const _scratchColor = new THREE.Color();
 const _hoverBorderColor = new THREE.Color("#0ea5e9");
 const _selectedBorderColor = new THREE.Color("#f59e0b");
@@ -201,12 +206,15 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
   const [mapTextureReady, setMapTextureReady] = useState(false);
   const [panUiState, setPanUiState] = useState<PanUiState>({
     canPan: false,
+    canPanLeft: false,
+    canPanRight: false,
     zoom: FIXED_CAMPUS_CAMERA.minZoom,
   });
 
-  // Refs for Three.js imperative engine
+  // Refs for Three.js imperative engine & direct DOM label projection
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const labelRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const rigsRef = useRef<Map<CampusBuildingId, BuildingMeshRig>>(new Map());
   const hoveredIdRef = useRef<CampusBuildingId | null>(null);
   const selectedIdRef = useRef<CampusBuildingId | null>(null);
@@ -671,16 +679,23 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
 
       let lastSyncedUi: PanUiState = {
         canPan: false,
+        canPanLeft: false,
+        canPanRight: false,
         zoom: FIXED_CAMPUS_CAMERA.minZoom,
       };
       const syncPanUiState = (force = false) => {
+        const edgeEps = 0.2;
         const next: PanUiState = {
           canPan: panMetrics.canPan,
+          canPanLeft: panMetrics.canPan && currentPanX > -panMetrics.maxPanX + edgeEps,
+          canPanRight: panMetrics.canPan && currentPanX < panMetrics.maxPanX - edgeEps,
           zoom: Math.round(targetZoom * 100) / 100,
         };
         if (
           force ||
           next.canPan !== lastSyncedUi.canPan ||
+          next.canPanLeft !== lastSyncedUi.canPanLeft ||
+          next.canPanRight !== lastSyncedUi.canPanRight ||
           next.zoom !== lastSyncedUi.zoom
         ) {
           lastSyncedUi = next;
@@ -694,6 +709,34 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
       raycaster.layers.set(1);
       const pointerNdc = new THREE.Vector2();
       let lastRayTime = 0;
+
+      const projectLabels = () => {
+        const w = container.clientWidth;
+        const h = container.clientHeight;
+        if (w <= 0 || h <= 0) return;
+
+        rigs.forEach((rig) => {
+          const el = labelRefs.current[rig.id];
+          if (!el) return;
+          _scratchVec.set(
+            rig.worldX,
+            rig.labelAnchorY + rig.currentRoofLift,
+            rig.worldZ
+          );
+          _scratchVec.project(camera);
+          const visible = _scratchVec.z >= -1 && _scratchVec.z <= 1;
+          if (!visible) {
+            el.style.opacity = "0";
+            el.style.pointerEvents = "none";
+            return;
+          }
+          const px = (_scratchVec.x * 0.5 + 0.5) * w;
+          const py = (-_scratchVec.y * 0.5 + 0.5) * h;
+          el.style.opacity = "1";
+          el.style.pointerEvents = "auto";
+          el.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) translate(-50%, -100%)`;
+        });
+      };
 
       // Coalesced on-demand render scheduler with WebGL fenceSync pacing on software GL
       let rafId = 0;
@@ -794,6 +837,7 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
         });
 
         renderer.render(scene, camera);
+        projectLabels();
 
         if (isSoftwareGl && gl2 && typeof gl2.fenceSync === "function") {
           const sync = gl2.fenceSync(gl2.SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -1196,6 +1240,86 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
             {/* Isolated WebGL Canvas Mount — zero backdrop-filter inside */}
             <div ref={mountRef} className="absolute inset-0 w-full h-full" />
 
+            {/* Projected DOM Building Labels (positioned via direct transform in RAF) */}
+            <div className="absolute inset-0 pointer-events-none overflow-hidden">
+              {aggregation.buildings.map((b) => {
+                const isSelected = selectedId === b.placement.id;
+                const isHovered = hoveredId === b.placement.id;
+                return (
+                  <button
+                    key={b.placement.id}
+                    ref={(el) => {
+                      labelRefs.current[b.placement.id] = el;
+                    }}
+                    type="button"
+                    onClick={() => focusBuilding(b.placement.id)}
+                    onMouseEnter={() => setHoveredId(b.placement.id)}
+                    onMouseLeave={() => setHoveredId((prev) => (prev === b.placement.id ? null : prev))}
+                    style={{
+                      opacity: 0,
+                      borderColor: isSelected
+                        ? "#f59e0b"
+                        : isHovered
+                        ? "#0ea5e9"
+                        : b.statusColorHex,
+                    }}
+                    className={`absolute left-0 top-0 pointer-events-auto cursor-pointer rounded-md border px-2 py-1 text-left shadow-md transition-colors duration-150 ${
+                      isSelected
+                        ? "bg-slate-900 text-white"
+                        : "bg-white/95 text-slate-900 hover:bg-slate-900 hover:text-white dark:bg-slate-900/95 dark:text-slate-100"
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 whitespace-nowrap">
+                      <span
+                        className="inline-block w-2 h-2 rounded-xs shrink-0"
+                        style={{ backgroundColor: b.statusColorHex }}
+                      />
+                      <span className="!text-[11px] font-bold !leading-none">
+                        {b.placement.nameTh}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex items-center justify-between gap-2 whitespace-nowrap tabular-nums">
+                      <span className="!text-[10.5px] font-semibold opacity-90 !leading-none">
+                        {formatTons(b.usedTons, 0)} ตัน
+                      </span>
+                      <span
+                        className="!text-[10.5px] font-bold !leading-none"
+                        style={{ color: isSelected ? "#fbbf24" : b.statusColorHex }}
+                      >
+                        {b.occupancyPct}%
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Left / Right Pan Controls — appear automatically when campus overflows viewport width */}
+            {panUiState.canPanLeft && (
+              <button
+                type="button"
+                data-testid="campus-map-pan-left-edge"
+                onClick={() => nudgePan(-1)}
+                title="เลื่อนแผนที่ไปทางซ้าย"
+                aria-label="เลื่อนแผนที่ไปทางซ้าย"
+                className="absolute left-2.5 top-1/2 -translate-y-1/2 z-10 w-9 h-9 rounded-full border border-slate-300 dark:border-slate-600 bg-white/95 dark:bg-slate-900/95 text-slate-700 dark:text-slate-100 hover:bg-[#087eaf] hover:border-[#087eaf] hover:text-white shadow-md flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <ChevronLeft size={18} />
+              </button>
+            )}
+            {panUiState.canPanRight && (
+              <button
+                type="button"
+                data-testid="campus-map-pan-right-edge"
+                onClick={() => nudgePan(1)}
+                title="เลื่อนแผนที่ไปทางขวา"
+                aria-label="เลื่อนแผนที่ไปทางขวา"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 z-10 w-9 h-9 rounded-full border border-slate-300 dark:border-slate-600 bg-white/95 dark:bg-slate-900/95 text-slate-700 dark:text-slate-100 hover:bg-[#087eaf] hover:border-[#087eaf] hover:text-white shadow-md flex items-center justify-center cursor-pointer transition-colors"
+              >
+                <ChevronRight size={18} />
+              </button>
+            )}
+
             {!mapTextureReady && (
               <div className="absolute top-3 left-3 px-2.5 py-1 rounded bg-white/92 dark:bg-slate-900/92 border border-slate-200 dark:border-slate-700 !text-[11px] text-slate-600 dark:text-slate-300 shadow-sm pointer-events-none">
                 กำลังโหลดภาพแผนที่จริง...
@@ -1203,7 +1327,7 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
             )}
           </>
         ) : (
-          /* Graceful 2D Interactive Fallback with horizontal scroll — unobstructed hotspots only (hover/click for details) */
+          /* Graceful 2D Interactive Fallback with horizontal scroll if WebGL unavailable or lost */
           <div className="relative w-full h-full overflow-x-auto overflow-y-hidden bg-slate-900">
             <div className="relative h-full min-w-[760px] w-full">
               <img
@@ -1211,44 +1335,47 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
                 alt="ผังอาคารคลังสินค้า"
                 className="w-full h-full object-cover opacity-90"
               />
-              {aggregation.buildings.map((b) => {
-                const isActive = hoveredId === b.placement.id || selectedId === b.placement.id;
-                return (
-                  <button
-                    key={b.placement.id}
-                    type="button"
-                    aria-label={b.placement.nameTh}
-                    onClick={() => setSelectedId(b.placement.id)}
-                    onMouseEnter={(e) => {
-                      const rect = wrapperRef.current?.getBoundingClientRect();
-                      if (rect) {
-                        setHoveredId(b.placement.id);
-                        setTooltip({
-                          buildingId: b.placement.id,
-                          x: e.clientX - rect.left,
-                          y: e.clientY - rect.top,
-                        });
-                      }
-                    }}
-                    onMouseLeave={() => {
-                      setHoveredId(null);
-                      setTooltip(null);
-                    }}
-                    style={{
-                      left: `${b.placement.u * 100}%`,
-                      top: `${b.placement.v * 100}%`,
-                      width: `${Math.max(4, (b.placement.width / CAMPUS_MAP_WORLD_WIDTH) * 100)}%`,
-                      height: `${Math.max(5, (b.placement.depth / CAMPUS_MAP_WORLD_DEPTH) * 100)}%`,
-                      borderColor: isActive ? "#0ea5e9" : b.statusColorHex,
-                      backgroundColor: isActive
-                        ? `${b.statusColorHex}55`
-                        : `${b.statusColorHex}28`,
-                      transform: `translate(-50%, -50%) rotate(${-b.placement.rotY}rad)`,
-                    }}
-                    className="absolute rounded-sm border-2 cursor-pointer transition-colors"
-                  />
-                );
-              })}
+              {aggregation.buildings.map((b) => (
+                <button
+                  key={b.placement.id}
+                  type="button"
+                  onClick={() => setSelectedId(b.placement.id)}
+                  onMouseEnter={(e) => {
+                    const rect = wrapperRef.current?.getBoundingClientRect();
+                    if (rect) {
+                      setHoveredId(b.placement.id);
+                      setTooltip({
+                        buildingId: b.placement.id,
+                        x: e.clientX - rect.left,
+                        y: e.clientY - rect.top,
+                      });
+                    }
+                  }}
+                  onMouseLeave={() => {
+                    setHoveredId(null);
+                    setTooltip(null);
+                  }}
+                  style={{
+                    left: `${b.placement.u * 100}%`,
+                    top: `${b.placement.v * 100}%`,
+                    borderColor: b.statusColorHex,
+                  }}
+                  className="absolute -translate-x-1/2 -translate-y-1/2 rounded-md border-2 bg-white/95 dark:bg-slate-900/95 px-2.5 py-1.5 shadow-lg cursor-pointer hover:scale-105 transition-transform"
+                >
+                  <div className="flex items-center gap-1.5 whitespace-nowrap">
+                    <span
+                      className="w-2.5 h-2.5 rounded-xs shrink-0"
+                      style={{ backgroundColor: b.statusColorHex }}
+                    />
+                    <span className="!text-[11px] font-bold text-slate-900 dark:text-slate-100 !leading-none">
+                      {b.placement.nameTh}
+                    </span>
+                  </div>
+                  <div className="mt-1 !text-[10.5px] font-semibold tabular-nums text-slate-600 dark:text-slate-300 !leading-none">
+                    {formatTons(b.usedTons, 0)} / {formatTons(b.maxCapacityTons, 0)} ตัน ({b.occupancyPct}%)
+                  </div>
+                </button>
+              ))}
             </div>
             <div className="sticky left-3 bottom-3 inline-block px-2.5 py-1 rounded bg-amber-50 border border-amber-200 text-amber-900 !text-[11px] font-medium">
               โหมดแผนที่ 2D (เลื่อนซ้าย-ขวาได้)
@@ -1336,9 +1463,43 @@ export const OverviewCampus3DMap: React.FC<OverviewCampus3DMapProps> = ({
           <div className="pointer-events-auto rounded-lg border border-slate-300/90 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 shadow-md overflow-hidden max-w-full">
             {!dockCollapsed ? (
               <div className="px-2.5 py-2 flex flex-wrap items-center gap-x-3 gap-y-2">
-                {/* Fixed-Angle Zoom & Center Controls (Drag left-right to pan; no 360° rotation) */}
+                {/* Fixed-Angle Horizontal Pan & Zoom Controls (No 360° Rotation) */}
                 {!showFallback2D && (
                   <div className="flex items-center gap-1">
+                    {panUiState.canPan && (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="campus-map-pan-left-btn"
+                          disabled={!panUiState.canPanLeft}
+                          onClick={() => nudgePan(-1)}
+                          title="เลื่อนซ้าย"
+                          className={`px-1.5 py-1 rounded border !text-[11px] !leading-none font-medium flex items-center gap-0.5 transition-colors ${
+                            panUiState.canPanLeft
+                              ? "bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+                              : "bg-slate-100 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/60 text-slate-400 dark:text-slate-500 cursor-not-allowed"
+                          }`}
+                        >
+                          <ChevronLeft size={12} />
+                          ซ้าย
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="campus-map-pan-right-btn"
+                          disabled={!panUiState.canPanRight}
+                          onClick={() => nudgePan(1)}
+                          title="เลื่อนขวา"
+                          className={`px-1.5 py-1 rounded border !text-[11px] !leading-none font-medium flex items-center gap-0.5 transition-colors ${
+                            panUiState.canPanRight
+                              ? "bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+                              : "bg-slate-100 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/60 text-slate-400 dark:text-slate-500 cursor-not-allowed"
+                          }`}
+                        >
+                          ขวา
+                          <ChevronRight size={12} />
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       disabled={panUiState.zoom <= FIXED_CAMPUS_CAMERA.minZoom}
