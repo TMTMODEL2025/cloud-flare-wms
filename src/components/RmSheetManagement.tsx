@@ -5495,8 +5495,14 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                           <th className="rm-col-right bg-[#edf7fb] dark:bg-sky-950/50 text-[#075985] dark:text-sky-300 border-l border-[#d9e0e5] dark:border-[#1e3a5f]">
                             {isThai ? "จำนวน (หน้างาน)" : "Stock Qty"}
                           </th>
-                          <th className="rm-col-right bg-[#edf7fb] dark:bg-sky-950/50 text-[#107e3e] dark:text-emerald-300 border-r border-[#d9e0e5] dark:border-[#1e3a5f]">
+                          <th className="rm-col-right bg-[#edf7fb] dark:bg-sky-950/50 text-[#107e3e] dark:text-emerald-300">
                             {isThai ? "น้ำหนัก (หน้างาน)" : "Stock Weight"}
+                          </th>
+                          <th className="rm-col-right bg-[#fef7ec] dark:bg-amber-950/40 text-[#92400e] dark:text-amber-300 border-l border-[#d9e0e5] dark:border-[#1e3a5f]">
+                            {isThai ? "ผลต่าง (จำนวน)" : "Qty Diff"}
+                          </th>
+                          <th className="rm-col-right bg-[#fef7ec] dark:bg-amber-950/40 text-[#92400e] dark:text-amber-300 border-r border-[#d9e0e5] dark:border-[#1e3a5f]">
+                            {isThai ? "ผลต่าง (น้ำหนัก)" : "Weight Diff"}
                           </th>
                           <th className="rm-col-right">
                             {isThai ? "ความสูงของกอง (มม.)" : "Stack Height (mm)"}
@@ -5621,7 +5627,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               )}
                             </td>
                             <td
-                              className={`rm-col-right font-mono font-bold tabular-nums bg-[#f4fafe] dark:bg-sky-950/20 border-r border-[#e5eaee] dark:border-[#1e3a5f] ${
+                              className={`rm-col-right font-mono font-bold tabular-nums bg-[#f4fafe] dark:bg-sky-950/20 ${
                                 r.scannedWeightKg !== null &&
                                 r.sapWeightKg !== null &&
                                 Math.abs(
@@ -5641,6 +5647,91 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                                 <span className="text-slate-400 font-normal">-</span>
                               )}
                             </td>
+                            {(() => {
+                              // กรณี Batch เดียวกันกระจายอยู่หลาย Location: แสดงผลต่างรวมที่แถวแรกที่มีค่า SAP เพื่อไม่นับซ้ำ
+                              const isSplitContinuation =
+                                r.compareStatus === "matched" &&
+                                r.sapQtyNum === null &&
+                                r.batchTotalScannedQty !== undefined;
+                              if (isSplitContinuation) {
+                                return (
+                                  <>
+                                    <td className="rm-col-right font-mono tabular-nums bg-[#fffdf8] dark:bg-amber-950/15 border-l border-[#e5eaee] dark:border-[#1e3a5f] text-slate-400">
+                                      -
+                                    </td>
+                                    <td className="rm-col-right font-mono tabular-nums bg-[#fffdf8] dark:bg-amber-950/15 border-r border-[#e5eaee] dark:border-[#1e3a5f] text-slate-400">
+                                      -
+                                    </td>
+                                  </>
+                                );
+                              }
+                              const effectiveStockQty =
+                                r.scannedQtyNum !== null
+                                  ? r.batchTotalScannedQty ?? r.scannedQtyNum
+                                  : 0;
+                              const effectiveStockWeight =
+                                r.scannedWeightKg !== null
+                                  ? r.batchTotalScannedWeightKg ?? r.scannedWeightKg
+                                  : 0;
+                              const diffQty = Number(
+                                (effectiveStockQty - (r.sapQtyNum ?? 0)).toFixed(2)
+                              );
+                              const diffWeight = Number(
+                                (effectiveStockWeight - (r.sapWeightKg ?? 0)).toFixed(3)
+                              );
+                              const isQtyZero = Math.abs(diffQty) < 0.001;
+                              const isWeightZero = Math.abs(diffWeight) < 0.01;
+                              const qtyClass = isQtyZero
+                                ? "text-[#107e3e] dark:text-emerald-400"
+                                : diffQty > 0
+                                ? "text-[#b45309] dark:text-amber-300"
+                                : "text-[#bb0000] dark:text-rose-400";
+                              const weightClass = isWeightZero
+                                ? "text-[#107e3e] dark:text-emerald-400"
+                                : diffWeight > 0
+                                ? "text-[#b45309] dark:text-amber-300"
+                                : "text-[#bb0000] dark:text-rose-400";
+                              return (
+                                <>
+                                  <td
+                                    className={`rm-col-right font-mono font-bold tabular-nums bg-[#fffdf8] dark:bg-amber-950/15 border-l border-[#e5eaee] dark:border-[#1e3a5f] ${qtyClass}`}
+                                    title={
+                                      isThai
+                                        ? "ผลต่างจำนวน = หน้างาน − SAP"
+                                        : "Qty Variance = Stock − SAP"
+                                    }
+                                  >
+                                    {isQtyZero
+                                      ? "0"
+                                      : `${diffQty > 0 ? "+" : ""}${diffQty.toLocaleString(
+                                          undefined,
+                                          {
+                                            minimumFractionDigits: 0,
+                                            maximumFractionDigits: 2,
+                                          }
+                                        )}`}
+                                  </td>
+                                  <td
+                                    className={`rm-col-right font-mono font-bold tabular-nums bg-[#fffdf8] dark:bg-amber-950/15 border-r border-[#e5eaee] dark:border-[#1e3a5f] ${weightClass}`}
+                                    title={
+                                      isThai
+                                        ? "ผลต่างน้ำหนัก = หน้างาน − SAP"
+                                        : "Weight Variance = Stock − SAP"
+                                    }
+                                  >
+                                    {isWeightZero
+                                      ? "0.00"
+                                      : `${diffWeight > 0 ? "+" : ""}${diffWeight.toLocaleString(
+                                          undefined,
+                                          {
+                                            minimumFractionDigits: 2,
+                                            maximumFractionDigits: 3,
+                                          }
+                                        )}`}
+                                  </td>
+                                </>
+                              );
+                            })()}
                             <td className="rm-col-right font-mono font-bold tabular-nums text-[#b45309] dark:text-amber-400">
                               {r.stackHeight > 0
                                 ? `${r.stackHeight.toLocaleString(undefined, {
@@ -5670,7 +5761,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         {totalItems === 0 && (
                           <tr>
                             <td
-                              colSpan={18}
+                              colSpan={20}
                               className="rm-col-center py-8 text-[13px] text-slate-400"
                             >
                               {isThai ? "ไม่มีข้อมูล" : "No records"}
@@ -5797,8 +5888,14 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                           <th className="rm-col-right bg-[#edf7fb] dark:bg-sky-950/50 text-[#075985] dark:text-sky-300 border-l border-[#d9e0e5] dark:border-[#1e3a5f]">
                             {isThai ? "จำนวน (หน้างาน)" : "Stock Qty"}
                           </th>
-                          <th className="rm-col-right bg-[#edf7fb] dark:bg-sky-950/50 text-[#107e3e] dark:text-emerald-300 border-r border-[#d9e0e5] dark:border-[#1e3a5f]">
+                          <th className="rm-col-right bg-[#edf7fb] dark:bg-sky-950/50 text-[#107e3e] dark:text-emerald-300">
                             {isThai ? "น้ำหนัก (หน้างาน)" : "Stock Weight"}
+                          </th>
+                          <th className="rm-col-right bg-[#fef7ec] dark:bg-amber-950/40 text-[#92400e] dark:text-amber-300 border-l border-[#d9e0e5] dark:border-[#1e3a5f]">
+                            {isThai ? "ผลต่าง (จำนวน)" : "Qty Diff"}
+                          </th>
+                          <th className="rm-col-right bg-[#fef7ec] dark:bg-amber-950/40 text-[#92400e] dark:text-amber-300 border-r border-[#d9e0e5] dark:border-[#1e3a5f]">
+                            {isThai ? "ผลต่าง (น้ำหนัก)" : "Weight Diff"}
                           </th>
                           <th className="rm-col-left">Material Description</th>
                           <th className="rm-col-right">
@@ -5890,7 +5987,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               )}
                             </td>
                             <td
-                              className={`rm-col-right font-mono font-bold tabular-nums bg-[#f4fafe] dark:bg-sky-950/20 border-r border-[#e5eaee] dark:border-[#1e3a5f] ${
+                              className={`rm-col-right font-mono font-bold tabular-nums bg-[#f4fafe] dark:bg-sky-950/20 ${
                                 r.scannedWeightKg !== null &&
                                 r.sapWeightKg !== null &&
                                 Math.abs(r.scannedWeightKg - r.sapWeightKg) > 0.01
@@ -5907,6 +6004,66 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                                 <span className="text-slate-400 font-normal">-</span>
                               )}
                             </td>
+                            {(() => {
+                              const diffQty = Number(
+                                ((r.scannedQtyNum ?? 0) - (r.sapQtyNum ?? 0)).toFixed(2)
+                              );
+                              const diffWeight = Number(
+                                ((r.scannedWeightKg ?? 0) - (r.sapWeightKg ?? 0)).toFixed(3)
+                              );
+                              const isQtyZero = Math.abs(diffQty) < 0.001;
+                              const isWeightZero = Math.abs(diffWeight) < 0.01;
+                              const qtyClass = isQtyZero
+                                ? "text-[#107e3e] dark:text-emerald-400"
+                                : diffQty > 0
+                                ? "text-[#b45309] dark:text-amber-300"
+                                : "text-[#bb0000] dark:text-rose-400";
+                              const weightClass = isWeightZero
+                                ? "text-[#107e3e] dark:text-emerald-400"
+                                : diffWeight > 0
+                                ? "text-[#b45309] dark:text-amber-300"
+                                : "text-[#bb0000] dark:text-rose-400";
+                              return (
+                                <>
+                                  <td
+                                    className={`rm-col-right font-mono font-bold tabular-nums bg-[#fffdf8] dark:bg-amber-950/15 border-l border-[#e5eaee] dark:border-[#1e3a5f] ${qtyClass}`}
+                                    title={
+                                      isThai
+                                        ? "ผลต่างจำนวน = หน้างาน − SAP"
+                                        : "Qty Variance = Stock − SAP"
+                                    }
+                                  >
+                                    {isQtyZero
+                                      ? "0"
+                                      : `${diffQty > 0 ? "+" : ""}${diffQty.toLocaleString(
+                                          undefined,
+                                          {
+                                            minimumFractionDigits: 0,
+                                            maximumFractionDigits: 2,
+                                          }
+                                        )}`}
+                                  </td>
+                                  <td
+                                    className={`rm-col-right font-mono font-bold tabular-nums bg-[#fffdf8] dark:bg-amber-950/15 border-r border-[#e5eaee] dark:border-[#1e3a5f] ${weightClass}`}
+                                    title={
+                                      isThai
+                                        ? "ผลต่างน้ำหนัก = หน้างาน − SAP"
+                                        : "Weight Variance = Stock − SAP"
+                                    }
+                                  >
+                                    {isWeightZero
+                                      ? "0.00"
+                                      : `${diffWeight > 0 ? "+" : ""}${diffWeight.toLocaleString(
+                                          undefined,
+                                          {
+                                            minimumFractionDigits: 2,
+                                            maximumFractionDigits: 3,
+                                          }
+                                        )}`}
+                                  </td>
+                                </>
+                              );
+                            })()}
                             <td
                               className="rm-col-left max-w-[280px] truncate"
                               title={r.description}
@@ -5949,7 +6106,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         {totalItems === 0 && (
                           <tr>
                             <td
-                              colSpan={14}
+                              colSpan={16}
                               className="rm-col-center py-8 text-[13px] text-slate-400"
                             >
                               {isThai ? "ไม่มีข้อมูล" : "No records"}
