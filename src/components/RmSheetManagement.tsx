@@ -874,7 +874,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
   //   2. รับภายนอก (External)
   // ============================================================================
   const [inboundCategory, setInboundCategory] = useState<RmInboundCategory>("internal");
-  const [internalSubMode, setInternalSubMode] = useState<RmInternalSubMode>("batch");
+  const [internalSubMode, setInternalSubMode] = useState<RmInternalSubMode | null>(null);
   const [inboundMachine, setInboundMachine] = useState<string>("CL03");
   const [inboundLocation, setInboundLocation] = useState<string>(() => {
     if (typeof window !== "undefined") {
@@ -1641,11 +1641,26 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     const isReturnMode = Boolean(options?.isReturn);
     const effectiveCategory: RmInboundCategory =
       options?.forceBatchMode || isReturnMode ? "internal" : inboundCategory;
+    if (
+      !options?.forceBatchMode &&
+      !isReturnMode &&
+      effectiveCategory === "internal" &&
+      !internalSubMode
+    ) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? "กรุณากดเลือก 'รับภายใน Batch' หรือ 'รับภายใน HU' ก่อนทำรายการ"
+          : "Please select 'Internal Batch' or 'Internal HU' first",
+        "warning"
+      );
+      return;
+    }
     const effectiveSubMode: RmInternalSubMode =
       options?.forceBatchMode || isReturnMode
         ? "batch"
         : effectiveCategory === "internal"
-        ? internalSubMode
+        ? (internalSubMode as RmInternalSubMode)
         : "batch";
     const isInternalMaterialScan =
       effectiveCategory === "internal" &&
@@ -2288,6 +2303,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       recordId?: string;
       sapCategory: RmSapBatchCategory;
       compareStatus: "matched" | "unscanned" | "no_sap";
+      inboundType: RmInboundCategory | null;
       scannedLocation: string;
       machine: string;
       storageLocation: string;
@@ -2429,6 +2445,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           key: `SAP-BATCH-${cat}-${normBatch}-${idx}`,
           sapCategory: cat,
           compareStatus: "unscanned",
+          inboundType: null,
           scannedLocation: "",
           machine: "",
           storageLocation: sap.storageLocation || "2A06",
@@ -2515,6 +2532,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           recordId: scanned.id,
           sapCategory: cat,
           compareStatus: "matched",
+          inboundType: scanned.inboundType,
           scannedLocation: scanned.location || "",
           machine: scanned.machine || "",
           storageLocation: sap.storageLocation || scanned.storageLocation || "2A06",
@@ -2608,6 +2626,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         recordId: r.id,
         sapCategory: cat,
         compareStatus: r.hasSapData ? "matched" : "no_sap",
+        inboundType: r.inboundType,
         scannedLocation: r.location || "-",
         machine: r.machine || "",
         storageLocation: r.storageLocation || "-",
@@ -2651,7 +2670,13 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         return false;
       }
       if (!q) return true;
-      return `${r.sapCategory} ${r.scannedLocation} ${r.storageLocation} ${r.materialNo} ${r.description} ${r.batch} ${r.grade} ${r.manufacturer} ${r.salesDocument} ${r.conditionText}`
+      const inboundLabel =
+        r.inboundType === "internal"
+          ? "รับภายใน internal"
+          : r.inboundType === "external"
+          ? "รับภายนอก external"
+          : "";
+      return `${r.sapCategory} ${inboundLabel} ${r.machine} ${r.scannedLocation} ${r.storageLocation} ${r.materialNo} ${r.description} ${r.batch} ${r.grade} ${r.manufacturer} ${r.salesDocument} ${r.conditionText}`
         .toLowerCase()
         .includes(q);
     });
@@ -2722,6 +2747,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       key: string;
       recordId?: string;
       compareStatus: "matched" | "unscanned" | "no_sap";
+      inboundType: RmInboundCategory | null;
       scannedLocation: string;
       machine: string;
       batch: string;
@@ -2862,6 +2888,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         key: `SAP-BUNDLE-${resolvedHu || normBatch}-${idx}`,
         recordId: scanned?.id,
         compareStatus: scanned ? "matched" : "unscanned",
+        inboundType: scanned?.inboundType ?? null,
         scannedLocation: scanned?.location || "",
         machine: scanned?.machine || "",
         batch: resolvedBatch,
@@ -2896,6 +2923,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         key: `SCAN-BUNDLE-${r.id}`,
         recordId: r.id,
         compareStatus: r.hasSapData ? "matched" : "no_sap",
+        inboundType: r.inboundType,
         scannedLocation: r.location || "-",
         machine: r.machine || "",
         batch: normBatch || "-",
@@ -2949,7 +2977,13 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         return false;
       }
       if (!q) return true;
-      return `${r.scannedLocation} ${r.machine} ${r.batch} ${r.batchHu} ${r.description}`
+      const inboundLabel =
+        r.inboundType === "internal"
+          ? "รับภายใน internal"
+          : r.inboundType === "external"
+          ? "รับภายนอก external"
+          : "";
+      return `${inboundLabel} ${r.scannedLocation} ${r.machine} ${r.batch} ${r.batchHu} ${r.description}`
         .toLowerCase()
         .includes(q);
     });
@@ -3202,7 +3236,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                   </span>
                   <span className="text-[10px] font-mono text-sky-300/90">
                     {inboundCategory === "internal"
-                      ? `${inboundMachine} · ${internalSubMode.toUpperCase()}`
+                      ? internalSubMode
+                        ? `${inboundMachine} · ${internalSubMode.toUpperCase()}`
+                        : inboundMachine
                       : "EXTERNAL"}
                   </span>
                 </div>
@@ -3253,7 +3289,13 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
               <div className="inline-flex flex-1 sm:flex-none items-center rounded-[4px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-[#f1f5f9] dark:bg-[#091428] p-0.5 h-[28px] sm:h-auto sm:border-0 sm:bg-transparent sm:p-0 sm:gap-1.5">
                 <button
                   type="button"
-                  onClick={() => setInboundCategory("internal")}
+                  onClick={() => {
+                    if (inboundCategory !== "internal") {
+                      setInboundCategory("internal");
+                      setInternalSubMode(null);
+                      setSelectedMaterialBatch("");
+                    }
+                  }}
                   className={
                     inboundCategory === "internal"
                       ? "flex-1 sm:flex-none inline-flex h-full sm:h-[30px] items-center justify-center gap-1 sm:gap-1.5 rounded-[3px] sm:rounded-[4px] px-2 sm:px-2.5 !text-[10.5px] sm:!text-[11.5px] font-semibold leading-none whitespace-nowrap transition-colors cursor-pointer bg-[#107e3e] text-white sm:border sm:border-[#107e3e] sm:hover:bg-[#0d6933] dark:bg-emerald-600 dark:sm:border-emerald-600"
@@ -3349,7 +3391,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                             isSelected
                               ? internalSubMode === "bundle"
                                 ? FIORI_BTN_COMPACT_BUNDLE
-                                : FIORI_BTN_COMPACT_SUCCESS
+                                : internalSubMode === "batch"
+                                ? FIORI_BTN_COMPACT_SUCCESS
+                                : FIORI_BTN_COMPACT_PRIMARY
                               : FIORI_BTN_COMPACT_SECONDARY
                           } !h-[24px] sm:!h-[26px] !text-[10.5px] sm:!text-[11px] min-w-[46px] sm:min-w-[64px] font-mono ${
                             isCustomMachine ? "pl-2 pr-5 sm:pl-2.5 sm:pr-6" : "px-2 sm:px-3"
@@ -3444,6 +3488,41 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
             )}
 
             {/* Location, Barcode, Quantity & Weight Form */}
+            {inboundCategory === "internal" && internalSubMode === null ? (
+              <div className="rounded-[4px] border border-dashed border-[#b9c9d2] dark:border-[#1e3a5f] bg-[#f7f9fb] dark:bg-[#0c1930]/60 px-3 py-4 text-center space-y-2">
+                <div className="text-[12px] font-semibold text-[#1d2d3e] dark:text-slate-200">
+                  {isThai
+                    ? "กรุณากดเลือกรูปแบบการรับภายในด้านบนก่อนเริ่มสแกนหรือบันทึกข้อมูล"
+                    : "Please select an Internal Inbound mode above before scanning or saving"}
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInternalSubMode("batch");
+                      setSelectedMaterialBatch("");
+                      focusBarcodeInput();
+                    }}
+                    className={FIORI_BTN_SUCCESS}
+                  >
+                    <Barcode size={13} />
+                    <span>{isThai ? "รับภายใน Batch" : "Internal Batch"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInternalSubMode("bundle");
+                      setSelectedMaterialBatch("");
+                      focusBarcodeInput();
+                    }}
+                    className={FIORI_BTN_BUNDLE}
+                  >
+                    <ScanLine size={13} />
+                    <span>{isThai ? "รับภายใน HU" : "Internal HU"}</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
             <form onSubmit={(e) => handleInboundSubmit(e)} className="space-y-2 sm:space-y-2.5">
               {inboundCategory === "internal" && internalSubMode === "batch" ? (
                 /* SAP Fiori Balanced Form Row for "รับภายใน Batch" (Compact 3-Row Mobile / Single-Row Desktop) */
@@ -4290,6 +4369,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                 </div>
               )}
             </form>
+            )}
 
             {/* SAP Fiori MessageStrip: Scan feedback banner */}
             {lastScannedBanner.type !== "idle" && (
@@ -5477,6 +5557,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         <tr>
                           <th className="rm-col-left">{isThai ? "ประเภท" : "Type"}</th>
                           <th className="rm-col-left">{isThai ? "สถานะ" : "Status"}</th>
+                          <th className="rm-col-left">{isThai ? "รับภายใน/ภายนอก" : "Inbound Type"}</th>
+                          <th className="rm-col-left">{isThai ? "เครื่องจักร" : "Machine"}</th>
                           <th className="rm-col-left">Location</th>
                           <th className="rm-col-left">Storage Location</th>
                           <th className="rm-col-left">Material No.</th>
@@ -5532,6 +5614,28 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                                 <span className="inline-block px-2 py-0.5 rounded-[4px] bg-[#fef2f2] dark:bg-rose-950/50 text-[#b91c1c] dark:text-rose-300 font-bold text-[11px] whitespace-nowrap">
                                   {isThai ? "ไม่มีใน SAP" : "No SAP"}
                                 </span>
+                              )}
+                            </td>
+                            <td className="rm-col-left">
+                              {r.inboundType === "internal" ? (
+                                <span className="inline-block px-2 py-0.5 rounded-[4px] bg-[#f1faf4] dark:bg-emerald-950/50 text-[#107e3e] dark:text-emerald-300 font-bold text-[11px] whitespace-nowrap">
+                                  {isThai ? "รับภายใน" : "Internal"}
+                                </span>
+                              ) : r.inboundType === "external" ? (
+                                <span className="inline-block px-2 py-0.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/60 text-[#087eaf] dark:text-sky-300 font-bold text-[11px] whitespace-nowrap">
+                                  {isThai ? "รับภายนอก" : "External"}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400 font-mono">-</span>
+                              )}
+                            </td>
+                            <td className="rm-col-left">
+                              {r.machine && r.machine !== "-" && r.machine.toUpperCase() !== "EXTERNAL" ? (
+                                <span className="inline-block px-2 py-0.5 rounded-[4px] bg-emerald-500/15 text-[#107e3e] dark:text-emerald-300 font-mono font-bold text-[11px] whitespace-nowrap">
+                                  {r.machine}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400 font-mono">-</span>
                               )}
                             </td>
                             <td className="rm-col-left">
@@ -5761,7 +5865,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         {totalItems === 0 && (
                           <tr>
                             <td
-                              colSpan={20}
+                              colSpan={22}
                               className="rm-col-center py-8 text-[13px] text-slate-400"
                             >
                               {isThai ? "ไม่มีข้อมูล" : "No records"}
@@ -5875,8 +5979,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                       <thead>
                         <tr>
                           <th className="rm-col-left">{isThai ? "สถานะ" : "Status"}</th>
+                          <th className="rm-col-left">{isThai ? "รับภายใน/ภายนอก" : "Inbound Type"}</th>
+                          <th className="rm-col-left">{isThai ? "เครื่องจักร" : "Machine"}</th>
                           <th className="rm-col-left">Location</th>
-                          <th className="rm-col-left">{isThai ? "เครื่อง" : "Machine"}</th>
                           <th className="rm-col-left">Batch</th>
                           <th className="rm-col-left">BAHCH HU</th>
                           <th className="rm-col-right bg-[#f1f5f9] dark:bg-slate-800/70 text-[#334155] dark:text-slate-200 border-l border-[#d9e0e5] dark:border-[#1e3a5f]">
@@ -5931,6 +6036,28 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               )}
                             </td>
                             <td className="rm-col-left">
+                              {r.inboundType === "internal" ? (
+                                <span className="inline-block px-2 py-0.5 rounded-[4px] bg-[#f1faf4] dark:bg-emerald-950/50 text-[#107e3e] dark:text-emerald-300 font-bold text-[11px] whitespace-nowrap">
+                                  {isThai ? "รับภายใน" : "Internal"}
+                                </span>
+                              ) : r.inboundType === "external" ? (
+                                <span className="inline-block px-2 py-0.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/60 text-[#087eaf] dark:text-sky-300 font-bold text-[11px] whitespace-nowrap">
+                                  {isThai ? "รับภายนอก" : "External"}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400 font-mono">-</span>
+                              )}
+                            </td>
+                            <td className="rm-col-left">
+                              {r.machine && r.machine !== "-" && r.machine.toUpperCase() !== "EXTERNAL" ? (
+                                <span className="inline-block px-2 py-0.5 rounded-[4px] bg-indigo-500/15 text-[#4338ca] dark:text-indigo-300 font-mono font-bold text-[11px] whitespace-nowrap">
+                                  {r.machine}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400 font-mono">-</span>
+                              )}
+                            </td>
+                            <td className="rm-col-left">
                               {r.scannedLocation && r.scannedLocation !== "-" ? (
                                 <span className="inline-block px-2 py-0.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/60 text-[#075985] dark:text-sky-300 font-mono font-bold text-[11px]">
                                   {r.scannedLocation}
@@ -5938,9 +6065,6 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               ) : (
                                 <span className="text-slate-400 font-mono">-</span>
                               )}
-                            </td>
-                            <td className="rm-col-left font-mono font-semibold">
-                              {r.machine || <span className="text-slate-400 font-normal">-</span>}
                             </td>
                             <td className="rm-col-left font-mono font-semibold">
                               {r.batch || "-"}
@@ -6106,7 +6230,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         {totalItems === 0 && (
                           <tr>
                             <td
-                              colSpan={16}
+                              colSpan={17}
                               className="rm-col-center py-8 text-[13px] text-slate-400"
                             >
                               {isThai ? "ไม่มีข้อมูล" : "No records"}
