@@ -4316,69 +4316,69 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
 
                   {/* โหมดหน้าจอคอมพิวเตอร์ / แท็บเล็ตแนวนอน */}
                   <div className="hidden md:block overflow-x-auto">
-                    <table className="w-full text-xs">
+                    <table key="rm-inbound-internal-batch-table" className="rm-stock-table w-full text-xs">
                       <thead>
                         <tr>
-                          <th>{isThai ? "เครื่อง" : "Machine"}</th>
-                          <th>Location</th>
-                          <th>Storage Location</th>
-                          <th>Material No.</th>
-                          <th>Discription</th>
-                          <th>Batch</th>
-                          <th className="text-right">หนา Certificated.</th>
-                          <th className="text-right">กว้าง</th>
-                          <th className="text-right">ยาว</th>
-                          <th>Grade</th>
-                          <th className="text-right">{isThai ? "จำนวน" : "Qty"}</th>
-                          <th className="text-right">{isThai ? "น้ำหนัก" : "Weight"}</th>
-                          <th className="text-right">Unrestr.</th>
-                          <th>ผู้ผลิต</th>
-                          <th className="text-center">{isThai ? "ลบ" : "Del"}</th>
+                          <th className="rm-col-left">{isThai ? "เครื่อง" : "Machine"}</th>
+                          <th className="rm-col-left">Location</th>
+                          <th className="rm-col-left">Storage Location</th>
+                          <th className="rm-col-left">Material No.</th>
+                          <th className="rm-col-left">Discription</th>
+                          <th className="rm-col-left">Batch</th>
+                          <th className="rm-col-right">หนา Certificated.</th>
+                          <th className="rm-col-right">กว้าง</th>
+                          <th className="rm-col-right">ยาว</th>
+                          <th className="rm-col-left">Grade</th>
+                          <th className="rm-col-right">{isThai ? "จำนวน" : "Qty"}</th>
+                          <th className="rm-col-right">{isThai ? "น้ำหนัก" : "Weight"}</th>
+                          <th className="rm-col-right">Unrestr.</th>
+                          <th className="rm-col-left">ผู้ผลิต</th>
+                          <th className="rm-col-center">{isThai ? "ลบ" : "Del"}</th>
                         </tr>
                       </thead>
                       <tbody>
                         {paginatedRows.map((r) => (
                           <tr key={r.id}>
-                            <td>
-                              <span className="px-2 py-0.5 rounded-[4px] bg-emerald-500/15 text-[#107e3e] dark:text-emerald-300 font-mono font-bold text-[11px]">
+                            <td className="rm-col-left">
+                              <span className="inline-block px-2 py-0.5 rounded-[4px] bg-emerald-500/15 text-[#107e3e] dark:text-emerald-300 font-mono font-bold text-[11px]">
                                 {r.machine}
                               </span>
                             </td>
-                            <td>
-                              <span className="px-2 py-0.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/60 text-[#075985] dark:text-sky-300 font-mono font-bold text-[11px]">
+                            <td className="rm-col-left">
+                              <span className="inline-block px-2 py-0.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/60 text-[#075985] dark:text-sky-300 font-mono font-bold text-[11px]">
                                 {r.location}
                               </span>
                             </td>
-                            <td className="font-mono font-semibold">{r.storageLocation}</td>
-                            <td className="font-mono font-bold text-[#087eaf] dark:text-sky-400">
+                            <td className="rm-col-left font-mono font-semibold">{r.storageLocation}</td>
+                            <td className="rm-col-left font-mono font-bold text-[#087eaf] dark:text-sky-400">
                               {r.materialNo}
                             </td>
-                            <td className="max-w-[240px] truncate" title={r.description}>
+                            <td className="rm-col-left max-w-[240px] truncate" title={r.description}>
                               {r.description}
                             </td>
-                            <td>
+                            <td className="rm-col-left">
                               <span className="code font-mono font-bold text-[#107e3e] dark:text-emerald-300">
                                 {r.batch}
                               </span>
                             </td>
-                            <td className="font-mono tabular-nums text-right">{r.certThickness}</td>
-                            <td className="font-mono tabular-nums text-right">{r.width}</td>
-                            <td className="font-mono tabular-nums text-right">{r.length}</td>
-                            <td className="font-semibold">{r.grade}</td>
-                            <td className="font-mono font-bold tabular-nums text-right text-[#075985] dark:text-sky-300">
+                            <td className="rm-col-right font-mono tabular-nums">{r.certThickness}</td>
+                            <td className="rm-col-right font-mono tabular-nums">{r.width}</td>
+                            <td className="rm-col-right font-mono tabular-nums">{r.length}</td>
+                            <td className="rm-col-left font-semibold">{r.grade}</td>
+                            <td className="rm-col-right font-mono font-bold tabular-nums text-[#075985] dark:text-sky-300">
                               {Number(r.inboundQty || 1).toLocaleString()}
                             </td>
-                            <td className="font-mono font-bold tabular-nums text-right text-[#107e3e] dark:text-emerald-400">
+                            <td className="rm-col-right font-mono font-bold tabular-nums text-[#107e3e] dark:text-emerald-400">
                               {Number(r.weightKg || 0).toLocaleString(undefined, {
                                 minimumFractionDigits: 2,
                                 maximumFractionDigits: 3,
                               })}
                             </td>
-                            <td className="font-mono font-semibold tabular-nums text-right">
+                            <td className="rm-col-right font-mono font-semibold tabular-nums">
                               {r.unrestricted || "-"}
                             </td>
-                            <td>{r.manufacturer}</td>
-                            <td className="text-center">
+                            <td className="rm-col-left">{r.manufacturer}</td>
+                            <td className="rm-col-center">
                               <button
                                 type="button"
                                 onClick={() => deleteRmStockFromCloud(r.id)}
@@ -4392,7 +4392,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         ))}
                         {totalItems === 0 && (
                           <tr>
-                            <td colSpan={15} className="text-center py-8 text-[13px] text-slate-400">
+                            <td colSpan={15} className="rm-col-center py-8 text-[13px] text-slate-400">
                               {isThai ? "ไม่มีข้อมูล" : "No records"}
                             </td>
                           </tr>
@@ -4485,50 +4485,50 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
               </div>
 
               <div className="overflow-x-auto">
-                <table className="w-full text-xs">
+                <table key="rm-inbound-internal-bundle-table" className="rm-stock-table w-full text-xs">
                   <thead>
                     <tr>
-                      <th>{isThai ? "เครื่อง" : "Machine"}</th>
-                      <th>Location</th>
-                      <th>Batch</th>
-                      <th>BAHCH HU</th>
-                      <th className="text-right">จำนวนรับเข้า</th>
-                      <th className="text-right">น้ำหนักรับเข้า</th>
-                      <th>Material Description</th>
-                      <th className="text-center">{isThai ? "ลบ" : "Del"}</th>
+                      <th className="rm-col-left">{isThai ? "เครื่อง" : "Machine"}</th>
+                      <th className="rm-col-left">Location</th>
+                      <th className="rm-col-left">Batch</th>
+                      <th className="rm-col-left">BAHCH HU</th>
+                      <th className="rm-col-right">จำนวนรับเข้า</th>
+                      <th className="rm-col-right">น้ำหนักรับเข้า</th>
+                      <th className="rm-col-left">Material Description</th>
+                      <th className="rm-col-center">{isThai ? "ลบ" : "Del"}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {filteredInternalBundleRecords.slice(0, 100).map((r) => (
                       <tr key={r.id}>
-                        <td>
-                          <span className="px-2 py-0.5 rounded-[4px] bg-indigo-500/15 text-[#4338ca] dark:text-indigo-300 font-mono font-bold text-[11px]">
+                        <td className="rm-col-left">
+                          <span className="inline-block px-2 py-0.5 rounded-[4px] bg-indigo-500/15 text-[#4338ca] dark:text-indigo-300 font-mono font-bold text-[11px]">
                             {r.machine}
                           </span>
                         </td>
-                        <td>
-                          <span className="px-2 py-0.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/60 text-[#075985] dark:text-sky-300 font-mono font-bold text-[11px]">
+                        <td className="rm-col-left">
+                          <span className="inline-block px-2 py-0.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/60 text-[#075985] dark:text-sky-300 font-mono font-bold text-[11px]">
                             {r.location}
                           </span>
                         </td>
-                        <td className="font-mono font-semibold text-[#1d2d3e] dark:text-slate-200">
+                        <td className="rm-col-left font-mono font-semibold text-[#1d2d3e] dark:text-slate-200">
                           {r.batch}
                         </td>
-                        <td>
+                        <td className="rm-col-left">
                           <span className="code font-mono font-bold text-[#4338ca] dark:text-indigo-300">
                             {r.batchHu || "-"}
                           </span>
                         </td>
-                        <td className="font-mono font-bold tabular-nums text-right">
+                        <td className="rm-col-right font-mono font-bold tabular-nums">
                           {Number(r.inboundQty || 1).toLocaleString()}
                         </td>
-                        <td className="font-mono font-bold tabular-nums text-right text-[#107e3e] dark:text-emerald-400">
+                        <td className="rm-col-right font-mono font-bold tabular-nums text-[#107e3e] dark:text-emerald-400">
                           {Number(r.weightKg || 0).toLocaleString()}
                         </td>
-                        <td className="max-w-[280px] truncate" title={r.description}>
+                        <td className="rm-col-left max-w-[280px] truncate" title={r.description}>
                           {r.description}
                         </td>
-                        <td className="text-center">
+                        <td className="rm-col-center">
                           <button
                             type="button"
                             onClick={() => deleteRmStockFromCloud(r.id)}
@@ -4542,7 +4542,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     ))}
                     {filteredInternalBundleRecords.length === 0 && (
                       <tr>
-                        <td colSpan={8} className="text-center py-8 text-[13px] text-slate-400">
+                        <td colSpan={8} className="rm-col-center py-8 text-[13px] text-slate-400">
                           {isThai ? "ไม่มีข้อมูล" : "No records"}
                         </td>
                       </tr>

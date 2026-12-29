@@ -1,5 +1,5 @@
-export const APP_VERSION = "v2.78.11";
+export const APP_VERSION = "v2.78.13";
 export const APP_BUILD_LABEL =
-  "v2.78.11 (Overview 3D Campus Map: Fixed Angle with Horizontal Left-Right Panning)";
-export const APP_UPDATED_DATE = "24/12/2026";
+  "v2.78.13 (RM Sheet Management: Exact Header-to-Data Column Alignment on Internal Inbound Tables)";
+export const APP_UPDATED_DATE = "28/12/2026";
 

@@ -5272,37 +5272,41 @@ export function SlitFilmManagement({
       return;
     }
 
-    setReturnSelectedBatchIds((prev) => {
-      if (prev.includes(matched.batch)) {
-        return prev.filter((b) => b !== matched.batch);
-      } else {
-        return [...prev, matched.batch];
-      }
-    });
+    const alreadySelected = returnSelectedBatchIds.includes(matched.batch);
+    if (alreadySelected) {
+      if (soundEnabled) playScanSound(true);
+      setNotificationToast({
+        type: "info",
+        message: isThai
+          ? `Batch [${matched.batch}] ถูกสแกนเลือกไว้แล้ว`
+          : `Batch [${matched.batch}] is already scanned`,
+      });
+      setReturnBarcodeInput("");
+      returnBarcodeInputRef.current?.focus();
+      return;
+    }
+
+    setReturnSelectedBatchIds((prev) =>
+      prev.includes(matched.batch) ? prev : [...prev, matched.batch]
+    );
 
     if (soundEnabled) playScanSound(true);
     setNotificationToast({
       type: "success",
       message: isThai
-        ? `เลือก Batch [${matched.batch}] (เครื่อง ${matched.machineCode}, ใบสั่ง #${matched.orderNo}) สำเร็จ`
-        : `Selected Batch [${matched.batch}] (${matched.machineCode})`,
+        ? `สแกนเลือกคืนคลัง Batch [${matched.batch}] (เครื่อง ${matched.machineCode}, ใบสั่ง #${matched.orderNo}) สำเร็จ`
+        : `Scanned Batch [${matched.batch}] (${matched.machineCode}) for return`,
     });
     setReturnBarcodeInput("");
     returnBarcodeInputRef.current?.focus();
   };
 
-  const handleToggleSelectReturnBatch = (batch: string) => {
-    setReturnSelectedBatchIds((prev) =>
-      prev.includes(batch) ? prev.filter((b) => b !== batch) : [...prev, batch]
-    );
+  const handleRemoveScannedReturnBatch = (batch: string) => {
+    setReturnSelectedBatchIds((prev) => prev.filter((b) => b !== batch));
   };
 
-  const handleToggleSelectAllReturn = () => {
-    if (returnSelectedBatchIds.length === filteredReturnBatches.length) {
-      setReturnSelectedBatchIds([]);
-    } else {
-      setReturnSelectedBatchIds(filteredReturnBatches.map((b) => b.batch));
-    }
+  const handleClearScannedReturnBatches = () => {
+    setReturnSelectedBatchIds([]);
   };
 
   const handleSetReturnLocationForBatch = (batch: string, loc: string) => {
@@ -5325,25 +5329,25 @@ export function SlitFilmManagement({
     setNotificationToast({
       type: "success",
       message: isThai
-        ? `กำหนดตำแหน่งรับคืนเป็น [${loc}] ให้กับ ${returnSelectedBatchIds.length} รายการที่เลือกเรียบร้อย`
-        : `Applied return location [${loc}] to ${returnSelectedBatchIds.length} selected items`,
+        ? `กำหนดตำแหน่งรับคืนเป็น [${loc}] ให้กับ ${returnSelectedBatchIds.length} รายการที่สแกนเรียบร้อย`
+        : `Applied return location [${loc}] to ${returnSelectedBatchIds.length} scanned items`,
     });
   };
 
-  // Handler: Execute Return to Warehouse
-  const handleExecuteReturnToWarehouse = (singleBatch?: ReturnItemRow) => {
-    const itemsToReturn = singleBatch
-      ? [singleBatch]
-      : returnableBatches.filter((b) => returnSelectedBatchIds.includes(b.batch));
+  // Handler: Execute Return to Warehouse (Scan-only batches)
+  const handleExecuteReturnToWarehouse = () => {
+    const itemsToReturn = returnableBatches.filter((b) =>
+      returnSelectedBatchIds.includes(b.batch)
+    );
 
     if (itemsToReturn.length === 0) {
       if (soundEnabled) playScanSound(false);
       Swal.fire({
         icon: "warning",
-        title: isThai ? "ยังไม่ได้เลือกรายการ" : "No Items Selected",
+        title: isThai ? "ยังไม่ได้สแกนรายการคืนคลัง" : "No Batches Scanned",
         text: isThai
-          ? "กรุณาเลือกรายการเหล็กสลิตอย่างน้อย 1 รายการเพื่อทำเรื่องคืนคลัง"
-          : "Please select at least 1 item to return.",
+          ? "กรุณาสแกนบาร์โค้ด Batch อย่างน้อย 1 รายการเพื่อทำเรื่องคืนคลัง"
+          : "Please scan at least 1 batch barcode to return.",
         confirmButtonColor: "#ea580c",
         confirmButtonText: isThai ? "ตกลง" : "OK",
       });
@@ -11815,12 +11819,8 @@ export function SlitFilmManagement({
                   onScan={(decoded) => {
                     const cleaned = cleanBarcode(decoded);
                     if (!cleaned) return;
-                    setReturnBarcodeInput(cleaned);
                     setIsReturnCameraActive(false);
-                    if (soundEnabled) playScanSound(true);
-                    setTimeout(() => {
-                      returnBarcodeInputRef.current?.focus();
-                    }, 100);
+                    handleScanReturnBatchBarcode(cleaned);
                   }}
                   onClose={() => {
                     setIsReturnCameraActive(false);
@@ -11883,7 +11883,7 @@ export function SlitFilmManagement({
                 {/* KPI 4: Selected to Return */}
                 <div className="flex min-w-0 flex-col justify-center px-3.5 py-2 sm:px-4">
                   <span className="truncate text-[11px] font-semibold whitespace-nowrap text-[#c2410c] dark:text-orange-400">
-                    {isThai ? "เลือกคืนคลังรอบนี้" : "Selected to Return"}
+                    {isThai ? "สแกนคืนคลังรอบนี้" : "Scanned to Return"}
                   </span>
                   <div className="mt-0.5 flex items-baseline gap-1.5 whitespace-nowrap">
                     <span className="font-mono text-[17px] font-bold leading-tight text-[#c2410c] tabular-nums dark:text-orange-400">
@@ -11949,7 +11949,7 @@ export function SlitFilmManagement({
                 <div>
                   <label className="text-[11px] font-semibold text-[#4a5568] dark:text-slate-300 mb-1 flex items-center gap-1">
                     <Barcode size={13} className="text-[#c2410c] dark:text-orange-400 shrink-0" />
-                    <span>{isThai ? "สแกนบาร์โค้ด Batch เพื่อเลือกคืนคลังทันที:" : "Scan Batch Barcode to Select:"}</span>
+                    <span>{isThai ? "สแกนบาร์โค้ด Batch เพื่อคืนคลัง (ใช้การสแกนเท่านั้น):" : "Scan Batch Barcode to Return (Scan Only):"}</span>
                   </label>
                   <form
                     onSubmit={(e) => {
@@ -12080,35 +12080,39 @@ export function SlitFilmManagement({
                   </div>
                 </div>
 
-                {/* Selection Toolbar */}
+                {/* Scanned Summary Toolbar (Scan-Only Mode) */}
                 <div className="pt-2 border-t border-[#e5eaee] dark:border-[#1e3a5f] flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11.5px] font-semibold text-[#4a5568] dark:text-slate-300 font-mono tabular-nums">
                     {isThai
-                      ? `เลือก: ${selectedReturnItems.length}/${filteredReturnBatches.length} รายการ`
-                      : `Selected: ${selectedReturnItems.length}/${filteredReturnBatches.length}`}
+                      ? `สแกนแล้ว: ${selectedReturnItems.length}/${filteredReturnBatches.length} รายการ`
+                      : `Scanned: ${selectedReturnItems.length}/${filteredReturnBatches.length}`}
                   </span>
 
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {selectedReturnItems.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={handleDeleteSelectedReturnItems}
-                        className="inline-flex h-[26px] items-center justify-center gap-1 rounded-[4px] border border-[#fca5a5] bg-white px-2 !text-[11px] font-semibold leading-none text-[#b91c1c] hover:border-[#ef4444] hover:bg-[#fee2e2] dark:border-[#7f1d1d] dark:bg-[#0d1b33] dark:text-[#fca5a5] dark:hover:border-[#ef4444] dark:hover:bg-[#3b121b] cursor-pointer transition-colors whitespace-nowrap shrink-0"
-                        title={isThai ? "ลบรายการที่เลือกออกจากตารางคืนคลัง" : "Delete selected items"}
-                      >
-                        <Trash2 size={11} className="shrink-0" />
-                        <span>{isThai ? `ลบ (${selectedReturnItems.length})` : `Delete (${selectedReturnItems.length})`}</span>
-                      </button>
+                    {selectedReturnItems.length > 0 ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleDeleteSelectedReturnItems}
+                          className="inline-flex h-[26px] items-center justify-center gap-1 rounded-[4px] border border-[#fca5a5] bg-white px-2 !text-[11px] font-semibold leading-none text-[#b91c1c] hover:border-[#ef4444] hover:bg-[#fee2e2] dark:border-[#7f1d1d] dark:bg-[#0d1b33] dark:text-[#fca5a5] dark:hover:border-[#ef4444] dark:hover:bg-[#3b121b] cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                          title={isThai ? "ลบรายการที่สแกนออกจากตารางคืนคลัง" : "Delete scanned items"}
+                        >
+                          <Trash2 size={11} className="shrink-0" />
+                          <span>{isThai ? `ลบ (${selectedReturnItems.length})` : `Delete (${selectedReturnItems.length})`}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleClearScannedReturnBatches}
+                          className="inline-flex h-[26px] items-center justify-center rounded-[4px] border border-[#b9c9d2] bg-white px-2.5 !text-[11px] font-semibold leading-none text-[#075985] hover:border-[#087eaf] hover:bg-[#edf7fb] dark:border-[#1e3a5f] dark:bg-[#0d1b33] dark:text-[#38bdf8] dark:hover:border-[#38bdf8] dark:hover:bg-[#152b4f] cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                        >
+                          {isThai ? "ล้างที่สแกน" : "Clear Scanned"}
+                        </button>
+                      </>
+                    ) : (
+                      <span className="text-[11px] font-medium text-[#6a6d70] dark:text-slate-400">
+                        {isThai ? "สแกนบาร์โค้ด Batch เพื่อเพิ่มรายการคืนคลัง" : "Scan Batch barcode to queue return"}
+                      </span>
                     )}
-                    <button
-                      type="button"
-                      onClick={handleToggleSelectAllReturn}
-                      className="inline-flex h-[26px] items-center justify-center rounded-[4px] border border-[#b9c9d2] bg-white px-2.5 !text-[11px] font-semibold leading-none text-[#075985] hover:border-[#087eaf] hover:bg-[#edf7fb] dark:border-[#1e3a5f] dark:bg-[#0d1b33] dark:text-[#38bdf8] dark:hover:border-[#38bdf8] dark:hover:bg-[#152b4f] cursor-pointer transition-colors whitespace-nowrap shrink-0"
-                    >
-                      {returnSelectedBatchIds.length === filteredReturnBatches.length && filteredReturnBatches.length > 0
-                        ? (isThai ? "ยกเลิกเลือก" : "Deselect All")
-                        : (isThai ? `เลือกทั้งหมด (${filteredReturnBatches.length})` : `Select All (${filteredReturnBatches.length})`)}
-                    </button>
                   </div>
                 </div>
               </div>
@@ -12119,7 +12123,6 @@ export function SlitFilmManagement({
               <div className="overflow-x-auto bg-white dark:bg-[#111e38]">
                 <table className="w-full text-[11.5px] border-collapse whitespace-nowrap">
                   <colgroup>
-                    <col className="w-9" />
                     <col className="w-11" />
                     <col className="w-32" />
                     <col className="w-32" />
@@ -12128,19 +12131,10 @@ export function SlitFilmManagement({
                     <col className="w-20" />
                     <col className="w-28" />
                     <col className="w-44" />
-                    <col className="w-36" />
+                    <col className="w-40" />
                   </colgroup>
                   <thead>
                     <tr className="bg-[#f2f5f7] dark:bg-[#0a162b] text-[#4a5568] dark:text-slate-300 border-b border-[#d9e0e5] dark:border-[#1e3a5f] text-[11px] font-bold">
-                      <th className="!py-2 !px-2 !text-center w-9 align-middle">
-                        <input
-                          type="checkbox"
-                          checked={filteredReturnBatches.length > 0 && returnSelectedBatchIds.length === filteredReturnBatches.length}
-                          onChange={handleToggleSelectAllReturn}
-                          className="rounded border-slate-300 accent-[#c2410c] cursor-pointer"
-                          title={isThai ? "เลือกทั้งหมด" : "Select all"}
-                        />
-                      </th>
                       <th className="!py-2 !px-2 !text-center w-11 text-[#6a6d70] dark:text-slate-400 align-middle">No.</th>
                       <th className="!py-2 !px-2.5 !text-center text-cyan-800 dark:text-cyan-300 bg-cyan-50/40 dark:bg-cyan-950/20 align-middle">
                         Batch
@@ -12159,13 +12153,13 @@ export function SlitFilmManagement({
                       <th className="!py-2 !px-2.5 !text-center text-[#c2410c] dark:text-orange-400 bg-orange-50/40 dark:bg-orange-950/20 align-middle">
                         {isThai ? "Location รับคืน" : "Return Location"}
                       </th>
-                      <th className="!py-2 !px-2.5 !text-center align-middle">{isThai ? "จัดการ" : "Action"}</th>
+                      <th className="!py-2 !px-2.5 !text-center align-middle">{isThai ? "สถานะสแกน / จัดการ" : "Scan Status / Action"}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#e5eaee] dark:divide-[#1e3a5f]/70 font-mono text-[11.5px]">
                     {paginatedReturnBatches.length === 0 ? (
                       <tr>
-                        <td colSpan={10} className="!py-7 !px-4 !text-center text-[#6a6d70] dark:text-slate-400 font-sans">
+                        <td colSpan={9} className="!py-7 !px-4 !text-center text-[#6a6d70] dark:text-slate-400 font-sans">
                           <div className="flex flex-col items-center justify-center gap-1">
                             <Package size={24} className="text-slate-300 dark:text-slate-600" />
                             <div className="font-semibold text-[12px] text-[#4a5568] dark:text-slate-300">
@@ -12175,8 +12169,8 @@ export function SlitFilmManagement({
                             </div>
                             <p className="hidden sm:block text-[11px] text-[#83919c] dark:text-slate-500 max-w-md">
                               {isThai
-                                ? "เมื่อมีงานที่ถูกเบิกจ่ายหรือรับเข้าหน้าเครื่อง (เช่น TM01, CF01) ข้อมูลจะปรากฏที่นี่เพื่อให้สามารถทำเรื่องคืนคลังได้ทันที"
-                                : "Dispatched coils waiting at machine areas will appear here for partial or full warehouse return."}
+                                ? "เมื่อมีงานที่ถูกเบิกจ่ายหรือรับเข้าหน้าเครื่อง (เช่น TM01, CF01) ข้อมูลจะปรากฏที่นี่เพื่อให้สามารถสแกนคืนคลังได้ทันที"
+                                : "Dispatched coils waiting at machine areas will appear here for scan-only warehouse return."}
                             </p>
                           </div>
                         </td>
@@ -12193,16 +12187,6 @@ export function SlitFilmManagement({
                               isSelected ? "bg-orange-50/50 dark:bg-orange-950/25" : ""
                             }`}
                           >
-                            {/* Checkbox */}
-                            <td className="!py-1.5 !px-2 !text-center w-9 align-middle">
-                              <input
-                                type="checkbox"
-                                checked={isSelected}
-                                onChange={() => handleToggleSelectReturnBatch(row.batch)}
-                                className="rounded border-slate-300 accent-[#c2410c] cursor-pointer"
-                              />
-                            </td>
-
                             {/* No. */}
                             <td className="!py-1.5 !px-2 !text-center w-11 text-[#83919c] dark:text-slate-500 text-[11px] tabular-nums align-middle">
                               {returnStartIndex + idx + 1}
@@ -12268,18 +12252,29 @@ export function SlitFilmManagement({
                               </div>
                             </td>
 
-                            {/* Action: Compact Single Return & Delete */}
+                            {/* Scan Status & Delete Action (Scan-Only Return) */}
                             <td className="!py-1.5 !px-2.5 !text-center font-sans align-middle">
                               <div className="inline-flex items-center justify-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => handleExecuteReturnToWarehouse(row)}
-                                  className="inline-flex h-[26px] items-center justify-center gap-1 rounded-[4px] border border-orange-300 dark:border-orange-800 bg-orange-50 hover:bg-orange-100 dark:bg-orange-950/70 dark:hover:bg-orange-900 px-2 !text-[11px] font-semibold leading-none text-[#c2410c] dark:text-orange-200 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                                  title={isThai ? "คืนคลังรายการนี้" : "Return this batch"}
-                                >
-                                  <RotateCcw size={11} className="shrink-0" />
-                                  <span>{isThai ? "คืนคลัง" : "Return"}</span>
-                                </button>
+                                {isSelected ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveScannedReturnBatch(row.batch)}
+                                    className="inline-flex h-[26px] items-center justify-center gap-1 rounded-[4px] border border-orange-400 dark:border-orange-700 bg-orange-100 hover:bg-orange-200 dark:bg-orange-950/80 dark:hover:bg-orange-900 px-2 !text-[11px] font-semibold leading-none text-[#c2410c] dark:text-orange-200 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                                    title={isThai ? "สแกนแล้ว (คลิกเพื่อยกเลิกออกจากรายการคืนคลัง)" : "Scanned (click to unqueue)"}
+                                  >
+                                    <CheckCircle2 size={11} className="shrink-0" />
+                                    <span>{isThai ? "สแกนแล้ว" : "Scanned"}</span>
+                                    <X size={10} className="shrink-0 opacity-75" />
+                                  </button>
+                                ) : (
+                                  <span
+                                    className="inline-flex h-[26px] items-center justify-center gap-1 rounded-[4px] border border-[#d9e0e5] dark:border-[#1e3a5f] bg-[#f7f9fb] dark:bg-[#0c1930] px-2 !text-[11px] font-medium leading-none text-[#6a6d70] dark:text-slate-400 whitespace-nowrap shrink-0"
+                                    title={isThai ? "กรุณาสแกนบาร์โค้ด Batch เพื่อคืนคลัง" : "Scan Batch barcode to return"}
+                                  >
+                                    <Barcode size={11} className="shrink-0 opacity-70" />
+                                    <span>{isThai ? "รอสแกน" : "Scan Only"}</span>
+                                  </span>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => handleDeleteReturnableItem(row)}
@@ -12309,7 +12304,7 @@ export function SlitFilmManagement({
                   </span>
                   {selectedReturnItems.length > 0 && (
                     <span className="font-mono font-bold text-[#c2410c] dark:text-orange-400 tabular-nums">
-                      · {isThai ? `เลือก ${selectedReturnItems.length} (${selectedReturnWeightTon} ตัน)` : `Selected ${selectedReturnItems.length} (${selectedReturnWeightTon} TON)`}
+                      · {isThai ? `สแกนแล้ว ${selectedReturnItems.length} (${selectedReturnWeightTon} ตัน)` : `Scanned ${selectedReturnItems.length} (${selectedReturnWeightTon} TON)`}
                     </span>
                   )}
                 </div>
