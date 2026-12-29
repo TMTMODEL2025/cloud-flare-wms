@@ -247,14 +247,27 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
   // ============================================================================
   // Lookup Indexes (Exact Sync with หน้าสต๊อก)
   // ============================================================================
-  const { batchRowsByBatchMap, bundleByHuMap, bundleByBatchMap } = useMemo(() => {
+  const {
+    batchRowsByBatchMap,
+    batchRowsByMaterialMap,
+    bundleByHuMap,
+    bundleByBatchMap,
+  } = useMemo(() => {
     const bMap = new Map<string, RmBatchStockViewRow[]>();
+    const mMap = new Map<string, RmBatchStockViewRow[]>();
     batchStockRows.forEach((row) => {
-      const key = row.batch.trim().toUpperCase();
-      if (!key) return;
-      const list = bMap.get(key) || [];
-      list.push(row);
-      bMap.set(key, list);
+      const key = normalizeScanCode(row.batch || "");
+      if (key && key !== "-") {
+        const list = bMap.get(key) || [];
+        list.push(row);
+        bMap.set(key, list);
+      }
+      const matKey = normalizeScanCode(row.materialNo || "");
+      if (matKey && matKey !== "-") {
+        const mList = mMap.get(matKey) || [];
+        mList.push(row);
+        mMap.set(matKey, mList);
+      }
     });
 
     const huMap = new Map<string, RmBundleStockViewRow>();
@@ -262,12 +275,13 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
     bundleStockRows.forEach((row) => {
       const hu = normalizeScanCode(row.batchHu);
       if (hu && !huMap.has(hu)) huMap.set(hu, row);
-      const b = row.batch.trim().toUpperCase();
+      const b = normalizeScanCode(row.batch || "");
       if (b && b !== "-" && !bBundleMap.has(b)) bBundleMap.set(b, row);
     });
 
     return {
       batchRowsByBatchMap: bMap,
+      batchRowsByMaterialMap: mMap,
       bundleByHuMap: huMap,
       bundleByBatchMap: bBundleMap,
     };
@@ -311,14 +325,25 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
       length: string;
       planWeightKg: number;
       remainingWeightKg: number;
+      pickCode: string;
     }> = [];
     rmStagingOrders.forEach((order) => {
       (order.items || []).forEach((item) => {
         const progress = resolveRmStagingItemProgress(order, item, rmTransactions);
         if (progress.isFullyIssued) return;
-        const code = normalizeScanCode(item.batchHu || item.batch);
-        const bRows = batchRowsByBatchMap.get(code) || [];
-        const huRow = bundleByHuMap.get(code) || bundleByBatchMap.get(code);
+        const itemBatchCode = normalizeScanCode(item.batch || "");
+        const itemHuCode = normalizeScanCode(item.batchHu || "");
+        const itemRawMatCode = normalizeScanCode(item.rawMaterial || item.materialNo || "");
+        const hasExplicitBatchOrHu = Boolean(
+          (itemHuCode && itemHuCode !== "-") || (itemBatchCode && itemBatchCode !== "-")
+        );
+        const code = itemHuCode || itemBatchCode || itemRawMatCode;
+
+        let bRows = code ? batchRowsByBatchMap.get(code) || [] : [];
+        if (bRows.length === 0 && !hasExplicitBatchOrHu && itemRawMatCode && itemRawMatCode !== "-") {
+          bRows = batchRowsByMaterialMap.get(itemRawMatCode) || [];
+        }
+        const huRow = code ? bundleByHuMap.get(code) || bundleByBatchMap.get(code) : undefined;
         const stockAvailableQty =
           bRows.length > 0
             ? Number(bRows.reduce((sum, r) => sum + (Number(r.qtyNum) || 0), 0).toFixed(2))
@@ -340,7 +365,9 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
           item.sourceLocation ||
           "-";
         const planSalesOrder = (item.salesOrder || "").trim();
-        const sapMatch = sapByHu.get(code) || sapByBatch.get(code);
+        const sapMatch =
+          (code ? sapByHu.get(code) || sapByBatch.get(code) : undefined) ||
+          (bRows[0]?.batch ? sapByBatch.get(normalizeScanCode(bRows[0].batch)) : undefined);
         const sapSalesDoc = (sapMatch?.salesDocument || "").trim();
         const salesOrder =
           planSalesOrder && planSalesOrder !== "-" && planSalesOrder !== "0"
@@ -376,6 +403,13 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
               ? Number(((planWeightKg * progress.remainingQty) / progress.plannedQty).toFixed(2))
               : calculateFormulaWeightKg(progress.remainingQty, thickness, width, length) || 0
             : planWeightKg;
+        const pickCode =
+          item.batchHu ||
+          item.batch ||
+          bRows[0]?.batch ||
+          huRow?.batchHu ||
+          huRow?.batch ||
+          (rawMaterial !== "-" ? rawMaterial : "");
         list.push({
           order,
           item,
@@ -390,6 +424,7 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
           length,
           planWeightKg,
           remainingWeightKg,
+          pickCode,
         });
       });
     });
@@ -398,6 +433,7 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
     rmStagingOrders,
     rmTransactions,
     batchRowsByBatchMap,
+    batchRowsByMaterialMap,
     bundleByHuMap,
     bundleByBatchMap,
     sapByHu,
@@ -585,19 +621,43 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
     if (!normalizedCode) return null;
     const targetBatch = resolvedTarget ? normalizeScanCode(resolvedTarget.batch) : "";
     const targetHu = resolvedTarget ? normalizeScanCode(resolvedTarget.batchHu || "") : "";
-    const candidates = pendingPlanRows.filter(({ item }) => {
+    const targetMat = resolvedTarget ? normalizeScanCode(resolvedTarget.materialNo || "") : "";
+
+    const exactCandidates = pendingPlanRows.filter(({ item }) => {
       const itemBatch = normalizeScanCode(item.batch || "");
       const itemHu = normalizeScanCode(item.batchHu || "");
       return (
-        (itemBatch && itemBatch === normalizedCode) ||
-        (itemHu && itemHu === normalizedCode) ||
+        (itemBatch && itemBatch !== "-" && itemBatch === normalizedCode) ||
+        (itemHu && itemHu !== "-" && itemHu === normalizedCode) ||
         Boolean(
           resolvedTarget &&
-            ((targetBatch && (itemBatch === targetBatch || itemHu === targetBatch)) ||
-              (targetHu && (itemHu === targetHu || itemBatch === targetHu)))
+            ((targetBatch &&
+              targetBatch !== "-" &&
+              ((itemBatch && itemBatch === targetBatch) || (itemHu && itemHu === targetBatch))) ||
+              (targetHu &&
+                targetHu !== "-" &&
+                ((itemHu && itemHu === targetHu) || (itemBatch && itemBatch === targetHu))))
         )
       );
     });
+
+    const materialFallbackCandidates =
+      exactCandidates.length > 0
+        ? exactCandidates
+        : pendingPlanRows.filter(({ item }) => {
+            const itemBatch = normalizeScanCode(item.batch || "");
+            const itemHu = normalizeScanCode(item.batchHu || "");
+            if ((itemBatch && itemBatch !== "-") || (itemHu && itemHu !== "-")) return false;
+            const itemRawMat = normalizeScanCode(item.rawMaterial || item.materialNo || "");
+            if (!itemRawMat || itemRawMat === "-") return false;
+            return (
+              itemRawMat === normalizedCode ||
+              (targetBatch && targetBatch !== "-" && itemRawMat === targetBatch) ||
+              (targetMat && targetMat !== "-" && itemRawMat === targetMat)
+            );
+          });
+
+    const candidates = materialFallbackCandidates;
     if (candidates.length === 0) return null;
 
     if (selectedStagingItemId) {
@@ -625,12 +685,33 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
       }
     }
 
+    const cleanTypedMachine = machineInput.trim().toUpperCase();
+    if (cleanTypedMachine) {
+      const byMachine = candidates.find(
+        (c) => (c.order.machineId || "").trim().toUpperCase() === cleanTypedMachine
+      );
+      if (byMachine) {
+        return {
+          order: byMachine.order,
+          item: byMachine.item,
+          progress: byMachine.progress,
+        };
+      }
+    }
+
     return {
       order: candidates[0].order,
       item: candidates[0].item,
       progress: candidates[0].progress,
     };
-  }, [normalizedCode, pendingPlanRows, resolvedTarget, selectedStagingItemId, orderNoInput]);
+  }, [
+    normalizedCode,
+    pendingPlanRows,
+    resolvedTarget,
+    selectedStagingItemId,
+    orderNoInput,
+    machineInput,
+  ]);
 
   // ============================================================================
   // Deduction Calculation Preview
@@ -817,15 +898,32 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
     setShowScanDropdown(false);
 
     // Auto-fill order & machine from matched pending staging plan if empty
-    const matchPlan = pendingPlanRows.find(({ item }) => {
-      const itemBatch = (item.batch || "").trim().toUpperCase();
-      const itemHu = normalizeScanCode(item.batchHu || "");
-      return (
-        itemBatch === cleaned ||
-        (itemHu && itemHu === cleaned) ||
-        (opt.batch && opt.batch !== "-" && itemBatch === opt.batch.trim().toUpperCase())
-      );
-    });
+    const optBatch = normalizeScanCode(opt.batch || "");
+    const optMat = normalizeScanCode(opt.materialNo || "");
+    const matchPlan =
+      pendingPlanRows.find(({ item }) => {
+        const itemBatch = normalizeScanCode(item.batch || "");
+        const itemHu = normalizeScanCode(item.batchHu || "");
+        return (
+          (itemBatch && itemBatch !== "-" && itemBatch === cleaned) ||
+          (itemHu && itemHu !== "-" && itemHu === cleaned) ||
+          (optBatch &&
+            optBatch !== "-" &&
+            ((itemBatch && itemBatch === optBatch) || (itemHu && itemHu === optBatch)))
+        );
+      }) ||
+      pendingPlanRows.find(({ item }) => {
+        const itemBatch = normalizeScanCode(item.batch || "");
+        const itemHu = normalizeScanCode(item.batchHu || "");
+        if ((itemBatch && itemBatch !== "-") || (itemHu && itemHu !== "-")) return false;
+        const itemRawMat = normalizeScanCode(item.rawMaterial || item.materialNo || "");
+        if (!itemRawMat || itemRawMat === "-") return false;
+        return (
+          itemRawMat === cleaned ||
+          (optBatch && optBatch !== "-" && itemRawMat === optBatch) ||
+          (optMat && optMat !== "-" && itemRawMat === optMat)
+        );
+      });
     if (matchPlan) {
       setSelectedStagingItemId(matchPlan.item.id);
       if (!orderNoInput.trim()) setOrderNoInput(matchPlan.order.orderNo);
@@ -2070,11 +2168,12 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                         length,
                         planWeightKg,
                         remainingWeightKg,
+                        pickCode,
                       }) => {
                         const plannedQty = progress.plannedQty;
                         const remainingPlanQty = progress.remainingQty;
                         const issuedPlanQty = progress.issuedQty;
-                        const canPick = stockAvailableQty > 0;
+                        const canPick = stockAvailableQty > 0 && Boolean(pickCode);
                         return (
                           <tr
                             key={`${order.id}-${item.id}`}
@@ -2187,7 +2286,7 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                                       ? Math.min(remainingPlanQty, stockAvailableQty)
                                       : undefined;
                                   applyScannedCode(
-                                    item.batchHu || item.batch,
+                                    pickCode,
                                     order.orderNo,
                                     order.machineId,
                                     suggestedQty,

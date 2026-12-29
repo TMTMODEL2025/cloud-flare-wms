@@ -182,31 +182,52 @@ export function resolveRmStagingItemProgress(
   let issuedQty = hasExplicitIssuedQty ? Math.max(0, Number(item.issuedQty)) : 0;
 
   // Reconcile against matching issue transactions if item.issuedQty is not yet
-  // recorded (e.g. legacy records or partial issue before staging order synced).
+  // recorded (e.g. legacy records, SAP AB rawMaterial rows without Batch no., or partial issue before sync).
   if (issuedQty <= 0 && plannedQty > 0 && rmTransactions && rmTransactions.length > 0) {
     const targetOrderNo = (order.orderNo || "").trim().toUpperCase();
+    const targetMachine = (order.machineId || "").trim().toUpperCase();
     const targetBatch = (item.batch || "").trim().toUpperCase();
     const targetHu = (item.batchHu || "").trim().toUpperCase();
-    const sameBatchItemsInOrder = (order.items || []).filter((it) => {
+    const hasBatchOrHu = Boolean(
+      (targetBatch && targetBatch !== "-") || (targetHu && targetHu !== "-")
+    );
+    const targetRawMat = !hasBatchOrHu
+      ? (item.rawMaterial || item.materialNo || "").trim().toUpperCase()
+      : "";
+
+    const sameKeyItemsInOrder = (order.items || []).filter((it) => {
       const b = (it.batch || "").trim().toUpperCase();
       const hu = (it.batchHu || "").trim().toUpperCase();
-      return (targetBatch && (b === targetBatch || hu === targetBatch)) ||
-        (targetHu && (hu === targetHu || b === targetHu));
+      if (hasBatchOrHu) {
+        return (
+          (targetBatch && (b === targetBatch || hu === targetBatch)) ||
+          (targetHu && (hu === targetHu || b === targetHu))
+        );
+      }
+      const m = (it.rawMaterial || it.materialNo || "").trim().toUpperCase();
+      return Boolean(targetRawMat && m === targetRawMat);
     }).length;
 
-    if (targetOrderNo && sameBatchItemsInOrder <= 1) {
+    if ((hasBatchOrHu || targetRawMat) && sameKeyItemsInOrder <= 1) {
       let txSum = 0;
       for (const tx of rmTransactions) {
         if (tx.txType !== "issue") continue;
         if (order.createdDate && tx.dateYmd && tx.dateYmd < order.createdDate) continue;
         const txOrderNo = (tx.orderNo || "").trim().toUpperCase();
-        if (txOrderNo !== targetOrderNo) continue;
+        const txMachine = (tx.machineId || "").trim().toUpperCase();
+        const orderOrMachineMatched =
+          (targetOrderNo && txOrderNo === targetOrderNo) ||
+          (!txOrderNo && Boolean(targetMachine) && txMachine === targetMachine);
+        if (!orderOrMachineMatched) continue;
+
         const txBatch = (tx.batch || "").trim().toUpperCase();
         const txHu = (tx.batchHu || "").trim().toUpperCase();
-        const batchMatched =
-          (targetBatch && (txBatch === targetBatch || txHu === targetBatch)) ||
-          (targetHu && (txHu === targetHu || txBatch === targetHu));
-        if (batchMatched) {
+        const txMat = (tx.materialNo || "").trim().toUpperCase();
+        const itemMatched = hasBatchOrHu
+          ? (targetBatch && (txBatch === targetBatch || txHu === targetBatch)) ||
+            (targetHu && (txHu === targetHu || txBatch === targetHu))
+          : Boolean(targetRawMat && (txBatch === targetRawMat || txMat === targetRawMat));
+        if (itemMatched) {
           txSum += Math.max(0, Number(tx.inboundQty) || 0);
         }
       }
@@ -1488,12 +1509,15 @@ export async function issueRmStockToCloud(
     const nextItems = matchedStagingOrder.items.map((item) => {
       if (item.id !== matchedStagingItemId) return item;
       const plannedQty = Math.max(0, Number(item.inboundQty) || 0);
-      const prevIssuedQty =
+      const explicitItemIssued =
         typeof item.issuedQty === "number" && Number.isFinite(item.issuedQty)
           ? Math.max(0, item.issuedQty)
-          : typeof baseStagingIssuedQty === "number" && Number.isFinite(baseStagingIssuedQty)
+          : 0;
+      const baseRecoveredIssued =
+        typeof baseStagingIssuedQty === "number" && Number.isFinite(baseStagingIssuedQty)
           ? Math.max(0, baseStagingIssuedQty)
           : 0;
+      const prevIssuedQty = Math.max(explicitItemIssued, baseRecoveredIssued);
       const nextIssuedQty = Number(
         (prevIssuedQty + Math.max(0, Number(issuedQty) || 0)).toFixed(2)
       );
