@@ -623,9 +623,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => typeof window !== "undefined" && window.innerWidth < 768
   );
-  const [dockCollapsed, setDockCollapsed] = useState<boolean>(
-    () => typeof window !== "undefined" && window.innerWidth < 768
-  );
+  const [dockCollapsed, setDockCollapsed] = useState<boolean>(true);
 
   // Sync default collapsed state when crossing the mobile/desktop breakpoint
   useEffect(() => {
@@ -633,7 +631,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
     const mq = window.matchMedia("(max-width: 767px)");
     const handleBreakpointChange = (e: MediaQueryListEvent) => {
       setSidebarCollapsed(e.matches);
-      setDockCollapsed(e.matches);
+      if (e.matches) setDockCollapsed(true);
     };
     mq.addEventListener("change", handleBreakpointChange);
     return () => mq.removeEventListener("change", handleBreakpointChange);
@@ -2726,7 +2724,9 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
           <button
             type="button"
             onClick={() => setDockCollapsed((v) => !v)}
-            className="w-full px-3 py-1.5 bg-[#f5f7f9] dark:bg-[#0b1528] border-b border-[#e5eaee] dark:border-[#1e3a5f] flex items-center justify-between gap-2 text-[11px] font-bold text-[#075985] dark:text-[#38bdf8] hover:bg-[#edf7fb] dark:hover:bg-[#152b4f] cursor-pointer transition-colors"
+            className={`w-full px-3 py-1.5 bg-[#f5f7f9] dark:bg-[#0b1528] ${
+              dockCollapsed ? "" : "border-b border-[#e5eaee] dark:border-[#1e3a5f]"
+            } flex items-center justify-between gap-2 text-[11px] font-bold text-[#075985] dark:text-[#38bdf8] hover:bg-[#edf7fb] dark:hover:bg-[#152b4f] cursor-pointer transition-colors`}
           >
             <span>{isThai ? "ควบคุม 3D" : "3D Controls"}</span>
             {dockCollapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}

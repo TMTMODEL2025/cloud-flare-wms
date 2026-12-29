@@ -173,6 +173,15 @@ function calculateRmStackHeight(
   return Number((q * t).toFixed(2));
 }
 
+// แสดงค่ากว้าง / ยาวแบบจำนวนเต็ม (ไม่มีเลขทศนิยม)
+function formatRmWholeDimension(val: string | number | undefined | null): string {
+  const raw = String(val ?? "").trim();
+  if (!raw || raw === "-") return "-";
+  const num = parseFloat(raw.replace(/,/g, ""));
+  if (!Number.isFinite(num)) return raw;
+  return Math.round(num).toLocaleString(undefined, { maximumFractionDigits: 0 });
+}
+
 // ============================================================================
 // Helper: Normalize & Validate BAHCH HU (Handling Unit)
 // BAHCH HU always starts with "10" and contains digits only (no letters), e.g. 1010144701
@@ -301,7 +310,12 @@ function parseRmSapMasterText(
           c === "mat." ||
           c === "รหัสสินค้า"
         ) {
-          if (headerMap!["materialNo"] === undefined) headerMap!["materialNo"] = idx;
+          if (headerMap!["materialNo"] === undefined) {
+            headerMap!["materialNo"] = idx;
+          } else if (headerMap!["batch"] === undefined) {
+            // รองรับไฟล์ SAP (AB) ที่หัวคอลัมน์ตำแหน่ง Batch ใช้ชื่อ Material No. ซ้ำ
+            headerMap!["batch"] = idx;
+          }
         } else if (
           c.includes("description") ||
           c.includes("discription") ||
@@ -357,13 +371,16 @@ function parseRmSapMasterText(
           ? cols[headerMap![key]].trim()
           : "";
 
-      const batchVal = getCol("batch").toUpperCase();
       const rawMappedHu = normalizeRmHuCandidate(getCol("batchHu"));
       const isBundleRow =
         defaultType === "bundle" ||
         sapCategory === "Bundle" ||
         isValidRmBatchHu(rawMappedHu) ||
         headerMap["batchHu"] !== undefined;
+      const materialNoVal = getCol("materialNo").toUpperCase();
+      const batchVal =
+        getCol("batch").toUpperCase() ||
+        (!isBundleRow && materialNoVal && materialNoVal !== "-" ? materialNoVal : "");
 
       // Resolve BAHCH HU: strictly pure numeric 10xxxxxxxx (no letters), never duplicate Batch
       let batchHuVal = isValidRmBatchHu(rawMappedHu) ? rawMappedHu : "";
@@ -4317,7 +4334,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               {isThai ? "ขนาด (มม.)" : "Size"}
                             </span>
                             <span className="font-bold text-[#1d2d3e] dark:text-slate-200">
-                              {r.certThickness}×{r.width}×{r.length}
+                              {r.certThickness}×{formatRmWholeDimension(r.width)}×{formatRmWholeDimension(r.length)}
                             </span>
                           </div>
 
@@ -4400,8 +4417,12 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               </span>
                             </td>
                             <td className="rm-col-right font-mono tabular-nums">{r.certThickness}</td>
-                            <td className="rm-col-right font-mono tabular-nums">{r.width}</td>
-                            <td className="rm-col-right font-mono tabular-nums">{r.length}</td>
+                            <td className="rm-col-right font-mono tabular-nums">
+                              {formatRmWholeDimension(r.width)}
+                            </td>
+                            <td className="rm-col-right font-mono tabular-nums">
+                              {formatRmWholeDimension(r.length)}
+                            </td>
                             <td className="rm-col-left font-semibold">{r.grade}</td>
                             <td className="rm-col-right font-mono font-bold tabular-nums text-[#075985] dark:text-sky-300">
                               {Number(r.inboundQty || 1).toLocaleString()}
@@ -6327,6 +6348,17 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                   className="w-full p-2.5 rounded-[4px] text-[11.5px] font-mono border border-[#b9c9d2] dark:border-[#1e3a5f] bg-[#f8fafc] dark:bg-[#041029] text-[#1d2d3e] dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-[#087eaf] dark:focus:border-[#38bdf8] transition-colors"
                 />
               </div>
+
+              {sapRawText.trim().length > 0 && parsedSapPreview.length === 0 && (
+                <div className="px-3 py-2 rounded-[4px] border border-amber-300 dark:border-amber-700/70 bg-amber-50 dark:bg-amber-950/30 text-[11.5px] font-medium text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                  <AlertTriangle size={14} className="shrink-0" />
+                  <span>
+                    {isThai
+                      ? "ยังไม่พบรายการที่นำเข้าได้ กรุณาตรวจสอบว่าไฟล์มีคอลัมน์ Batch หรือ Material No. และแบ่งคอลัมน์ด้วย Tab / CSV"
+                      : "No importable rows detected. Please verify the file contains a Batch or Material No. column."}
+                  </span>
+                </div>
+              )}
 
               {parsedSapPreview.length > 0 && (
                 <div className="border border-[#d9e0e5] dark:border-[#1e3a5f] rounded-[6px] overflow-hidden">
