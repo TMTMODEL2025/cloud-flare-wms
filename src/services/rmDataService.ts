@@ -181,18 +181,26 @@ export function resolveRmStagingItemProgress(
 
   let issuedQty = hasExplicitIssuedQty ? Math.max(0, Number(item.issuedQty)) : 0;
 
-  // Backward-compatibility recovery for legacy staging items that were marked
-  // "issued" on a partial issue before issuedQty tracking existed.
-  if (!hasExplicitIssuedQty && item.status === "issued") {
-    if (plannedQty > 0 && rmTransactions && rmTransactions.length > 0) {
-      const targetOrderNo = (order.orderNo || "").trim().toUpperCase();
-      const targetBatch = (item.batch || "").trim().toUpperCase();
-      const targetHu = (item.batchHu || "").trim().toUpperCase();
+  // Reconcile against matching issue transactions if item.issuedQty is not yet
+  // recorded (e.g. legacy records or partial issue before staging order synced).
+  if (issuedQty <= 0 && plannedQty > 0 && rmTransactions && rmTransactions.length > 0) {
+    const targetOrderNo = (order.orderNo || "").trim().toUpperCase();
+    const targetBatch = (item.batch || "").trim().toUpperCase();
+    const targetHu = (item.batchHu || "").trim().toUpperCase();
+    const sameBatchItemsInOrder = (order.items || []).filter((it) => {
+      const b = (it.batch || "").trim().toUpperCase();
+      const hu = (it.batchHu || "").trim().toUpperCase();
+      return (targetBatch && (b === targetBatch || hu === targetBatch)) ||
+        (targetHu && (hu === targetHu || b === targetHu));
+    }).length;
+
+    if (targetOrderNo && sameBatchItemsInOrder <= 1) {
       let txSum = 0;
       for (const tx of rmTransactions) {
         if (tx.txType !== "issue") continue;
+        if (order.createdDate && tx.dateYmd && tx.dateYmd < order.createdDate) continue;
         const txOrderNo = (tx.orderNo || "").trim().toUpperCase();
-        if (!targetOrderNo || txOrderNo !== targetOrderNo) continue;
+        if (txOrderNo !== targetOrderNo) continue;
         const txBatch = (tx.batch || "").trim().toUpperCase();
         const txHu = (tx.batchHu || "").trim().toUpperCase();
         const batchMatched =
@@ -203,14 +211,16 @@ export function resolveRmStagingItemProgress(
         }
       }
       const roundedTxSum = Number(txSum.toFixed(2));
-      if (roundedTxSum > 0 && roundedTxSum < plannedQty - 0.0001) {
-        issuedQty = roundedTxSum;
-      } else {
+      if (roundedTxSum > 0) {
+        issuedQty = Math.min(plannedQty, roundedTxSum);
+      } else if (!hasExplicitIssuedQty && item.status === "issued") {
         issuedQty = plannedQty;
       }
-    } else {
+    } else if (!hasExplicitIssuedQty && item.status === "issued") {
       issuedQty = plannedQty;
     }
+  } else if (!hasExplicitIssuedQty && item.status === "issued") {
+    issuedQty = plannedQty;
   }
 
   const normalizedIssuedQty = Number(issuedQty.toFixed(2));

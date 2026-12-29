@@ -1972,7 +1972,7 @@ function WmsApp({
         { id: "layout_3d" as RmModeTab, th: "Layout 3D", en: "3D Layout", icon: Box, activeClass: C_SKY },
         { id: "stock_balance" as RmModeTab, th: "สต๊อก", en: "Stock", icon: Package, activeClass: C_CYAN },
         { id: "return_warehouse" as RmModeTab, th: "คืนคลัง", en: "Return", icon: RotateCcw, activeClass: C_TEAL },
-        { id: "daily_report" as RmModeTab, th: "รายงาน", en: "Reports", icon: FileText, activeClass: C_INDIGO },
+        { id: "daily_report" as RmModeTab, th: "ประวัติการเคลื่อนไหว", en: "Movement History", icon: FileText, activeClass: C_INDIGO },
       ].filter((item) => canAccessSubMenu(`rm.${item.id}`));
       return rmTabs.map((item) => ({
         key: `rm-${item.id}`,
@@ -2504,8 +2504,8 @@ function WmsApp({
                                           },
                                           {
                                             id: "daily_report" as RmModeTab,
-                                            labelTh: "รายงาน",
-                                            labelEn: "Daily Report",
+                                            labelTh: "ประวัติการเคลื่อนไหว",
+                                            labelEn: "Movement History",
                                             icon: FileText,
                                             color: "#6366f1",
                                           },

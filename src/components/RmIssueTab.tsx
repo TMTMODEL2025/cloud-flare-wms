@@ -310,6 +310,7 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
       width: string;
       length: string;
       planWeightKg: number;
+      remainingWeightKg: number;
     }> = [];
     rmStagingOrders.forEach((order) => {
       (order.items || []).forEach((item) => {
@@ -366,6 +367,15 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
           explicitWeightKg > 0
             ? explicitWeightKg
             : calculateFormulaWeightKg(progress.plannedQty, thickness, width, length) || 0;
+        const issuedWeightKg = Math.max(0, Number(item.issuedWeightKg) || 0);
+        const remainingWeightKg =
+          progress.issuedQty > 0 && progress.plannedQty > 0
+            ? issuedWeightKg > 0 && planWeightKg > issuedWeightKg
+              ? Number((planWeightKg - issuedWeightKg).toFixed(2))
+              : planWeightKg > 0
+              ? Number(((planWeightKg * progress.remainingQty) / progress.plannedQty).toFixed(2))
+              : calculateFormulaWeightKg(progress.remainingQty, thickness, width, length) || 0
+            : planWeightKg;
         list.push({
           order,
           item,
@@ -379,6 +389,7 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
           width,
           length,
           planWeightKg,
+          remainingWeightKg,
         });
       });
     });
@@ -572,17 +583,18 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
   // Check if scanned code matches a pending Production Plan item from Step 1
   const matchedStagingMatch = useMemo(() => {
     if (!normalizedCode) return null;
+    const targetBatch = resolvedTarget ? normalizeScanCode(resolvedTarget.batch) : "";
+    const targetHu = resolvedTarget ? normalizeScanCode(resolvedTarget.batchHu || "") : "";
     const candidates = pendingPlanRows.filter(({ item }) => {
-      const itemBatch = (item.batch || "").trim().toUpperCase();
+      const itemBatch = normalizeScanCode(item.batch || "");
       const itemHu = normalizeScanCode(item.batchHu || "");
       return (
-        itemBatch === normalizedCode ||
+        (itemBatch && itemBatch === normalizedCode) ||
         (itemHu && itemHu === normalizedCode) ||
         Boolean(
           resolvedTarget &&
-            (itemBatch === resolvedTarget.batch.trim().toUpperCase() ||
-              (resolvedTarget.batchHu &&
-                itemHu === normalizeScanCode(resolvedTarget.batchHu)))
+            ((targetBatch && (itemBatch === targetBatch || itemHu === targetBatch)) ||
+              (targetHu && (itemHu === targetHu || itemBatch === targetHu)))
         )
       );
     });
@@ -2057,6 +2069,7 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                         width,
                         length,
                         planWeightKg,
+                        remainingWeightKg,
                       }) => {
                         const plannedQty = progress.plannedQty;
                         const remainingPlanQty = progress.remainingQty;
@@ -2110,20 +2123,41 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                               )}
                             </td>
                             <td className="rm-col-right font-mono tabular-nums whitespace-nowrap">
-                              <div className="font-bold text-[#075985] dark:text-sky-300">
-                                {plannedQty > 0 ? plannedQty.toLocaleString() : "-"}
+                              <div
+                                className={`font-bold ${
+                                  issuedPlanQty > 0
+                                    ? "text-amber-700 dark:text-amber-300"
+                                    : "text-[#075985] dark:text-sky-300"
+                                }`}
+                              >
+                                {plannedQty > 0 ? remainingPlanQty.toLocaleString() : "-"}
                               </div>
                               {issuedPlanQty > 0 && plannedQty > 0 && (
-                                <div className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                                <div className="text-[10px] font-semibold text-[#556b82] dark:text-slate-400">
                                   {isThai
-                                    ? `จ่าย ${issuedPlanQty.toLocaleString()} • รอ ${remainingPlanQty.toLocaleString()}`
-                                    : `Iss ${issuedPlanQty.toLocaleString()} • Rem ${remainingPlanQty.toLocaleString()}`}
+                                    ? `จ่ายแล้ว ${issuedPlanQty.toLocaleString()} / แผน ${plannedQty.toLocaleString()}`
+                                    : `${issuedPlanQty.toLocaleString()} / ${plannedQty.toLocaleString()} issued`}
                                 </div>
                               )}
                             </td>
-                            <td className="rm-col-right font-mono font-semibold tabular-nums text-[#107e3e] dark:text-emerald-400 whitespace-nowrap">
-                              {planWeightKg > 0 ? (
-                                planWeightKg.toLocaleString(undefined, {
+                            <td
+                              className="rm-col-right font-mono font-semibold tabular-nums text-[#107e3e] dark:text-emerald-400 whitespace-nowrap"
+                              title={
+                                issuedPlanQty > 0 && planWeightKg > 0
+                                  ? isThai
+                                    ? `น้ำหนักตามแผนเดิม: ${planWeightKg.toLocaleString(undefined, {
+                                        minimumFractionDigits: 2,
+                                        maximumFractionDigits: 2,
+                                      })} KG`
+                                    : `Original plan weight: ${planWeightKg.toLocaleString(undefined, {
+                                        minimumFractionDigits: 2,
+                                        maximumFractionDigits: 2,
+                                      })} KG`
+                                  : undefined
+                              }
+                            >
+                              {remainingWeightKg > 0 ? (
+                                remainingWeightKg.toLocaleString(undefined, {
                                   minimumFractionDigits: 2,
                                   maximumFractionDigits: 2,
                                 })

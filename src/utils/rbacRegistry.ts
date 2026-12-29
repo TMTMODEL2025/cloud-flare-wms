@@ -334,8 +334,8 @@ export const RBAC_MENU_REGISTRY: readonly RbacMenuItem[] = [
   {
     id: "rm.daily_report",
     group: "rm_ops",
-    labelTh: "รายงาน",
-    labelEn: "Daily Report",
+    labelTh: "ประวัติการเคลื่อนไหว",
+    labelEn: "Movement History",
     activeMenu: "rm",
     subTab: "daily_report",
     defaultDepartments: ["SSRM", "Admin & Workforce", "Executive"],

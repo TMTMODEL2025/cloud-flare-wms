@@ -1578,6 +1578,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
   const [stockPageSize, setStockPageSize] = useState<number>(20);
   const [internalBatchPage, setInternalBatchPage] = useState<number>(1);
   const [internalBatchPageSize, setInternalBatchPageSize] = useState<number>(20);
+  const [reportPage, setReportPage] = useState<number>(1);
+  const [reportPageSize, setReportPageSize] = useState<number>(20);
   const [relocateTargetLoc, setRelocateTargetLoc] = useState<string>("");
   const [relocateScanInput, setRelocateScanInput] = useState<string>("");
   const [relocateSourceRecordId, setRelocateSourceRecordId] = useState<string>("");
@@ -1602,6 +1604,10 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
   useEffect(() => {
     setInternalBatchPage(1);
   }, [inboundSearch, internalBatchPageSize]);
+
+  useEffect(() => {
+    setReportPage(1);
+  }, [reportPageSize]);
 
   // ============================================================================
   // Inbound Scan Handler (Unlimited Barcode Length for Batch & BAHCH HU)
@@ -3118,8 +3124,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     },
     {
       id: "daily_report",
-      labelTh: "รายงาน",
-      labelEn: "Daily Report",
+      labelTh: "ประวัติการเคลื่อนไหว",
+      labelEn: "Movement History",
       icon: BarChart3,
     },
   ];
@@ -6495,7 +6501,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       )}
 
       {/* =====================================================================
-          TAB 7: รายงาน
+          TAB 7: ประวัติการเคลื่อนไหว (รายงานความเคลื่อนไหว)
          ===================================================================== */}
       {activeMode === "daily_report" && (
         <div className={`${FIORI_PANEL} overflow-hidden`}>
@@ -6505,55 +6511,157 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
               <span className="text-[12.5px] font-bold text-[#1d2d3e] dark:text-slate-100 tabular-nums">
                 {isThai
                   ? `รายงานความเคลื่อนไหว (${rmTransactions.length.toLocaleString()})`
-                  : `Daily Report (${rmTransactions.length.toLocaleString()})`}
+                  : `Movement History (${rmTransactions.length.toLocaleString()})`}
               </span>
             </div>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs">
-              <thead>
-                <tr>
-                  <th>{isThai ? "วัน-เวลา" : "Time"}</th>
-                  <th>{isThai ? "ประเภท" : "Type"}</th>
-                  <th>Batch</th>
-                  <th>BAHCH HU</th>
-                  <th>Location</th>
-                  <th className="text-right">{isThai ? "จำนวน" : "Qty"}</th>
-                  <th className="text-right">{isThai ? "น้ำหนัก" : "Weight"}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rmTransactions.slice(0, 80).map((tx) => (
-                  <tr key={tx.id}>
-                    <td className="font-mono tabular-nums text-[11px]">{tx.timestamp}</td>
-                    <td className="font-bold text-[#107e3e] dark:text-emerald-400">
-                      {tx.txType.toUpperCase()}
-                    </td>
-                    <td className="font-mono font-semibold">{tx.batch}</td>
-                    <td className="font-mono font-semibold text-[#4338ca] dark:text-indigo-300">
-                      {tx.batchHu || "-"}
-                    </td>
-                    <td className="font-mono">
-                      {tx.fromLocation} → {tx.toLocation}
-                    </td>
-                    <td className="font-mono tabular-nums text-right">
-                      {Number(tx.inboundQty || 1).toLocaleString()}
-                    </td>
-                    <td className="font-mono font-bold tabular-nums text-right">
-                      {Number(tx.weightKg || 0).toLocaleString()}
-                    </td>
-                  </tr>
-                ))}
-                {rmTransactions.length === 0 && (
-                  <tr>
-                    <td colSpan={7} className="text-center py-8 text-[13px] text-slate-400">
-                      {isThai ? "ไม่มีข้อมูล" : "No records"}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+          {(() => {
+            const totalItems = rmTransactions.length;
+            const totalPages = Math.max(1, Math.ceil(totalItems / reportPageSize));
+            const currentPage = Math.min(reportPage, totalPages);
+            const startIdx = (currentPage - 1) * reportPageSize;
+            const pageRows = rmTransactions.slice(startIdx, startIdx + reportPageSize);
+            return (
+              <>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr>
+                        <th>{isThai ? "วัน-เวลา" : "Time"}</th>
+                        <th>{isThai ? "ประเภท" : "Type"}</th>
+                        <th>Batch</th>
+                        <th>BAHCH HU</th>
+                        <th>Location</th>
+                        <th className="text-right">{isThai ? "จำนวน" : "Qty"}</th>
+                        <th className="text-right">{isThai ? "น้ำหนัก" : "Weight"}</th>
+                        <th>{isThai ? "ผู้ทำรายการ" : "Operator"}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pageRows.map((tx) => (
+                        <tr key={tx.id}>
+                          <td className="font-mono tabular-nums text-[11px] whitespace-nowrap">
+                            {tx.timestamp}
+                          </td>
+                          <td className="font-bold text-[#107e3e] dark:text-emerald-400 whitespace-nowrap">
+                            {tx.txType.toUpperCase()}
+                          </td>
+                          <td className="font-mono font-semibold whitespace-nowrap">{tx.batch}</td>
+                          <td className="font-mono font-semibold text-[#4338ca] dark:text-indigo-300 whitespace-nowrap">
+                            {tx.batchHu || "-"}
+                          </td>
+                          <td className="font-mono whitespace-nowrap">
+                            {tx.fromLocation} → {tx.toLocation}
+                          </td>
+                          <td className="font-mono tabular-nums text-right whitespace-nowrap">
+                            {Number(tx.inboundQty || 1).toLocaleString()}
+                          </td>
+                          <td className="font-mono font-bold tabular-nums text-right whitespace-nowrap">
+                            {Number(tx.weightKg || 0).toLocaleString()}
+                          </td>
+                          <td className="whitespace-nowrap font-medium text-[#334155] dark:text-slate-200">
+                            {tx.operator && tx.operator.trim() ? (
+                              tx.operator
+                            ) : (
+                              <span className="text-slate-400 font-normal">-</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                      {totalItems === 0 && (
+                        <tr>
+                          <td colSpan={8} className="text-center py-8 text-[13px] text-slate-400">
+                            {isThai ? "ไม่มีข้อมูล" : "No records"}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* SAP Fiori Pagination Footer */}
+                <div className="px-2.5 py-1.5 sm:px-3.5 sm:py-2 border-t border-[#e5eaee] dark:border-[#1e3a5f] bg-[#f5f7f9] dark:bg-[#0c1930]/70 flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 text-[10.5px] sm:text-[11px]">
+                  <div className="flex items-center gap-1.5 sm:gap-2 text-[#556b82] dark:text-slate-300 font-semibold tabular-nums">
+                    <span>
+                      {totalItems > 0 ? (
+                        <>
+                          <span className="sm:hidden">
+                            {(startIdx + 1).toLocaleString()}-
+                            {Math.min(startIdx + reportPageSize, totalItems).toLocaleString()} /{" "}
+                            {totalItems.toLocaleString()}
+                          </span>
+                          <span className="hidden sm:inline">
+                            {isThai
+                              ? `แสดง ${(startIdx + 1).toLocaleString()} - ${Math.min(
+                                  startIdx + reportPageSize,
+                                  totalItems
+                                ).toLocaleString()} จาก ${totalItems.toLocaleString()} รายการ`
+                              : `Showing ${startIdx + 1} - ${Math.min(
+                                  startIdx + reportPageSize,
+                                  totalItems
+                                )} of ${totalItems}`}
+                          </span>
+                        </>
+                      ) : isThai ? (
+                        "0 รายการ"
+                      ) : (
+                        "0 items"
+                      )}
+                    </span>
+                    <select
+                      value={reportPageSize}
+                      onChange={(e) => setReportPageSize(Number(e.target.value) || 20)}
+                      className={`${FIORI_SELECT_COMPACT} !h-[24px] sm:!h-[26px] !text-[10.5px] sm:!text-[11px] !px-1.5 sm:!px-2`}
+                    >
+                      {[20, 50, 100, 200].map((size) => (
+                        <option key={size} value={size}>
+                          {isThai ? `${size}/หน้า` : `${size}/pg`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex items-center gap-1 sm:gap-1.5">
+                    <button
+                      type="button"
+                      disabled={currentPage <= 1}
+                      onClick={() => setReportPage((p) => Math.max(1, p - 1))}
+                      className={`${FIORI_BTN_COMPACT_SECONDARY} !h-[24px] sm:!h-[26px] !px-2 !text-[10.5px] sm:!text-[11px]`}
+                    >
+                      {isThai ? "ก่อนหน้า" : "Prev"}
+                    </button>
+
+                    <span className="inline-flex h-[24px] sm:h-[26px] items-center px-2 sm:px-2.5 rounded-[4px] bg-white dark:bg-[#0d1b33] border border-[#d9e0e5] dark:border-[#1e3a5f] font-mono text-[10.5px] sm:text-[11px] font-semibold tabular-nums text-[#1d2d3e] dark:text-slate-200">
+                      <span className="sm:hidden">
+                        {currentPage}/{totalPages}
+                      </span>
+                      <span className="hidden sm:inline">
+                        {isThai
+                          ? `หน้า ${currentPage} / ${totalPages}`
+                          : `Page ${currentPage} / ${totalPages}`}
+                      </span>
+                    </span>
+
+                    <button
+                      type="button"
+                      disabled={currentPage >= totalPages}
+                      onClick={() => setReportPage((p) => Math.min(totalPages, p + 1))}
+                      className={`${FIORI_BTN_COMPACT_PRIMARY} !h-[24px] sm:!h-[26px] !px-2 !text-[10.5px] sm:!text-[11px]`}
+                    >
+                      {isThai ? (
+                        <>
+                          <span className="sm:hidden">ถัดไป</span>
+                          <span className="hidden sm:inline">หน้าถัดไป</span>
+                        </>
+                      ) : (
+                        "Next"
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </>
+            );
+          })()}
         </div>
       )}
 
