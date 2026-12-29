@@ -34,6 +34,7 @@ const DUNNAGE_HEIGHT_M = 0.12; // Wooden/steel dunnage sleeper height (120 mm)
 
 export interface Rm3DBatchStockRow {
   key: string;
+  recordId?: string;
   sapCategory: string;
   compareStatus: "matched" | "unscanned" | "no_sap";
   scannedLocation: string;
@@ -52,6 +53,7 @@ export interface Rm3DBatchStockRow {
 
 export interface Rm3DBundleStockRow {
   key: string;
+  recordId?: string;
   compareStatus: "matched" | "unscanned" | "no_sap";
   scannedLocation: string;
   machine: string;
@@ -63,6 +65,15 @@ export interface Rm3DBundleStockRow {
   thickness: string;
   width: string;
   length: string;
+}
+
+interface Rm3DUnmappedItem {
+  id: string;
+  kind: "batch" | "bundle";
+  code: string;
+  location: string;
+  qty: number;
+  weightKg: number;
 }
 
 export interface Rm3DStackItem {
@@ -205,17 +216,20 @@ export function parseFac03StackLocation(raw: string | undefined | null): {
   stackLabel: string;
   canonical: string;
 } | null {
-  const clean = String(raw || "")
+  const normalized = String(raw || "")
     .trim()
     .toUpperCase()
-    .replace(/\s+/g, "");
-  if (!clean) return null;
+    .replace(/\s*([\/\-_.])\s*/g, "$1")
+    .replace(/\s+/g, "-");
+  if (!normalized) return null;
 
-  // Match patterns with separator: FAC03/3-01, FAC03/3-25, FAC03/1-A1, FAC03-3-01, FAC03/3_01, FAC03/3.01
-  // Plus compact 2-digit fallback: FAC03/301
+  // Match patterns with separator:
+  //   FAC03/1-01, FAC03/01-01, FAC3-2-05, F03/3-12, 03/1-01, FAC03/1 5, FAC03/1-A1
+  // Plus compact 2-digit fallback: FAC03/301, F03/101
   const match =
-    clean.match(/^FAC0?3[\/\-_]?([123])[\-_./]([A-Z0-9]{1,8})$/) ||
-    clean.match(/^FAC0?3[\/\-_]?([123])(\d{2})$/);
+    normalized.match(/^(?:FAC|F)0?3[\/\-_]?0?([123])[\-_./]([A-Z0-9]{1,8})$/) ||
+    normalized.match(/^0?3[\/\-_]0?([123])[\-_./]([A-Z0-9]{1,8})$/) ||
+    normalized.match(/^(?:FAC|F)0?3[\/\-_]?([123])(\d{2})$/);
   if (!match) return null;
 
   const gateNum = Number(match[1]) as 1 | 2 | 3;
@@ -472,7 +486,9 @@ function createHeightBadgeSpriteTexture(
   heightMm: number,
   isOver: boolean,
   isWarn: boolean,
-  isThai: boolean
+  isThai: boolean,
+  totalQty = 0,
+  itemCount = 0
 ): THREE.CanvasTexture {
   const canvas = document.createElement("canvas");
   canvas.width = 440;
@@ -502,17 +518,27 @@ function createHeightBadgeSpriteTexture(
   ctx.textBaseline = "middle";
   const topText = isOver
     ? `${slotCode} • ${isThai ? "เกิน 1,200 มม.!" : "> 1,200 mm!"}`
+    : heightMm <= 0
+    ? `${slotCode} • ${isThai ? "รอความหนา" : "Pending mm"}`
     : slotCode;
   ctx.fillText(topText, 220, 44);
 
-  // Main millimeter readout
+  // Main millimeter readout (or sheet/item count when thickness is not yet available)
   ctx.fillStyle = "#ffffff";
-  ctx.font = "800 48px 'Noto Sans Thai', monospace";
-  const mmText = `${heightMm.toLocaleString(undefined, {
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 1,
-  })} ${isThai ? "มม." : "mm"}`;
-  ctx.fillText(mmText, 220, 102);
+  ctx.font = "800 46px 'Noto Sans Thai', monospace";
+  const mainText =
+    heightMm > 0
+      ? `${heightMm.toLocaleString(undefined, {
+          minimumFractionDigits: 0,
+          maximumFractionDigits: 1,
+        })} ${isThai ? "มม." : "mm"}`
+      : totalQty > 0
+      ? `${totalQty.toLocaleString(undefined, {
+          minimumFractionDigits: 0,
+          maximumFractionDigits: 2,
+        })} ${isThai ? "แผ่น" : "pcs"}`
+      : `${itemCount.toLocaleString()} ${isThai ? "รายการ" : "items"}`;
+  ctx.fillText(mainText, 220, 102);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -630,6 +656,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
   // Drag-to-Move Stack Position mode state
   const [moveMode, setMoveMode] = useState<boolean>(false);
   const [isUpdatingCoord, setIsUpdatingCoord] = useState<boolean>(false);
+  const [showUnmappedList, setShowUnmappedList] = useState<boolean>(false);
 
   // Refs to bridge React state & Three.js scene without tearing down WebGLRenderer
   const sceneApiRef = useRef<{
@@ -664,7 +691,14 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
   // ============================================================================
   // 1. Build Real-Time Building 03 Stack Dataset from Live Batch & Bundle Stock
   // ============================================================================
-  const { slots, unmappedCount, stats, suggestedFreeLabelsByGate, deletedDefaultsByGate } = useMemo(() => {
+  const {
+    slots,
+    unmappedCount,
+    unmappedItems,
+    stats,
+    suggestedFreeLabelsByGate,
+    deletedDefaultsByGate,
+  } = useMemo(() => {
     const itemsBySlot = new Map<string, Rm3DStackItem[]>();
     const slotCodesByGate: Record<1 | 2 | 3, Set<string>> = {
       1: new Set<string>(),
@@ -701,14 +735,42 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
       customSlotSet.add(parsed.canonical);
     });
 
-    let nonFac03Items = 0;
+    const activeStockById = new Map<string, RmStockRecord>();
+    rmStock.forEach((rec) => {
+      if (rec.status !== "issued") {
+        activeStockById.set(rec.id, rec);
+      }
+    });
+
+    const unmappedList: Rm3DUnmappedItem[] = [];
+    const representedStockIds = new Set<string>();
+    const representedCompositeKeys = new Set<string>();
+
+    const makeCompositeKey = (
+      kind: "batch" | "bundle",
+      batch: string,
+      batchHu: string,
+      loc: string
+    ) =>
+      `${kind}|${String(batch || "").trim().toUpperCase()}|${String(batchHu || "").trim().toUpperCase()}|${String(loc || "").trim().toUpperCase()}`;
 
     // Aggregate Batch stock rows (already have stackHeight in mm)
     batchStockRows.forEach((row) => {
       if (!row.scannedLocation || row.scannedLocation === "-") return;
       const parsed = parseFac03StackLocation(row.scannedLocation);
+      const locKey = parsed ? parsed.canonical : row.scannedLocation.trim().toUpperCase();
+      if (row.recordId) representedStockIds.add(row.recordId);
+      representedCompositeKeys.add(makeCompositeKey("batch", row.batch, "", locKey));
+
       if (!parsed) {
-        nonFac03Items += 1;
+        unmappedList.push({
+          id: row.key,
+          kind: "batch",
+          code: row.batch || row.materialNo || "-",
+          location: row.scannedLocation.trim(),
+          qty: Number(row.qtyNum) || 0,
+          weightKg: Number(row.weightKg) || 0,
+        });
         return;
       }
       slotCodesByGate[parsed.gate].add(parsed.canonical);
@@ -739,14 +801,35 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
     bundleStockRows.forEach((row) => {
       if (!row.scannedLocation || row.scannedLocation === "-") return;
       const parsed = parseFac03StackLocation(row.scannedLocation);
+      const locKey = parsed ? parsed.canonical : row.scannedLocation.trim().toUpperCase();
+      if (row.recordId) representedStockIds.add(row.recordId);
+      representedCompositeKeys.add(
+        makeCompositeKey("bundle", row.batch, row.batchHu, locKey)
+      );
+
       if (!parsed) {
-        nonFac03Items += 1;
+        unmappedList.push({
+          id: row.key,
+          kind: "bundle",
+          code: row.batchHu || row.batch || "-",
+          location: row.scannedLocation.trim(),
+          qty: Number(row.inboundQty) || 0,
+          weightKg: Number(row.weightKg) || 0,
+        });
         return;
       }
       slotCodesByGate[parsed.gate].add(parsed.canonical);
       const list = itemsBySlot.get(parsed.canonical) || [];
+      const linkedStock = row.recordId ? activeStockById.get(row.recordId) : undefined;
+      const rawThicknessStr =
+        row.thickness && row.thickness !== "-"
+          ? row.thickness
+          : linkedStock?.certThickness || "0";
       const thicknessMm =
-        parseFloat(String(row.thickness || "0").replace(/,/g, "")) || 0;
+        parseFloat(String(rawThicknessStr).replace(/,/g, "")) || 0;
+      const dispT = row.thickness && row.thickness !== "-" ? row.thickness : linkedStock?.certThickness || "-";
+      const dispW = row.width && row.width !== "-" ? row.width : linkedStock?.width || "-";
+      const dispL = row.length && row.length !== "-" ? row.length : linkedStock?.length || "-";
       list.push({
         id: row.key,
         kind: "bundle",
@@ -754,12 +837,69 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
         batch: row.batch,
         batchHu: row.batchHu,
         grade: "-",
-        dimensions: `${row.thickness || "-"} × ${row.width || "-"} × ${row.length || "-"}`,
+        dimensions: `${dispT} × ${dispW} × ${dispL}`,
         thicknessMm,
         qty: Number(row.inboundQty) || 0,
         weightKg: Number(row.weightKg) || 0,
         heightMm: Number(thicknessMm.toFixed(2)),
         description: row.description || "-",
+      });
+      itemsBySlot.set(parsed.canonical, list);
+    });
+
+    // Direct rmStock safety pass: guarantee every active inbound record with a location is represented
+    activeStockById.forEach((rec) => {
+      if (representedStockIds.has(rec.id)) return;
+      const rawLoc = String(rec.location || "").trim();
+      if (!rawLoc || rawLoc === "-") return;
+      const kind: "batch" | "bundle" =
+        rec.internalSubMode === "bundle" ? "bundle" : "batch";
+      const parsed = parseFac03StackLocation(rawLoc);
+      const locKey = parsed ? parsed.canonical : rawLoc.toUpperCase();
+      const compKey = makeCompositeKey(kind, rec.batch, rec.batchHu || "", locKey);
+      if (representedCompositeKeys.has(compKey)) return;
+      representedStockIds.add(rec.id);
+      representedCompositeKeys.add(compKey);
+
+      const code =
+        kind === "bundle"
+          ? rec.batchHu || rec.batch || rec.materialNo || rec.id
+          : rec.batch || rec.materialNo || rec.id;
+
+      if (!parsed) {
+        unmappedList.push({
+          id: `DIRECT-${rec.id}`,
+          kind,
+          code,
+          location: rawLoc,
+          qty: Number(rec.inboundQty) || 0,
+          weightKg: Number(rec.weightKg) || 0,
+        });
+        return;
+      }
+
+      slotCodesByGate[parsed.gate].add(parsed.canonical);
+      const list = itemsBySlot.get(parsed.canonical) || [];
+      const thicknessMm =
+        parseFloat(String(rec.certThickness || "0").replace(/,/g, "")) || 0;
+      const qty = Number(rec.inboundQty) || 0;
+      const heightMm =
+        kind === "bundle"
+          ? Number(thicknessMm.toFixed(2))
+          : Number((qty * thicknessMm).toFixed(2));
+      list.push({
+        id: `DIRECT-${rec.id}`,
+        kind,
+        code,
+        batch: rec.batch || "-",
+        batchHu: rec.batchHu || undefined,
+        grade: rec.grade || "-",
+        dimensions: `${rec.certThickness || "-"} × ${rec.width || "-"} × ${rec.length || "-"}`,
+        thicknessMm,
+        qty,
+        weightKg: Number(rec.weightKg) || 0,
+        heightMm,
+        description: rec.description || "-",
       });
       itemsBySlot.set(parsed.canonical, list);
     });
@@ -904,7 +1044,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
 
     return {
       slots: builtSlots,
-      unmappedCount: nonFac03Items,
+      unmappedCount: unmappedList.length,
+      unmappedItems: unmappedList,
       suggestedFreeLabelsByGate: suggestedByGate,
       deletedDefaultsByGate: deletedByGate,
       stats: {
@@ -918,6 +1059,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
   }, [
     batchStockRows,
     bundleStockRows,
+    rmStock,
     customSlotCodes,
     hiddenSlotCodes,
     slotPositions,
@@ -1918,7 +2060,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
     slotGroupsMapRef.current.clear();
 
     slots.forEach((slot) => {
-      const hasStock = slot.items.length > 0 && slot.totalHeightMm > 0;
+      const hasStock = slot.items.length > 0;
       const matchesFilter =
         slotFilter === "ALL" ||
         (slotFilter === "OCCUPIED" && hasStock) ||
@@ -2045,7 +2187,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
       let visualStackHeight = 0;
       if (hasStock && !dimmed) {
         visualStackHeight = Math.max(
-          0.08,
+          0.16,
           (slot.totalHeightMm / 1000) * verticalScale
         );
 
@@ -2126,7 +2268,9 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
           slot.totalHeightMm,
           slot.isOverLimit,
           slot.isNearLimit,
-          isThai
+          isThai,
+          slot.totalQty,
+          slot.items.length
         );
         const badgeMat = new THREE.SpriteMaterial({
           map: badgeTex,
@@ -2510,11 +2654,47 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
               </strong>
             </div>
             {unmappedCount > 0 && (
-              <div className="flex items-center justify-between gap-2 text-[#b45309] dark:text-amber-300 font-semibold">
-                <span>{isThai ? "นอก FAC03" : "Outside FAC03"}</span>
-                <strong className="font-mono tabular-nums">
-                  {unmappedCount} {isThai ? "รายการ" : "items"}
-                </strong>
+              <div className="pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setShowUnmappedList((v) => !v)}
+                  className="w-full flex items-center justify-between gap-2 text-[#b45309] dark:text-amber-300 font-semibold hover:underline cursor-pointer"
+                  title={
+                    isThai
+                      ? "คลิกดูรายการที่ Location อยู่นอกรูปแบบอาคาร 03 (FAC03/1-01..)"
+                      : "Click to view items whose location is outside Building 03 (FAC03/1-01..)"
+                  }
+                >
+                  <span className="inline-flex items-center gap-1">
+                    <span>{isThai ? "นอก FAC03" : "Outside FAC03"}</span>
+                    {showUnmappedList ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                  </span>
+                  <strong className="font-mono tabular-nums">
+                    {unmappedCount} {isThai ? "รายการ" : "items"}
+                  </strong>
+                </button>
+                {showUnmappedList && (
+                  <div className="mt-1.5 rounded-[4px] border border-amber-200 dark:border-amber-700/60 bg-amber-50/80 dark:bg-amber-950/30 p-1.5 max-h-[120px] overflow-y-auto space-y-1">
+                    <div className="text-[9.5px] leading-tight text-amber-800 dark:text-amber-200">
+                      {isThai
+                        ? "รายการเหล่านี้ไม่ได้ระบุเป็น FAC03/1-01, /2-01, /3-01 จึงไม่แสดงในอาคาร 03 (คลิกกองว่างเพื่อย้ายลงได้):"
+                        : "Not formatted as FAC03/1-01, /2-01, /3-01 (click any slot to relocate):"}
+                    </div>
+                    {unmappedItems.map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex items-center justify-between gap-1.5 text-[10px] font-mono border-t border-amber-200/70 dark:border-amber-800/50 pt-0.5"
+                      >
+                        <span className="truncate font-semibold text-[#1d2d3e] dark:text-slate-100">
+                          {item.kind === "bundle" ? `HU ${item.code}` : item.code}
+                        </span>
+                        <span className="shrink-0 text-amber-800 dark:text-amber-300">
+                          {item.location}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>

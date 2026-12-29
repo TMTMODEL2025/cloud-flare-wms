@@ -2524,7 +2524,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     rmStock.forEach((r) => {
       if (r.internalSubMode === "bundle" || r.status === "issued") return;
       if (consumedScanIds.has(r.id)) return;
-      const normBatch = (r.batch || "").trim().toUpperCase();
+      const normBatch =
+        (r.batch || "").trim().toUpperCase() ||
+        (r.materialNo || "").trim().toUpperCase();
       if (!normBatch) return;
       consumedScanIds.add(r.id);
 
@@ -2667,6 +2669,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     const consumedScanIds = new Set<string>();
     const rows: Array<{
       key: string;
+      recordId?: string;
       compareStatus: "matched" | "unscanned" | "no_sap";
       scannedLocation: string;
       machine: string;
@@ -2769,6 +2772,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
 
       rows.push({
         key: `SAP-BUNDLE-${resolvedHu || normBatch}-${idx}`,
+        recordId: scanned?.id,
         compareStatus: scanned ? "matched" : "unscanned",
         scannedLocation: scanned?.location || "",
         machine: scanned?.machine || "",
@@ -2801,6 +2805,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
 
       noSapBundleRows.push({
         key: `SCAN-BUNDLE-${r.id}`,
+        recordId: r.id,
         compareStatus: r.hasSapData ? "matched" : "no_sap",
         scannedLocation: r.location || "-",
         machine: r.machine || "",
@@ -2860,6 +2865,30 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         .includes(q);
     });
   }, [bundleStockComparison, stockSearch, stockCompareFilter]);
+
+  const fac03LocationSuggestions = useMemo(() => {
+    const hiddenSet = new Set(
+      (rmFac03SlotsConfig.hiddenSlots || []).map((c) => {
+        const parsed = parseFac03StackLocation(c);
+        return parsed ? parsed.canonical : String(c || "").trim().toUpperCase();
+      })
+    );
+    const codeSet = new Set<string>();
+    ([1, 2, 3] as const).forEach((gate) => {
+      const spec = getFac03GateLayoutSpec(gate);
+      for (let i = 1; i <= spec.defaultSlots; i++) {
+        const code = `FAC03/${gate}-${String(i).padStart(2, "0")}`;
+        if (!hiddenSet.has(code)) codeSet.add(code);
+      }
+    });
+    (rmFac03SlotsConfig.customSlots || []).forEach((c) => {
+      const parsed = parseFac03StackLocation(c);
+      if (parsed) codeSet.add(parsed.canonical);
+    });
+    return Array.from(codeSet).sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true })
+    );
+  }, [rmFac03SlotsConfig.customSlots, rmFac03SlotsConfig.hiddenSlots]);
 
   // Single-pass active stock metrics (replaces repeated inline .filter() calls)
   const { activeStockCount, totalActiveWeightKg } = useMemo(() => {
@@ -3123,6 +3152,12 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
             </div>
           )}
 
+          <datalist id="rm-fac03-location-list">
+            {fac03LocationSuggestions.map((code) => (
+              <option key={code} value={code} />
+            ))}
+          </datalist>
+
           <div className={`${FIORI_PANEL} p-2.5 sm:p-3 space-y-2 sm:space-y-2.5`}>
             {/* Inbound Category & Sub-Mode Toolbar (Single Compact Row on Mobile) */}
             <div className="flex items-center justify-between gap-1.5 sm:gap-2 pb-2 sm:pb-2.5 border-b border-[#e5eaee] dark:border-[#1e3a5f]">
@@ -3347,7 +3382,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               }
                             }
                           }}
-                          placeholder="Location"
+                          list="rm-fac03-location-list"
+                          placeholder={isThai ? "Location (เช่น FAC03/1-01)" : "Location (e.g. FAC03/1-01)"}
                           className={`${FIORI_CONTROL_INPUT} !h-[28px] sm:!h-[30px] w-full pl-2.5 pr-6 font-mono font-semibold`}
                         />
                         {inboundLocation && (
@@ -3514,7 +3550,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               }
                             }
                           }}
-                          placeholder="Location"
+                          list="rm-fac03-location-list"
+                          placeholder={isThai ? "Location (เช่น FAC03/1-01)" : "Location (e.g. FAC03/1-01)"}
                           className={`${FIORI_CONTROL_INPUT} !h-[28px] sm:!h-[30px] w-full pl-2.5 pr-6 font-mono font-semibold`}
                         />
                         {inboundLocation && (
@@ -3716,7 +3753,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                                 }
                               }
                             }}
-                            placeholder="Location"
+                            list="rm-fac03-location-list"
+                            placeholder={isThai ? "Location (เช่น FAC03/1-01)" : "Location (e.g. FAC03/1-01)"}
                             className={`${FIORI_CONTROL_INPUT} !h-[28px] sm:!h-[30px] w-full pl-2.5 pr-6 font-mono font-semibold`}
                           />
                           {inboundLocation && (
