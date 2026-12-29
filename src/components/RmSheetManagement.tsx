@@ -337,12 +337,10 @@ function parseRmSapMasterText(
           headerMap!["length"] = idx;
         } else if (c.includes("grade") || c.includes("เกรด")) {
           headerMap!["grade"] = idx;
-        } else if (
-          c.includes("unrestr") ||
-          c.includes("น้ำหนัก") ||
-          c.includes("weight")
-        ) {
+        } else if (c.includes("unrestr")) {
           headerMap!["unrestricted"] = idx;
+        } else if (c.includes("น้ำหนัก") || c.includes("weight")) {
+          headerMap!["weightKg"] = idx;
         } else if (c.includes("จำนวน") || c.includes("qty") || c.includes("แผ่น")) {
           headerMap!["inboundQty"] = idx;
         } else if (
@@ -413,6 +411,7 @@ function parseRmSapMasterText(
       if (!batchVal && !batchHuVal) continue;
 
       const rawUnrestr = getCol("unrestricted");
+      const rawWeightCol = getCol("weightKg");
       const rawQty = getCol("inboundQty");
 
       const certThicknessVal = getCol("certThickness") || "-";
@@ -421,15 +420,24 @@ function parseRmSapMasterText(
 
       // Resolve จำนวน (SAP) และคำนวณ น้ำหนัก (SAP) อัตโนมัติ = จำนวน × หนา Certificated. × กว้าง × ยาว × 0.00000785
       const parsedUnrestrNum = parseFloat(rawUnrestr.replace(/,/g, "")) || 0;
+      const explicitWeightNum = parseFloat(rawWeightCol.replace(/,/g, "")) || 0;
       const explicitQtyNum = parseFloat(rawQty.replace(/,/g, "")) || 0;
+      const hasUnrestrCol = headerMap["unrestricted"] !== undefined;
       const descVal = getCol("description") || "-";
       const bundleDims = isBundleRow
         ? parseMaterialDescriptionDimensions(descVal)
         : { thickness: "-", width: "-", length: "-" };
+      const hasDimVal = (v: string) => Boolean(v && v.trim() && v.trim() !== "-");
+      const effBundleT = hasDimVal(certThicknessVal) ? certThicknessVal : bundleDims.thickness;
+      const effBundleW = hasDimVal(widthVal) ? widthVal : bundleDims.width;
+      const effBundleL = hasDimVal(lengthVal) ? lengthVal : bundleDims.length;
+
       const parsedQty = !isBundleRow
         ? explicitQtyNum > 0
           ? explicitQtyNum
           : parsedUnrestrNum
+        : hasUnrestrCol
+        ? parsedUnrestrNum
         : explicitQtyNum > 0
         ? explicitQtyNum
         : 1;
@@ -437,21 +445,18 @@ function parseRmSapMasterText(
         ? calculateRmFormulaWeightKg(parsedQty, certThicknessVal, widthVal, lengthVal)
         : 0;
       const bundleFormulaWeight = isBundleRow
-        ? calculateRmFormulaWeightKg(
-            parsedQty,
-            bundleDims.thickness,
-            bundleDims.width,
-            bundleDims.length
-          )
+        ? calculateRmFormulaWeightKg(parsedQty, effBundleT, effBundleW, effBundleL)
         : 0;
       const parsedWeight = isBundleRow
-        ? parsedUnrestrNum > 0
-          ? parsedUnrestrNum
-          : bundleFormulaWeight
+        ? explicitWeightNum > 0
+          ? explicitWeightNum
+          : bundleFormulaWeight > 0
+          ? bundleFormulaWeight
+          : 0
         : batchFormulaWeight > 0
         ? batchFormulaWeight
-        : explicitQtyNum > 0 && parsedUnrestrNum > 0
-        ? parsedUnrestrNum
+        : explicitWeightNum > 0
+        ? explicitWeightNum
         : 0;
 
       // Fallback positional reading for columns 9, 10, 11, 12 if standard 13-col Batch table
@@ -494,7 +499,9 @@ function parseRmSapMasterText(
         grade: getCol("grade") || "-",
         unrestricted: !isBundleRow
           ? rawQty || rawUnrestr || (parsedQty > 0 ? String(parsedQty) : "0")
-          : rawUnrestr || (parsedWeight > 0 ? parsedWeight.toFixed(3) : "0.000"),
+          : hasUnrestrCol
+          ? rawUnrestr || String(parsedQty)
+          : rawWeightCol || (parsedWeight > 0 ? parsedWeight.toFixed(3) : "0.000"),
         weightKg: parsedWeight,
         inboundQty: parsedQty,
         manufacturer: manufacturerVal,
@@ -1686,8 +1693,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       setLastScannedBanner({
         type: "warning",
         message: isThai
-          ? "กรุณาระบุจำนวน (แผ่น) ในโหมดรับภายใน Bundle ก่อนบันทึก"
-          : "Quantity is required for Internal Bundle Inbound",
+          ? "กรุณาระบุจำนวน (แผ่น) ในโหมดรับภายใน HU ก่อนบันทึก"
+          : "Quantity is required for Internal HU Inbound",
       });
       showToast(
         isThai
@@ -1822,8 +1829,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       setLastScannedBanner({
         type: "success",
         message: isThai
-          ? `รับภายใน Bundle สำเร็จ! เครื่อง ${activeMachine} • BAHCH HU: [${saved.batchHu}] -> Location: ${saved.location}`
-          : `Bundle Inbound Saved! Machine ${activeMachine} • BAHCH HU: [${saved.batchHu}] -> ${saved.location}`,
+          ? `รับภายใน HU สำเร็จ! เครื่อง ${activeMachine} • BAHCH HU: [${saved.batchHu}] -> Location: ${saved.location}`
+          : `HU Inbound Saved! Machine ${activeMachine} • BAHCH HU: [${saved.batchHu}] -> ${saved.location}`,
         detail: isThai
           ? `สต๊อกเดิม ${existingQty.toLocaleString()} + เพิ่ม ${addedQty.toLocaleString()} = รวม ${saved.inboundQty.toLocaleString()} แผ่น • น้ำหนักรวม: ${saved.weightKg.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 3 })} KG (+${addedWeightKg.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 3 })} KG)`
           : `Prev ${existingQty} + ${addedQty} = Total ${saved.inboundQty} pcs • Total Weight: ${saved.weightKg} KG (+${addedWeightKg} KG)`,
@@ -2656,6 +2663,33 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       (i) => (i.sapType || (i.batchHu ? "bundle" : "batch")) === "bundle"
     );
 
+    const hasDim = (v?: string | null) => Boolean(v && v.trim() && v.trim() !== "-");
+    const pickDim = (...vals: Array<string | undefined | null>) => {
+      for (const v of vals) {
+        if (hasDim(v)) return v!.trim();
+      }
+      return "-";
+    };
+
+    // Index dimensions (หนา Certificated. / กว้าง / ยาว) by Batch across all uploaded SAP items
+    // so Bundle rows can also inherit col E/F/G dimensions uploaded under Batch/VM/AB/STL/ฝาก
+    const sapDimsByBatch = new Map<
+      string,
+      { certThickness: string; width: string; length: string }
+    >();
+    rmSapItems.forEach((item) => {
+      const bKey = (item.batch || "").trim().toUpperCase();
+      if (!bKey) return;
+      if (hasDim(item.certThickness) || hasDim(item.width) || hasDim(item.length)) {
+        const prev = sapDimsByBatch.get(bKey);
+        sapDimsByBatch.set(bKey, {
+          certThickness: pickDim(prev?.certThickness, item.certThickness),
+          width: pickDim(prev?.width, item.width),
+          length: pickDim(prev?.length, item.length),
+        });
+      }
+    });
+
     const scannedByHu = new Map<string, RmStockRecord>();
     const scannedByBatch = new Map<string, RmStockRecord[]>();
     const issuedBundleHuSet = new Set<string>();
@@ -2736,7 +2770,29 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       const resolvedHu = validSapHu || scannedHu || "";
       const resolvedBatch = normBatch || (scanned?.batch || "").trim().toUpperCase() || "-";
       const resolvedDescription = sap.description || scanned?.description || "-";
-      const dims = parseMaterialDescriptionDimensions(resolvedDescription);
+      const descDims = parseMaterialDescriptionDimensions(resolvedDescription);
+      const batchSapDims =
+        resolvedBatch && resolvedBatch !== "-"
+          ? sapDimsByBatch.get(resolvedBatch)
+          : undefined;
+      const resolvedThickness = pickDim(
+        sap.certThickness,
+        scanned?.certThickness,
+        batchSapDims?.certThickness,
+        descDims.thickness
+      );
+      const resolvedWidth = pickDim(
+        sap.width,
+        scanned?.width,
+        batchSapDims?.width,
+        descDims.width
+      );
+      const resolvedLength = pickDim(
+        sap.length,
+        scanned?.length,
+        batchSapDims?.length,
+        descDims.length
+      );
 
       const needsBundlePreSapLiveMerge = Boolean(
         scanned &&
@@ -2745,15 +2801,30 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
             (Number(scanned.pendingPreSapWeightKg) || 0) > 0)
       );
 
-      const sapBundleQty = Number(sap.inboundQty) || 0;
+      const sapUnrestrNum =
+        parseFloat(String(sap.unrestricted || "").replace(/,/g, "")) || 0;
+      const is13ColBundleRecord =
+        hasDim(sap.certThickness) || hasDim(sap.width) || hasDim(sap.length);
+      const sapBundleQty = is13ColBundleRecord
+        ? sapUnrestrNum > 0
+          ? sapUnrestrNum
+          : Number(sap.inboundQty) || 0
+        : Number(sap.inboundQty) > 0
+        ? Number(sap.inboundQty)
+        : sapUnrestrNum;
       const sapBundleFormulaWeight = calculateRmFormulaWeightKg(
         sapBundleQty,
-        dims.thickness,
-        dims.width,
-        dims.length
+        resolvedThickness,
+        resolvedWidth,
+        resolvedLength
       );
-      const sapBundleWeight =
-        Number(sap.weightKg) > 0 ? Number(sap.weightKg) : sapBundleFormulaWeight;
+      const sapBundleWeight = is13ColBundleRecord
+        ? sapBundleFormulaWeight > 0
+          ? sapBundleFormulaWeight
+          : Number(sap.weightKg) || 0
+        : Number(sap.weightKg) > 0
+        ? Number(sap.weightKg)
+        : sapBundleFormulaWeight;
 
       let resolvedQty = scanned ? Number(scanned.inboundQty) || 0 : sapBundleQty || 1;
       let resolvedWeight = scanned ? Number(scanned.weightKg) || 0 : sapBundleWeight;
@@ -2772,9 +2843,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         if (preSapWeight <= 0 && preSapQty > 0) {
           const fw = calculateRmFormulaWeightKg(
             preSapQty,
-            dims.thickness,
-            dims.width,
-            dims.length
+            resolvedThickness,
+            resolvedWidth,
+            resolvedLength
           );
           preSapWeight =
             fw > 0
@@ -2802,9 +2873,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         scannedQtyNum: scanned ? resolvedQty : null,
         scannedWeightKg: scanned ? resolvedWeight : null,
         description: resolvedDescription,
-        thickness: dims.thickness,
-        width: dims.width,
-        length: dims.length,
+        thickness: resolvedThickness,
+        width: resolvedWidth,
+        length: resolvedLength,
       });
     });
 
@@ -2818,7 +2889,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       const resolvedHu = rawScanHu || "";
       const normBatch = (r.batch || "").trim().toUpperCase();
       const resolvedDescription = r.description || "-";
-      const dims = parseMaterialDescriptionDimensions(resolvedDescription);
+      const descDims = parseMaterialDescriptionDimensions(resolvedDescription);
+      const batchSapDims = normBatch ? sapDimsByBatch.get(normBatch) : undefined;
 
       noSapBundleRows.push({
         key: `SCAN-BUNDLE-${r.id}`,
@@ -2835,9 +2907,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         scannedQtyNum: Number(r.inboundQty) || 0,
         scannedWeightKg: Number(r.weightKg) || 0,
         description: resolvedDescription,
-        thickness: dims.thickness,
-        width: dims.width,
-        length: dims.length,
+        thickness: pickDim(r.certThickness, batchSapDims?.certThickness, descDims.thickness),
+        width: pickDim(r.width, batchSapDims?.width, descDims.width),
+        length: pickDim(r.length, batchSapDims?.length, descDims.length),
       });
     });
 
@@ -3242,9 +3314,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     }
                   >
                     <ScanLine size={12} className="shrink-0" />
-                    <span className="sm:hidden">Bundle</span>
+                    <span className="sm:hidden">HU</span>
                     <span className="hidden sm:inline">
-                      {isThai ? "รับภายใน Bundle" : "Internal Bundle"}
+                      {isThai ? "รับภายใน HU" : "Internal HU"}
                     </span>
                   </button>
                 </div>
@@ -4524,8 +4596,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
               <div className="px-2.5 py-1.5 sm:px-3.5 sm:py-2 border-b border-[#e5eaee] dark:border-[#1e3a5f] flex items-center justify-between gap-2 bg-[#f7f9fb] dark:bg-[#0d1b33]">
                 <span className="text-[11.5px] sm:text-[12.5px] font-bold text-[#1d2d3e] dark:text-slate-100 tabular-nums whitespace-nowrap shrink-0">
                   {isThai
-                    ? `รับภายใน Bundle (${filteredInternalBundleRecords.length.toLocaleString()})`
-                    : `Internal Bundle (${filteredInternalBundleRecords.length.toLocaleString()})`}
+                    ? `รับภายใน HU (${filteredInternalBundleRecords.length.toLocaleString()})`
+                    : `Internal HU (${filteredInternalBundleRecords.length.toLocaleString()})`}
                 </span>
 
                 <div className="relative flex-1 max-w-[180px] sm:max-w-none sm:flex-none sm:w-60">
@@ -5730,13 +5802,13 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                           </th>
                           <th className="rm-col-left">Material Description</th>
                           <th className="rm-col-right">
-                            {isThai ? "ความหนา" : "Thickness"}
+                            {isThai ? "หนา Certificated." : "Cert. Thickness"}
                           </th>
                           <th className="rm-col-right">
-                            {isThai ? "ความกว้าง" : "Width"}
+                            {isThai ? "กว้าง" : "Width"}
                           </th>
                           <th className="rm-col-right">
-                            {isThai ? "ความยาว" : "Length"}
+                            {isThai ? "ยาว" : "Length"}
                           </th>
                           <th className="rm-col-right">
                             {isThai ? "ความสูงของ Location (มม.)" : "Location Height (mm)"}
@@ -6473,28 +6545,57 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                             <th>Location</th>
                             <th>Batch</th>
                             <th>BAHCH HU</th>
-                            <th className="text-right">จำนวนรับเข้า</th>
-                            <th className="text-right">น้ำหนักรับเข้า</th>
+                            <th className="text-right">{isThai ? "จำนวน (SAP)" : "SAP Qty"}</th>
+                            <th className="text-right">{isThai ? "น้ำหนัก (SAP)" : "SAP Weight"}</th>
                             <th>Material Description</th>
+                            <th className="text-right">หนา Certificated.</th>
+                            <th className="text-right">กว้าง</th>
+                            <th className="text-right">ยาว</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {parsedSapPreview.slice(0, 50).map((item, idx) => (
-                            <tr key={`${item.batch}-${item.batchHu}-${idx}`}>
-                              <td className="font-mono">{item.storageLocation}</td>
-                              <td className="font-mono font-semibold">{item.batch}</td>
-                              <td className="font-mono font-bold text-[#4338ca] dark:text-indigo-400">
-                                {item.batchHu || <span className="text-slate-400 font-normal">-</span>}
-                              </td>
-                              <td className="font-mono tabular-nums text-right">
-                                {item.inboundQty}
-                              </td>
-                              <td className="font-mono font-bold tabular-nums text-right">
-                                {item.unrestricted}
-                              </td>
-                              <td className="max-w-[240px] truncate">{item.description}</td>
-                            </tr>
-                          ))}
+                          {parsedSapPreview.slice(0, 50).map((item, idx) => {
+                            const descDims = parseMaterialDescriptionDimensions(item.description);
+                            const previewT =
+                              item.certThickness && item.certThickness !== "-"
+                                ? item.certThickness
+                                : descDims.thickness;
+                            const previewW =
+                              item.width && item.width !== "-"
+                                ? item.width
+                                : descDims.width;
+                            const previewL =
+                              item.length && item.length !== "-"
+                                ? item.length
+                                : descDims.length;
+                            return (
+                              <tr key={`${item.batch}-${item.batchHu}-${idx}`}>
+                                <td className="font-mono">{item.storageLocation}</td>
+                                <td className="font-mono font-semibold">{item.batch}</td>
+                                <td className="font-mono font-bold text-[#4338ca] dark:text-indigo-400">
+                                  {item.batchHu || <span className="text-slate-400 font-normal">-</span>}
+                                </td>
+                                <td className="font-mono tabular-nums text-right">
+                                  {Number(item.inboundQty || 0).toLocaleString(undefined, {
+                                    minimumFractionDigits: 0,
+                                    maximumFractionDigits: 2,
+                                  })}
+                                </td>
+                                <td className="font-mono font-bold tabular-nums text-right">
+                                  {Number(item.weightKg || 0) > 0
+                                    ? Number(item.weightKg).toLocaleString(undefined, {
+                                        minimumFractionDigits: 2,
+                                        maximumFractionDigits: 3,
+                                      })
+                                    : item.unrestricted}
+                                </td>
+                                <td className="max-w-[240px] truncate">{item.description}</td>
+                                <td className="font-mono tabular-nums text-right">{previewT}</td>
+                                <td className="font-mono tabular-nums text-right">{previewW}</td>
+                                <td className="font-mono tabular-nums text-right">{previewL}</td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     )}
