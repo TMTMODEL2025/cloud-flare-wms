@@ -149,6 +149,14 @@ function normalizeScanCode(raw: string): string {
   return cleaned;
 }
 
+function formatWholeDim(val: string | number | undefined | null): string {
+  const raw = String(val ?? "").trim();
+  if (!raw || raw === "-") return "-";
+  const num = parseFloat(raw.replace(/,/g, ""));
+  if (!Number.isFinite(num)) return raw;
+  return Math.round(num).toLocaleString(undefined, { maximumFractionDigits: 0 });
+}
+
 function computeIssuedWeightKg(
   issueQty: number,
   availableQty: number,
@@ -282,6 +290,13 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
 
   // Active Staging / Production Plan Items (Step 1 -> Step 2 integration)
   const pendingPlanRows = useMemo(() => {
+    const pickDim = (...vals: Array<string | undefined | null>): string => {
+      for (const v of vals) {
+        const s = String(v ?? "").trim();
+        if (s && s !== "-") return s;
+      }
+      return "-";
+    };
     const list: Array<{
       order: RmStagingOrder;
       item: RmStagingItem;
@@ -289,6 +304,12 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
       stockAvailableQty: number;
       stockAvailableWeightKg: number;
       stockLocation: string;
+      salesOrder: string;
+      rawMaterial: string;
+      thickness: string;
+      width: string;
+      length: string;
+      planWeightKg: number;
     }> = [];
     rmStagingOrders.forEach((order) => {
       (order.items || []).forEach((item) => {
@@ -317,6 +338,34 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
           (huRow?.scannedLocation && huRow.scannedLocation !== "-" ? huRow.scannedLocation : "") ||
           item.sourceLocation ||
           "-";
+        const planSalesOrder = (item.salesOrder || "").trim();
+        const sapMatch = sapByHu.get(code) || sapByBatch.get(code);
+        const sapSalesDoc = (sapMatch?.salesDocument || "").trim();
+        const salesOrder =
+          planSalesOrder && planSalesOrder !== "-" && planSalesOrder !== "0"
+            ? planSalesOrder
+            : sapSalesDoc && sapSalesDoc !== "-" && sapSalesDoc !== "0"
+            ? sapSalesDoc
+            : "";
+        const rawMaterial = pickDim(
+          item.rawMaterial,
+          item.materialNo,
+          sapMatch?.materialNo,
+          bRows[0]?.materialNo
+        );
+        const thickness = pickDim(
+          item.thickness,
+          sapMatch?.certThickness,
+          bRows[0]?.certThickness,
+          huRow?.thickness
+        );
+        const width = pickDim(item.width, sapMatch?.width, bRows[0]?.width, huRow?.width);
+        const length = pickDim(item.length, sapMatch?.length, bRows[0]?.length, huRow?.length);
+        const explicitWeightKg = Number(item.weightKg) || 0;
+        const planWeightKg =
+          explicitWeightKg > 0
+            ? explicitWeightKg
+            : calculateFormulaWeightKg(progress.plannedQty, thickness, width, length) || 0;
         list.push({
           order,
           item,
@@ -324,17 +373,31 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
           stockAvailableQty,
           stockAvailableWeightKg,
           stockLocation,
+          salesOrder,
+          rawMaterial,
+          thickness,
+          width,
+          length,
+          planWeightKg,
         });
       });
     });
     return list;
-  }, [rmStagingOrders, rmTransactions, batchRowsByBatchMap, bundleByHuMap, bundleByBatchMap]);
+  }, [
+    rmStagingOrders,
+    rmTransactions,
+    batchRowsByBatchMap,
+    bundleByHuMap,
+    bundleByBatchMap,
+    sapByHu,
+    sapByBatch,
+  ]);
 
   const filteredPendingPlanRows = useMemo(() => {
     const q = planSearch.trim().toLowerCase();
     if (!q) return pendingPlanRows;
-    return pendingPlanRows.filter(({ order, item, stockLocation }) =>
-      `${order.orderNo} ${order.machineId} ${item.batch} ${item.batchHu || ""} ${item.rawMaterial || ""} ${item.grade} ${item.customerFor || ""} ${stockLocation}`
+    return pendingPlanRows.filter(({ order, item, stockLocation, salesOrder, rawMaterial }) =>
+      `${order.orderNo} ${salesOrder} ${order.machineId} ${rawMaterial} ${item.batch} ${item.batchHu || ""} ${item.grade} ${item.customerFor || ""} ${stockLocation}`
         .toLowerCase()
         .includes(q)
     );
@@ -568,6 +631,13 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
   }, [issueQtyInput]);
 
   const deductionPreview = useMemo(() => {
+    const planLimitQty =
+      matchedStagingMatch && matchedStagingMatch.progress.plannedQty > 0
+        ? matchedStagingMatch.progress.remainingQty
+        : null;
+    const exceedsPlan =
+      planLimitQty !== null && parsedIssueQty > planLimitQty + 0.0001;
+
     if (!resolvedTarget) {
       return {
         issuedWeightKg: 0,
@@ -575,13 +645,15 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
         remainingWeightKg: 0,
         isFullIssue: false,
         exceedsStock: false,
+        exceedsPlan,
+        planLimitQty,
       };
     }
 
     const availQty = resolvedTarget.availableQty;
     const availWeight = resolvedTarget.availableWeightKg;
     const exceedsStock = parsedIssueQty > availQty + 0.0001;
-    const effectiveQty = exceedsStock ? 0 : parsedIssueQty;
+    const effectiveQty = exceedsStock || exceedsPlan ? 0 : parsedIssueQty;
     const isFullIssue =
       effectiveQty > 0 && availQty > 0 && effectiveQty >= availQty - 0.0001;
 
@@ -608,8 +680,10 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
       remainingWeightKg,
       isFullIssue,
       exceedsStock,
+      exceedsPlan,
+      planLimitQty,
     };
-  }, [resolvedTarget, parsedIssueQty]);
+  }, [resolvedTarget, parsedIssueQty, matchedStagingMatch]);
 
   // ============================================================================
   // Searchable Stock Batch / Bundle Options Dropdown (Synced with สต๊อก Batch)
@@ -895,6 +969,20 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
       return;
     }
 
+    if (deductionPreview.exceedsPlan && matchedStagingMatch) {
+      playBeep("error");
+      const planRem = matchedStagingMatch.progress.remainingQty;
+      const planTotal = matchedStagingMatch.progress.plannedQty;
+      showToast(
+        isThai
+          ? `ห้ามจ่ายเกินจำนวนในแผนเตรียมเบิก (จ่ายได้สูงสุด ${planRem.toLocaleString()} จากแผน ${planTotal.toLocaleString()} แผ่น — สามารถจ่ายน้อยกว่าได้)`
+          : `Cannot exceed planned quantity (max ${planRem.toLocaleString()} of ${planTotal.toLocaleString()} pcs; partial issue is allowed)`,
+        "error"
+      );
+      qtyInputRef.current?.focus();
+      return;
+    }
+
     if (!machineInput.trim()) {
       playBeep("warning");
       showToast(
@@ -1093,10 +1181,17 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
 
   const hasMachineInput = Boolean(machineInput.trim());
 
+  const maxAllowedQty = resolvedTarget
+    ? deductionPreview.planLimitQty !== null
+      ? Math.min(resolvedTarget.availableQty, deductionPreview.planLimitQty)
+      : resolvedTarget.availableQty
+    : 0;
+
   const canSubmit =
     Boolean(resolvedTarget) &&
     parsedIssueQty > 0 &&
     !deductionPreview.exceedsStock &&
+    !deductionPreview.exceedsPlan &&
     hasMachineInput &&
     !isSubmitting;
 
@@ -1399,18 +1494,22 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                   <Layers size={12} className="text-[#b45309] dark:text-amber-400" />
                   <span>{isThai ? "จำนวนจ่ายออก (แผ่น) *" : "Issue Qty (Sheets) *"}</span>
                 </label>
-                {resolvedTarget && resolvedTarget.availableQty > 0 && (
+                {resolvedTarget && maxAllowedQty > 0 && (
                   <button
                     type="button"
                     onClick={() => {
-                      setIssueQtyInput(String(resolvedTarget.availableQty));
+                      setIssueQtyInput(String(maxAllowedQty));
                       qtyInputRef.current?.focus();
                     }}
                     className="text-[10.5px] font-bold text-[#087eaf] dark:text-[#38bdf8] hover:underline cursor-pointer"
                   >
-                    {isThai
-                      ? `ทั้งหมด (${resolvedTarget.availableQty.toLocaleString()})`
-                      : `All (${resolvedTarget.availableQty.toLocaleString()})`}
+                    {deductionPreview.planLimitQty !== null
+                      ? isThai
+                        ? `สูงสุดตามแผน (${maxAllowedQty.toLocaleString()})`
+                        : `Max Plan (${maxAllowedQty.toLocaleString()})`
+                      : isThai
+                      ? `ทั้งหมด (${maxAllowedQty.toLocaleString()})`
+                      : `All (${maxAllowedQty.toLocaleString()})`}
                   </button>
                 )}
               </div>
@@ -1420,19 +1519,20 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                 inputMode="decimal"
                 step="any"
                 min="0"
+                max={resolvedTarget ? maxAllowedQty : undefined}
                 value={issueQtyInput}
                 onChange={(e) => setIssueQtyInput(e.target.value)}
                 placeholder={
                   resolvedTarget
                     ? isThai
-                      ? `สูงสุด ${resolvedTarget.availableQty.toLocaleString()} แผ่น`
-                      : `Max ${resolvedTarget.availableQty.toLocaleString()}`
+                      ? `สูงสุด ${maxAllowedQty.toLocaleString()} แผ่น`
+                      : `Max ${maxAllowedQty.toLocaleString()}`
                     : isThai
                     ? "ระบุจำนวนแผ่น..."
                     : "Enter qty..."
                 }
                 className={`${FIORI_CONTROL_INPUT} w-full px-2.5 font-mono font-bold text-right ${
-                  deductionPreview.exceedsStock
+                  deductionPreview.exceedsStock || deductionPreview.exceedsPlan
                     ? "!border-rose-500 !text-rose-600 dark:!text-rose-400"
                     : ""
                 }`}
@@ -1700,7 +1800,9 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                       </div>
                       <div className="mt-0.5 flex items-baseline justify-between gap-2 tabular-nums">
                         <span className="text-[15px] font-bold font-mono text-amber-800 dark:text-amber-300 leading-tight">
-                          {parsedIssueQty > 0 && !deductionPreview.exceedsStock
+                          {parsedIssueQty > 0 &&
+                          !deductionPreview.exceedsStock &&
+                          !deductionPreview.exceedsPlan
                             ? `-${parsedIssueQty.toLocaleString()}`
                             : "0"}{" "}
                           {isThai ? "แผ่น" : "pcs"}
@@ -1720,7 +1822,7 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                     {/* Cell 3: Remaining After Issue */}
                     <div
                       className={`px-3.5 py-2 ${
-                        deductionPreview.exceedsStock
+                        deductionPreview.exceedsStock || deductionPreview.exceedsPlan
                           ? "bg-rose-50/70 dark:bg-rose-950/30"
                           : deductionPreview.isFullIssue
                           ? "bg-emerald-50/70 dark:bg-emerald-950/25"
@@ -1731,16 +1833,18 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                         <span className="text-[11px] font-semibold text-[#556b82] dark:text-slate-400">
                           {isThai ? "คงเหลือหลังตัดสต๊อก" : "Remaining After Issue"}
                         </span>
-                        {deductionPreview.isFullIssue && !deductionPreview.exceedsStock && (
-                          <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
-                            {isThai ? "ตัดออกจากหน้าสต๊อกหมด" : "Fully Cleared"}
-                          </span>
-                        )}
+                        {deductionPreview.isFullIssue &&
+                          !deductionPreview.exceedsStock &&
+                          !deductionPreview.exceedsPlan && (
+                            <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                              {isThai ? "ตัดออกจากหน้าสต๊อกหมด" : "Fully Cleared"}
+                            </span>
+                          )}
                       </div>
                       <div className="mt-0.5 flex items-baseline justify-between gap-2 tabular-nums">
                         <span
                           className={`text-[15px] font-bold font-mono leading-tight ${
-                            deductionPreview.exceedsStock
+                            deductionPreview.exceedsStock || deductionPreview.exceedsPlan
                               ? "text-rose-600 dark:text-rose-400"
                               : deductionPreview.isFullIssue
                               ? "text-emerald-700 dark:text-emerald-300"
@@ -1750,12 +1854,16 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                           {deductionPreview.exceedsStock
                             ? isThai
                               ? "เกินสต๊อก"
-                              : "Exceeds"
+                              : "Exceeds Stock"
+                            : deductionPreview.exceedsPlan
+                            ? isThai
+                              ? "เกินแผนจ่าย"
+                              : "Exceeds Plan"
                             : `${deductionPreview.remainingQty.toLocaleString()} ${
                                 isThai ? "แผ่น" : "pcs"
                               }`}
                         </span>
-                        {!deductionPreview.exceedsStock && (
+                        {!deductionPreview.exceedsStock && !deductionPreview.exceedsPlan && (
                           <span className="text-[11px] font-mono text-[#556b82] dark:text-slate-300">
                             {deductionPreview.remainingWeightKg.toLocaleString(undefined, {
                               minimumFractionDigits: 2,
@@ -1776,6 +1884,22 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                         {isThai
                           ? `จำนวนจ่ายออก (${parsedIssueQty.toLocaleString()} แผ่น) เกินยอดคงเหลือในสต๊อก (สูงสุด ${resolvedTarget.availableQty.toLocaleString()} แผ่น)`
                           : `Issue quantity (${parsedIssueQty.toLocaleString()}) exceeds available stock (max ${resolvedTarget.availableQty.toLocaleString()}).`}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Over-plan Error */}
+                  {deductionPreview.exceedsPlan && matchedStagingMatch && (
+                    <div className="flex items-center gap-2 text-[11.5px] font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-[4px] px-3 py-1.5">
+                      <AlertTriangle size={13} className="shrink-0" />
+                      <span>
+                        {matchedStagingMatch.progress.issuedQty > 0
+                          ? isThai
+                            ? `ห้ามจ่ายเกินจำนวนในแผนเตรียมเบิก: ตามแผน ${matchedStagingMatch.progress.plannedQty.toLocaleString()} แผ่น (จ่ายแล้ว ${matchedStagingMatch.progress.issuedQty.toLocaleString()} แผ่น • จ่ายได้สูงสุดอีก ${matchedStagingMatch.progress.remainingQty.toLocaleString()} แผ่น สามารถจ่ายน้อยกว่าได้)`
+                            : `Cannot exceed planned quantity: planned ${matchedStagingMatch.progress.plannedQty.toLocaleString()} pcs (${matchedStagingMatch.progress.issuedQty.toLocaleString()} already issued • max remaining ${matchedStagingMatch.progress.remainingQty.toLocaleString()} pcs; partial issue allowed).`
+                          : isThai
+                          ? `ห้ามจ่ายเกินจำนวนที่ระบุในแผนเตรียมเบิก (${parsedIssueQty.toLocaleString()} / สูงสุด ${matchedStagingMatch.progress.plannedQty.toLocaleString()} แผ่น — สามารถจ่ายน้อยกว่าได้)`
+                          : `Issue quantity (${parsedIssueQty.toLocaleString()}) exceeds planned quantity (max ${matchedStagingMatch.progress.plannedQty.toLocaleString()} pcs; partial issue allowed).`}
                       </span>
                     </div>
                   )}
@@ -1881,117 +2005,171 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                 type="text"
                 value={planSearch}
                 onChange={(e) => setPlanSearch(e.target.value)}
-                placeholder={isThai ? "ค้นหา Order / Machine / Batch..." : "Search plan..."}
+                placeholder={
+                  isThai ? "ค้นหา Order / Machine / Material / Batch..." : "Search plan..."
+                }
                 className={FIORI_SEARCH_INPUT}
               />
             </div>
           </div>
 
-          <div className="overflow-x-auto max-h-[240px] overflow-y-auto">
+          <div className="overflow-x-auto max-h-[260px] overflow-y-auto">
             <table className="rm-stock-table w-full text-xs border-collapse">
               <thead className="sticky top-0 z-10">
                 <tr>
-                  <th className="rm-col-left">Production order</th>
+                  <th className="rm-col-left">Order</th>
                   <th className="rm-col-center">Machine</th>
+                  <th className="rm-col-left">Raw Material</th>
                   <th className="rm-col-left">Batch no.</th>
+                  <th className="rm-col-right">{isThai ? "หนา" : "Thick"}</th>
+                  <th className="rm-col-right">{isThai ? "กว้าง" : "Width"}</th>
+                  <th className="rm-col-right">{isThai ? "ยาว" : "Length"}</th>
+                  <th className="rm-col-right">{isThai ? "จำนวน" : "Qty"}</th>
+                  <th className="rm-col-right">{isThai ? "น้ำหนัก" : "Weight"}</th>
                   <th className="rm-col-left">Location</th>
-                  <th className="rm-col-right">{isThai ? "ตามแผน (แผ่น)" : "Planned"}</th>
-                  <th className="rm-col-right">{isThai ? "จ่ายแล้ว / รอจ่าย" : "Issued / Rem."}</th>
                   <th className="rm-col-right">{isThai ? "คงเหลือในสต๊อก" : "In Stock"}</th>
-                  <th className="rm-col-left">For</th>
                   <th className="rm-col-center">{isThai ? "เลือก" : "Action"}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#eef2f5] dark:divide-[#1e3a5f]">
-                {filteredPendingPlanRows
-                  .slice(0, 30)
-                  .map(({ order, item, progress, stockAvailableQty, stockLocation }) => {
-                    const plannedQty = progress.plannedQty;
-                    const remainingPlanQty = progress.remainingQty;
-                    const issuedPlanQty = progress.issuedQty;
-                    const canPick = stockAvailableQty > 0;
-                    return (
-                      <tr
-                        key={`${order.id}-${item.id}`}
-                        className="hover:bg-[#f8fbfd] dark:hover:bg-[#152542] transition-colors"
-                      >
-                        <td className="rm-col-left font-mono font-semibold text-[#1d2d3e] dark:text-slate-100 whitespace-nowrap">
-                          {order.orderNo}
-                        </td>
-                        <td className="rm-col-center font-mono font-bold text-[#075985] dark:text-[#38bdf8] whitespace-nowrap">
-                          {order.machineId || "-"}
-                        </td>
-                        <td className="rm-col-left font-mono font-bold text-[#1d2d3e] dark:text-slate-100 whitespace-nowrap">
-                          {item.batchHu || item.batch}
-                        </td>
-                        <td className="rm-col-left font-mono text-[#075985] dark:text-[#38bdf8] whitespace-nowrap">
-                          {stockLocation}
-                        </td>
-                        <td className="rm-col-right font-mono font-semibold text-[#1d2d3e] dark:text-slate-100 whitespace-nowrap">
-                          {plannedQty > 0 ? plannedQty.toLocaleString() : "-"}
-                        </td>
-                        <td className="rm-col-right font-mono whitespace-nowrap">
-                          {plannedQty > 0 ? (
-                            <div className="inline-flex items-center gap-1.5">
-                              {issuedPlanQty > 0 ? (
-                                <span className="px-1.5 py-0.5 rounded-[3px] bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
-                                  {isThai
-                                    ? `จ่ายแล้ว ${issuedPlanQty.toLocaleString()}`
-                                    : `${issuedPlanQty.toLocaleString()} issued`}
-                                </span>
-                              ) : (
-                                <span className="text-[#6a6d70] dark:text-slate-400 text-[11px]">
-                                  0
-                                </span>
-                              )}
-                              <span className="text-slate-400">/</span>
-                              <span className="font-bold text-[#075985] dark:text-[#38bdf8]">
-                                {isThai
-                                  ? `รอ ${remainingPlanQty.toLocaleString()}`
-                                  : `${remainingPlanQty.toLocaleString()} left`}
-                              </span>
-                            </div>
-                          ) : (
-                            <span className="text-slate-400">-</span>
-                          )}
-                        </td>
-                        <td
-                          className={`rm-col-right font-mono font-bold whitespace-nowrap ${
-                            canPick
-                              ? "text-emerald-700 dark:text-emerald-400"
-                              : "text-rose-600 dark:text-rose-400"
-                          }`}
-                        >
-                          {stockAvailableQty.toLocaleString()}
-                        </td>
-                        <td className="rm-col-left text-[#556b82] dark:text-slate-300 max-w-[220px] truncate">
-                          {item.customerFor || "-"}
-                        </td>
-                        <td className="rm-col-center whitespace-nowrap">
-                          <button
-                            type="button"
-                            disabled={!canPick}
-                            onClick={() => {
-                              const suggestedQty =
-                                remainingPlanQty > 0
-                                  ? Math.min(remainingPlanQty, stockAvailableQty)
-                                  : undefined;
-                              applyScannedCode(
-                                item.batchHu || item.batch,
-                                order.orderNo,
-                                order.machineId,
-                                suggestedQty,
-                                item.id
-                              );
-                            }}
-                            className={`${FIORI_BTN_COMPACT_SECONDARY} disabled:opacity-40 disabled:cursor-not-allowed`}
+                {filteredPendingPlanRows.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={12}
+                      className="rm-col-center py-5 text-[#556b82] dark:text-slate-400"
+                    >
+                      {isThai ? "ไม่พบรายการที่ค้นหา" : "No matching plan items"}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredPendingPlanRows
+                    .slice(0, 30)
+                    .map(
+                      ({
+                        order,
+                        item,
+                        progress,
+                        stockAvailableQty,
+                        stockLocation,
+                        salesOrder,
+                        rawMaterial,
+                        thickness,
+                        width,
+                        length,
+                        planWeightKg,
+                      }) => {
+                        const plannedQty = progress.plannedQty;
+                        const remainingPlanQty = progress.remainingQty;
+                        const issuedPlanQty = progress.issuedQty;
+                        const canPick = stockAvailableQty > 0;
+                        return (
+                          <tr
+                            key={`${order.id}-${item.id}`}
+                            className="hover:bg-[#f8fbfd] dark:hover:bg-[#152542] transition-colors"
                           >
-                            {isThai ? "เลือกจ่ายออก" : "Select"}
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                            <td className="rm-col-left font-mono font-semibold text-[#1d2d3e] dark:text-slate-100 whitespace-nowrap">
+                              <div>{order.orderNo}</div>
+                              {salesOrder && salesOrder !== order.orderNo && (
+                                <div className="text-[10px] font-medium text-[#0f766e] dark:text-teal-300">
+                                  SO: {salesOrder}
+                                </div>
+                              )}
+                            </td>
+                            <td className="rm-col-center font-mono font-bold text-[#075985] dark:text-[#38bdf8] whitespace-nowrap">
+                              {order.machineId || "-"}
+                            </td>
+                            <td className="rm-col-left font-mono font-medium text-[#1d2d3e] dark:text-slate-200 whitespace-nowrap">
+                              {rawMaterial !== "-" ? (
+                                rawMaterial
+                              ) : (
+                                <span className="text-slate-400">-</span>
+                              )}
+                            </td>
+                            <td className="rm-col-left font-mono font-bold text-[#107e3e] dark:text-emerald-300 whitespace-nowrap">
+                              {item.batchHu || item.batch || "-"}
+                            </td>
+                            <td className="rm-col-right font-mono tabular-nums whitespace-nowrap">
+                              {thickness !== "-" ? (
+                                thickness
+                              ) : (
+                                <span className="text-slate-400">-</span>
+                              )}
+                            </td>
+                            <td className="rm-col-right font-mono tabular-nums whitespace-nowrap">
+                              {width !== "-" ? (
+                                formatWholeDim(width)
+                              ) : (
+                                <span className="text-slate-400">-</span>
+                              )}
+                            </td>
+                            <td className="rm-col-right font-mono tabular-nums whitespace-nowrap">
+                              {length !== "-" ? (
+                                formatWholeDim(length)
+                              ) : (
+                                <span className="text-slate-400">-</span>
+                              )}
+                            </td>
+                            <td className="rm-col-right font-mono tabular-nums whitespace-nowrap">
+                              <div className="font-bold text-[#075985] dark:text-sky-300">
+                                {plannedQty > 0 ? plannedQty.toLocaleString() : "-"}
+                              </div>
+                              {issuedPlanQty > 0 && plannedQty > 0 && (
+                                <div className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                                  {isThai
+                                    ? `จ่าย ${issuedPlanQty.toLocaleString()} • รอ ${remainingPlanQty.toLocaleString()}`
+                                    : `Iss ${issuedPlanQty.toLocaleString()} • Rem ${remainingPlanQty.toLocaleString()}`}
+                                </div>
+                              )}
+                            </td>
+                            <td className="rm-col-right font-mono font-semibold tabular-nums text-[#107e3e] dark:text-emerald-400 whitespace-nowrap">
+                              {planWeightKg > 0 ? (
+                                planWeightKg.toLocaleString(undefined, {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })
+                              ) : (
+                                <span className="text-slate-400 font-normal">-</span>
+                              )}
+                            </td>
+                            <td className="rm-col-left font-mono text-[#075985] dark:text-[#38bdf8] whitespace-nowrap">
+                              {stockLocation}
+                            </td>
+                            <td
+                              className={`rm-col-right font-mono font-bold tabular-nums whitespace-nowrap ${
+                                canPick
+                                  ? "text-emerald-700 dark:text-emerald-400"
+                                  : "text-rose-600 dark:text-rose-400"
+                              }`}
+                            >
+                              {stockAvailableQty.toLocaleString()}
+                            </td>
+                            <td className="rm-col-center whitespace-nowrap">
+                              <button
+                                type="button"
+                                disabled={!canPick}
+                                onClick={() => {
+                                  const suggestedQty =
+                                    remainingPlanQty > 0
+                                      ? Math.min(remainingPlanQty, stockAvailableQty)
+                                      : undefined;
+                                  applyScannedCode(
+                                    item.batchHu || item.batch,
+                                    order.orderNo,
+                                    order.machineId,
+                                    suggestedQty,
+                                    item.id
+                                  );
+                                }}
+                                className={`${FIORI_BTN_COMPACT_SECONDARY} disabled:opacity-40 disabled:cursor-not-allowed`}
+                              >
+                                {isThai ? "เลือกจ่ายออก" : "Select"}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      }
+                    )
+                )}
               </tbody>
             </table>
           </div>

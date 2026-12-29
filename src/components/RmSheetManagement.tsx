@@ -5671,14 +5671,14 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                             </td>
                             <td className="rm-col-right font-mono tabular-nums">
                               {r.width && r.width !== "-" ? (
-                                r.width
+                                formatRmWholeDimension(r.width)
                               ) : (
                                 <span className="text-slate-400">-</span>
                               )}
                             </td>
                             <td className="rm-col-right font-mono tabular-nums">
                               {r.length && r.length !== "-" ? (
-                                r.length
+                                formatRmWholeDimension(r.length)
                               ) : (
                                 <span className="text-slate-400">-</span>
                               )}
@@ -6202,15 +6202,15 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               )}
                             </td>
                             <td className="rm-col-right font-mono tabular-nums">
-                              {r.width !== "-" ? (
-                                r.width
+                              {r.width && r.width !== "-" ? (
+                                formatRmWholeDimension(r.width)
                               ) : (
                                 <span className="text-slate-400">-</span>
                               )}
                             </td>
                             <td className="rm-col-right font-mono tabular-nums">
-                              {r.length !== "-" ? (
-                                r.length
+                              {r.length && r.length !== "-" ? (
+                                formatRmWholeDimension(r.length)
                               ) : (
                                 <span className="text-slate-400">-</span>
                               )}
