@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import Swal from "sweetalert2";
 import * as XLSX from "xlsx";
 import {
@@ -1019,6 +1019,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
   const [selectedMaterialBatch, setSelectedMaterialBatch] = useState<string>("");
   const [inboundQtyInput, setInboundQtyInput] = useState<string>("");
   const [bundleQtyError, setBundleQtyError] = useState<string>("");
+  const [bundleWeightInput, setBundleWeightInput] = useState<string>("");
+  const [isBundleWeightManual, setIsBundleWeightManual] = useState<boolean>(false);
   const [bundleBatchInput, setBundleBatchInput] = useState<string>("");
   const [externalVendorInput, setExternalVendorInput] = useState<string>("");
   const [externalQtyInput, setExternalQtyInput] = useState<string>("");
@@ -1862,6 +1864,68 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
   const returnBatchInputRef = useRef<HTMLInputElement | null>(null);
   const returnLocationInputRef = useRef<HTMLInputElement | null>(null);
 
+  const checkRmReturnEligibility = useCallback(
+    (rawCode: string) => {
+      const cleaned = String(rawCode || "")
+        .replace(/[\x00-\x1F\x7F\u00A0\u200B-\u200D\uFEFF]/g, "")
+        .trim()
+        .toUpperCase();
+      const normalizedCode = isValidRmBatchHu(cleaned)
+        ? normalizeRmHuCandidate(cleaned).toUpperCase()
+        : cleaned;
+      if (!normalizedCode) {
+        return {
+          normalizedCode: "",
+          wasIssued: false,
+          issueTxCount: 0,
+          totalIssuedQty: 0,
+          latestIssueTx: null as RmTransactionRecord | null,
+          latestIssuedStock: null as RmStockRecord | null,
+        };
+      }
+
+      const matchingIssueTxs = rmTransactions.filter((tx) => {
+        if (tx.txType !== "issue") return false;
+        const txBatch = (tx.batch || "").trim().toUpperCase();
+        const txHu = normalizeRmHuCandidate(tx.batchHu || "").toUpperCase();
+        return (
+          (txBatch !== "" && txBatch === normalizedCode) ||
+          (txHu !== "" && txHu === normalizedCode)
+        );
+      });
+
+      const matchingIssuedStock = rmStock.filter((r) => {
+        if (r.status !== "issued") return false;
+        const rBatch = (r.batch || "").trim().toUpperCase();
+        const rHu = normalizeRmHuCandidate(r.batchHu || "").toUpperCase();
+        return (
+          (rBatch !== "" && rBatch === normalizedCode) ||
+          (rHu !== "" && rHu === normalizedCode)
+        );
+      });
+
+      const totalIssuedQty = matchingIssueTxs.reduce(
+        (sum, tx) => sum + (Number(tx.inboundQty) || 0),
+        0
+      );
+
+      return {
+        normalizedCode,
+        wasIssued: matchingIssueTxs.length > 0 || matchingIssuedStock.length > 0,
+        issueTxCount: matchingIssueTxs.length,
+        totalIssuedQty: Number(totalIssuedQty.toFixed(2)),
+        latestIssueTx: matchingIssueTxs[0] || null,
+        latestIssuedStock: matchingIssuedStock[0] || null,
+      };
+    },
+    [rmTransactions, rmStock]
+  );
+
+  const returnEligibility = useMemo(
+    () => checkRmReturnEligibility(returnScanInput),
+    [checkRmReturnEligibility, returnScanInput]
+  );
+
   useEffect(() => {
     setStockPage(1);
   }, [
@@ -1968,6 +2032,20 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       return;
     }
 
+    if (isReturnMode) {
+      const eligibility = checkRmReturnEligibility(rawScanned);
+      if (!eligibility.wasIssued) {
+        playBeep("error");
+        showToast(
+          isThai
+            ? `ไม่สามารถคืนคลังได้: รหัส [${eligibility.normalizedCode}] ยังไม่เคยถูกเบิก/จ่ายออก`
+            : `Cannot return: [${eligibility.normalizedCode}] has not been issued yet`,
+          "error"
+        );
+        return;
+      }
+    }
+
     const { timestamp } = formatNowTimestamp();
     const activeMachine = effectiveCategory === "internal" ? inboundMachine : "EXTERNAL";
 
@@ -2038,7 +2116,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         scannedHu;
 
       const addedQty = Number(parsedStrictQty.toFixed(2));
-      const addedWeightKg = computeInboundWeightWithFallback(
+      const autoAddedWeightKg = computeInboundWeightWithFallback(
         addedQty,
         certThickness,
         width,
@@ -2047,6 +2125,14 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         existingWeightKg,
         sapMatch
       );
+      const manualBundleWeightNum =
+        isBundleWeightManual && bundleWeightInput.trim() !== ""
+          ? parseFloat(bundleWeightInput.replace(/,/g, "").trim())
+          : NaN;
+      const addedWeightKg =
+        !Number.isNaN(manualBundleWeightNum) && manualBundleWeightNum >= 0
+          ? Number(manualBundleWeightNum.toFixed(3))
+          : autoAddedWeightKg;
 
       const accumulatedQty = Number((existingQty + addedQty).toFixed(2));
       const accumulatedWeightKg = Number((existingWeightKg + addedWeightKg).toFixed(3));
@@ -2122,6 +2208,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         window.localStorage.removeItem(STICKY_RM_LOCATION_KEY);
       }
       setInboundQtyInput("");
+      setBundleWeightInput("");
+      setIsBundleWeightManual(false);
       setBundleBatchInput("");
       setIsInboundBlocked(false);
       setInboundBlockRemark("");
@@ -3636,6 +3724,10 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                       setInboundBarcodeInput(finalCode);
                       setSelectedMaterialBatch("");
                       setBundleQtyError("");
+                      if (isInternalBundle) {
+                        setBundleWeightInput("");
+                        setIsBundleWeightManual(false);
+                      }
 
                       const hasLoc = inboundLocation.trim() !== "";
                       const existingQtyVal = parseFloat(inboundQtyInput.replace(/,/g, "").trim());
@@ -3921,6 +4013,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     onClick={() => {
                       setInternalSubMode("bundle");
                       setSelectedMaterialBatch("");
+                      setBundleWeightInput("");
+                      setIsBundleWeightManual(false);
                       focusBarcodeInput();
                     }}
                     className={FIORI_BTN_BUNDLE}
@@ -4410,6 +4504,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               type="button"
                               onClick={() => {
                                 setInboundBarcodeInput("");
+                                setBundleWeightInput("");
+                                setIsBundleWeightManual(false);
                                 focusBarcodeInput();
                               }}
                               className="absolute right-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
@@ -4467,24 +4563,61 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                       />
                     </div>
 
-                    {/* 4. น้ำหนัก (KG) */}
+                    {/* 4. น้ำหนัก (KG) — คำนวณอัตโนมัติและคีย์ระบุเองได้ */}
                     <div className="col-span-4 sm:col-span-5 lg:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
                       <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px] truncate`}>
                         <span>{isThai ? "น้ำหนัก (KG)" : "Weight (KG)"}</span>
                       </label>
-                      <input
-                        type="text"
-                        readOnly
-                        value={
-                          autoCalculatedInboundWeight > 0
-                            ? autoCalculatedInboundWeight.toLocaleString(undefined, {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 3,
-                              })
-                            : "0.00"
-                        }
-                        className="w-full h-[28px] sm:h-[30px] px-2 sm:px-2.5 rounded-[4px] !text-[11.5px] font-mono font-bold tabular-nums text-right border border-[#b7dfc6] dark:border-emerald-700/60 bg-[#f1faf4] dark:bg-emerald-950/30 text-[#107e3e] dark:text-emerald-300 cursor-not-allowed"
-                      />
+                      <div className="relative flex items-center">
+                        <input
+                          type="number"
+                          inputMode="decimal"
+                          min="0"
+                          step="any"
+                          value={
+                            isBundleWeightManual
+                              ? bundleWeightInput
+                              : autoCalculatedInboundWeight > 0
+                              ? String(Number(autoCalculatedInboundWeight.toFixed(3)))
+                              : ""
+                          }
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val.trim() === "") {
+                              setBundleWeightInput("");
+                              setIsBundleWeightManual(false);
+                            } else {
+                              setBundleWeightInput(val);
+                              setIsBundleWeightManual(true);
+                            }
+                          }}
+                          placeholder="0.00"
+                          className={`w-full h-[28px] sm:h-[30px] pl-2 ${
+                            isBundleWeightManual ? "pr-6" : "pr-2 sm:pr-2.5"
+                          } rounded-[4px] !text-[11.5px] font-mono font-bold tabular-nums text-right border transition-colors focus:outline-none focus:ring-2 ${
+                            isBundleWeightManual
+                              ? "border-[#0a6ed1] dark:border-[#38bdf8] bg-white dark:bg-[#071426] text-[#1d2d3e] dark:text-slate-100 focus:ring-[#0a6ed1]/25"
+                              : "border-[#b7dfc6] dark:border-emerald-700/60 bg-[#f1faf4] dark:bg-emerald-950/30 text-[#107e3e] dark:text-emerald-300 focus:border-[#0a6ed1] focus:bg-white dark:focus:bg-[#071426] focus:ring-[#0a6ed1]/25"
+                          }`}
+                        />
+                        {isBundleWeightManual && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBundleWeightInput("");
+                              setIsBundleWeightManual(false);
+                            }}
+                            title={
+                              isThai
+                                ? "ล้างค่าที่คีย์เองเพื่อกลับไปคำนวณอัตโนมัติ"
+                                : "Clear manual weight to auto-calculate"
+                            }
+                            className="absolute right-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     {/* ปุ่ม บันทึก */}
@@ -4663,13 +4796,19 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         {`${Number(inboundQtyInput) > 0 ? Number(inboundQtyInput) : 0} × ${activeInboundSpec.certThickness} × ${activeInboundSpec.width} × ${activeInboundSpec.length} × 0.00000785`}
                       </span>
                     </div>
-                  ) : inboundBarcodeInput.trim() !== "" && autoCalculatedInboundWeight <= 0 ? (
+                  ) : inboundBarcodeInput.trim() !== "" &&
+                    autoCalculatedInboundWeight <= 0 &&
+                    !(
+                      internalSubMode === "bundle" &&
+                      isBundleWeightManual &&
+                      parseFloat(bundleWeightInput.replace(/,/g, "")) > 0
+                    ) ? (
                     <div className="px-3 py-1.5 rounded-[4px] bg-[#fef7ec] dark:bg-amber-950/30 border border-[#f5cfa0] dark:border-amber-700/60 text-[11px] font-medium text-[#b45309] dark:text-amber-300 flex items-center gap-1.5">
                       <AlertTriangle size={13} className="shrink-0" />
                       <span>
                         {isThai
-                          ? `ยังไม่พบขนาดแผ่น (หนา × กว้าง × ยาว) ของรหัส "${inboundBarcodeInput.trim()}" ในข้อมูล SAP/สต๊อก — ยังสามารถบันทึกจำนวนได้ และระบบจะคำนวณน้ำหนักให้อัตโนมัติเมื่ออัปโหลดข้อมูล SAP`
-                          : `Sheet dimensions not found in SAP/Stock for "${inboundBarcodeInput.trim()}" — you can still save quantity; weight will auto-calculate once SAP data is uploaded.`}
+                          ? `ยังไม่พบขนาดแผ่น (หนา × กว้าง × ยาว) ของรหัส "${inboundBarcodeInput.trim()}" ในข้อมูล SAP/สต๊อก — ยังสามารถบันทึกจำนวน${internalSubMode === "bundle" ? "หรือคีย์น้ำหนัก (KG) เองได้" : "ได้ และระบบจะคำนวณน้ำหนักให้อัตโนมัติเมื่ออัปโหลดข้อมูล SAP"}`
+                          : `Sheet dimensions not found in SAP/Stock for "${inboundBarcodeInput.trim()}" — you can still save quantity${internalSubMode === "bundle" ? " or enter Weight (KG) manually." : "; weight will auto-calculate once SAP data is uploaded."}`}
                       </span>
                     </div>
                   ) : null}
@@ -4686,8 +4825,14 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         : !Number.isNaN(parsedQty) && parsedQty > 0
                         ? parsedQty
                         : 1;
+                      const manualBundleW =
+                        isBundleMode && isBundleWeightManual && bundleWeightInput.trim() !== ""
+                          ? parseFloat(bundleWeightInput.replace(/,/g, "").trim())
+                          : NaN;
                       const addW = isBundleMode
-                        ? addQ > 0
+                        ? !Number.isNaN(manualBundleW) && manualBundleW >= 0
+                          ? Number(manualBundleW.toFixed(3))
+                          : addQ > 0
                           ? autoCalculatedInboundWeight
                           : 0
                         : autoCalculatedInboundWeight > 0
@@ -7182,9 +7327,20 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         ? normalizeRmHuCandidate(cleaned)
                         : cleaned;
                       setReturnScanInput(extracted);
-                      playBeep("success");
-                      if (!returnLocationInput.trim()) {
-                        setTimeout(() => returnLocationInputRef.current?.focus(), 60);
+                      const check = checkRmReturnEligibility(extracted);
+                      if (!check.wasIssued) {
+                        playBeep("error");
+                        showToast(
+                          isThai
+                            ? `ไม่สามารถคืนคลังได้: รหัส [${check.normalizedCode}] ยังไม่เคยถูกเบิก/จ่ายออก`
+                            : `Cannot return: [${check.normalizedCode}] has not been issued yet`,
+                          "error"
+                        );
+                      } else {
+                        playBeep("success");
+                        if (!returnLocationInput.trim()) {
+                          setTimeout(() => returnLocationInputRef.current?.focus(), 60);
+                        }
                       }
                     }
                   }}
@@ -7194,10 +7350,17 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           )}
 
           <div className={`${FIORI_PANEL} overflow-hidden`}>
-            <div className="px-2.5 py-2 sm:px-3.5 sm:py-2 border-b border-[#e5eaee] dark:border-[#1e3a5f] bg-[#f7f9fb] dark:bg-[#0d1b33] flex items-center gap-1.5">
-              <RotateCcw size={14} className="text-[#b45309] dark:text-amber-400" />
-              <span className="text-[12px] sm:text-[12.5px] font-bold text-[#1d2d3e] dark:text-slate-100">
-                {isThai ? "คืนคลัง" : "Return to Warehouse"}
+            <div className="px-2.5 py-2 sm:px-3.5 sm:py-2 border-b border-[#e5eaee] dark:border-[#1e3a5f] bg-[#f7f9fb] dark:bg-[#0d1b33] flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5">
+                <RotateCcw size={14} className="text-[#b45309] dark:text-amber-400" />
+                <span className="text-[12px] sm:text-[12.5px] font-bold text-[#1d2d3e] dark:text-slate-100">
+                  {isThai ? "คืนคลัง" : "Return to Warehouse"}
+                </span>
+              </div>
+              <span className="text-[10.5px] font-medium text-[#556b82] dark:text-slate-400">
+                {isThai
+                  ? "* เฉพาะสินค้าที่ถูกเบิก/จ่ายออกแล้วเท่านั้น"
+                  : "* Only previously issued items can be returned"}
               </span>
             </div>
 
@@ -7213,11 +7376,28 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     ref={returnBatchInputRef}
                     type="text"
                     value={returnScanInput}
-                    onChange={(e) => setReturnScanInput(e.target.value.toUpperCase())}
+                    onChange={(e) => {
+                      const upper = e.target.value.toUpperCase();
+                      const normalized = /[*|;,]/.test(upper)
+                        ? normalizeRmHuCandidate(upper) || upper
+                        : upper;
+                      setReturnScanInput(normalized);
+                    }}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && returnScanInput.trim() && !returnLocationInput.trim()) {
+                      if (e.key === "Enter" && returnScanInput.trim()) {
                         e.preventDefault();
-                        returnLocationInputRef.current?.focus();
+                        const check = checkRmReturnEligibility(returnScanInput);
+                        if (!check.wasIssued) {
+                          playBeep("error");
+                          showToast(
+                            isThai
+                              ? `ไม่สามารถคืนคลังได้: รหัส [${check.normalizedCode}] ยังไม่เคยถูกเบิก/จ่ายออก`
+                              : `Cannot return: [${check.normalizedCode}] has not been issued yet`,
+                            "error"
+                          );
+                        } else if (!returnLocationInput.trim()) {
+                          returnLocationInputRef.current?.focus();
+                        }
                       }
                     }}
                     placeholder="Batch / BAHCH HU"
@@ -7272,26 +7452,80 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
 
               <button
                 type="button"
+                disabled={
+                  Boolean(returnScanInput.trim()) && !returnEligibility.wasIssued
+                }
                 onClick={async () => {
                   const targetLoc = returnLocationInput.trim().toUpperCase();
-                  const targetCode = returnScanInput.trim().toUpperCase();
+                  const targetCode = returnEligibility.normalizedCode || returnScanInput.trim().toUpperCase();
                   if (!targetLoc || !targetCode) {
                     showToast(isThai ? "ระบุ Location และรหัส" : "Enter Location & Barcode", "warning");
                     return;
                   }
+                  const check = checkRmReturnEligibility(targetCode);
+                  if (!check.wasIssued) {
+                    playBeep("error");
+                    showToast(
+                      isThai
+                        ? `ไม่สามารถคืนคลังได้: รหัส [${check.normalizedCode}] ยังไม่เคยถูกเบิก/จ่ายออก`
+                        : `Cannot return: [${check.normalizedCode}] has not been issued yet`,
+                      "error"
+                    );
+                    return;
+                  }
                   setInboundLocation(targetLoc);
-                  await handleInboundSubmit(undefined, targetCode, targetLoc, {
+                  await handleInboundSubmit(undefined, check.normalizedCode, targetLoc, {
                     forceBatchMode: true,
                     isReturn: true,
                   });
                   setReturnScanInput("");
                 }}
-                className={`${FIORI_BTN_CRITICAL} w-full md:w-auto px-3.5`}
+                className={`${FIORI_BTN_CRITICAL} w-full md:w-auto px-3.5 disabled:opacity-50 disabled:cursor-not-allowed`}
               >
                 <CheckCircle2 size={13} />
                 <span>{isThai ? "บันทึกคืนคลัง" : "Save"}</span>
               </button>
             </div>
+
+            {returnScanInput.trim() !== "" && (
+              <div className="px-2.5 pb-2.5 sm:px-3 sm:pb-3">
+                {returnEligibility.wasIssued ? (
+                  <div className="px-2.5 py-1.5 rounded-[4px] bg-[#f1faf4] dark:bg-emerald-950/35 border border-[#b7dfc6] dark:border-emerald-800/60 text-[11px] font-medium text-[#107e3e] dark:text-emerald-300 flex flex-wrap items-center gap-1.5">
+                    <CheckCircle2 size={13} className="shrink-0" />
+                    <span>
+                      {isThai
+                        ? `ตรวจสอบผ่าน: รหัส [${returnEligibility.normalizedCode}] เคยถูกเบิก/จ่ายออกแล้ว${
+                            returnEligibility.totalIssuedQty > 0
+                              ? ` (ยอดเบิกรวม ${returnEligibility.totalIssuedQty.toLocaleString()} แผ่น${
+                                  returnEligibility.latestIssueTx?.machineId
+                                    ? ` • เครื่อง ${returnEligibility.latestIssueTx.machineId}`
+                                    : ""
+                                }${
+                                  returnEligibility.latestIssueTx?.timestamp
+                                    ? ` • ล่าสุด ${returnEligibility.latestIssueTx.timestamp}`
+                                    : ""
+                                })`
+                              : ""
+                          } — สามารถทำรายการคืนคลังได้`
+                        : `Verified: [${returnEligibility.normalizedCode}] was previously issued${
+                            returnEligibility.totalIssuedQty > 0
+                              ? ` (Total issued: ${returnEligibility.totalIssuedQty.toLocaleString()} pcs)`
+                              : ""
+                          } — eligible for return.`}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="px-2.5 py-1.5 rounded-[4px] bg-[#fef2f2] dark:bg-rose-950/40 border border-[#fca5a5] dark:border-rose-800/70 text-[11px] font-semibold text-[#bb0000] dark:text-rose-300 flex items-center gap-1.5">
+                    <AlertTriangle size={13} className="shrink-0" />
+                    <span>
+                      {isThai
+                        ? `ไม่สามารถคืนคลังได้: รหัส [${returnEligibility.normalizedCode}] ยังไม่มีประวัติการเบิก/จ่ายออก (สินค้าจะต้องถูกเบิกก่อนจึงจะทำรายการคืนคลังได้)`
+                        : `Cannot return: [${returnEligibility.normalizedCode}] has no issue/withdrawal record (item must be issued first).`}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </>
       )}
