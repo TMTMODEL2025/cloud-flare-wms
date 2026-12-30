@@ -30,11 +30,14 @@ import {
   AlertTriangle,
   Plus,
   Box,
+  Boxes,
   RefreshCw,
+  Unlock,
 } from "lucide-react";
 import { CameraBarcodeScanner } from "./CameraBarcodeScanner";
 import { RmStagingPlanTab } from "./RmStagingPlanTab";
 import { RmIssueTab } from "./RmIssueTab";
+import { RmSpaceManagementTab } from "./RmSpaceManagementTab";
 import {
   RmWarehouse3DView,
   parseFac03StackLocation,
@@ -42,7 +45,7 @@ import {
   isDefaultFac03SlotCode,
 } from "./RmWarehouse3DView";
 import { cleanBarcode } from "../utils/barcodeUtils";
-import { showToast } from "../utils/swalUtils";
+import { getBaseSwalOptions, showToast } from "../utils/swalUtils";
 import { useLanguage } from "../contexts/LanguageContext";
 import { useAuth } from "../contexts/AuthContext";
 import { formatNowTimestamp } from "../services/coilDataService";
@@ -71,6 +74,7 @@ import {
   saveRmInboundToCloud,
   deleteRmStockFromCloud,
   relocateRmStockInCloud,
+  unblockRmStockInCloud,
   saveRmSapChunksToCloud,
   clearRmSapChunksFromCloud,
   saveRmMachinesToCloud,
@@ -678,11 +682,13 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     canAccessSubMenu("rm.daily_report");
   const canReadRmLayouts =
     canAccessSubMenu("rm.layout_3d") ||
+    canAccessSubMenu("rm.space_management") ||
     canAccessSubMenu("rm.relocate_layout") ||
     canAccessSubMenu("rm.inbound") ||
     canAccessSubMenu("rm.stock_balance");
   const canReadRmFac03Slots =
     canAccessSubMenu("rm.layout_3d") ||
+    canAccessSubMenu("rm.space_management") ||
     canAccessSubMenu("rm.relocate_layout") ||
     canAccessSubMenu("rm.inbound");
 
@@ -1843,8 +1849,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     "ALL" | RmSapBatchCategory
   >("ALL");
   const [stockCompareFilter, setStockCompareFilter] = useState<
-    "ALL" | "matched" | "unscanned" | "no_sap"
+    "ALL" | "matched" | "unscanned" | "no_sap" | "blocked"
   >("ALL");
+  const [unblockingRecordId, setUnblockingRecordId] = useState<string | null>(null);
   const [stockPage, setStockPage] = useState<number>(1);
   const [stockPageSize, setStockPageSize] = useState<number>(20);
   const [internalBatchPage, setInternalBatchPage] = useState<number>(1);
@@ -3108,10 +3115,84 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     return batchStockComparison.filter((r) => r.sapCategory === stockBatchCategoryFilter);
   }, [batchStockComparison, stockBatchCategoryFilter]);
 
+  const handleUnblockBatchStockRow = useCallback(
+    async (row: {
+      recordId?: string;
+      batch: string;
+      scannedLocation?: string;
+      blockRemark?: string;
+    }) => {
+      if (!row.recordId || unblockingRecordId) return;
+      const locInfo =
+        row.scannedLocation && row.scannedLocation !== "-"
+          ? ` (${row.scannedLocation})`
+          : "";
+      const noteInfo = row.blockRemark
+        ? isThai
+          ? `\nหมายเหตุ Block เดิม: ${row.blockRemark}`
+          : `\nBlock note: ${row.blockRemark}`
+        : "";
+      const { background, color, buttonsStyling, customClass } = getBaseSwalOptions();
+      const result = await Swal.fire({
+        background,
+        color,
+        buttonsStyling,
+        customClass,
+        icon: "question",
+        title: isThai
+          ? `ยืนยันการปลด BLOCK Batch ${row.batch}`
+          : `Confirm Unblock Batch ${row.batch}`,
+        text: `${
+          isThai
+            ? `ต้องการปลดสถานะ BLOCK ของ Batch ${row.batch}${locInfo} ใช่หรือไม่?`
+            : `Release BLOCK status for Batch ${row.batch}${locInfo}?`
+        }${noteInfo}`,
+        input: "text",
+        inputPlaceholder: isThai
+          ? "ระบุเหตุผลการปลด BLOCK (ไม่บังคับ)"
+          : "Unblock reason (optional)",
+        showCancelButton: true,
+        confirmButtonText: isThai ? "ยืนยันปลด BLOCK" : "Confirm Unblock",
+        cancelButtonText: isThai ? "ยกเลิก" : "Cancel",
+        confirmButtonColor: "#107e3e",
+        cancelButtonColor: "#64748b",
+        reverseButtons: true,
+      });
+      if (!result.isConfirmed) return;
+
+      setUnblockingRecordId(row.recordId);
+      try {
+        const updated = await unblockRmStockInCloud({
+          recordId: row.recordId,
+          unblockRemark: typeof result.value === "string" ? result.value : "",
+        });
+        if (updated) {
+          onLogTransaction?.("RM_UNBLOCK", row.batch, "SUCCESS");
+          showToast(
+            isThai
+              ? `ปลด BLOCK Batch ${row.batch} เรียบร้อยแล้ว`
+              : `Unblocked Batch ${row.batch}`,
+            "success"
+          );
+        } else {
+          showToast(
+            isThai ? "ไม่พบรายการสต๊อกที่ต้องการปลด BLOCK" : "Stock record not found",
+            "warning"
+          );
+        }
+      } finally {
+        setUnblockingRecordId(null);
+      }
+    },
+    [isThai, onLogTransaction, unblockingRecordId]
+  );
+
   const filteredBatchStockComparison = useMemo(() => {
     const q = stockSearch.trim().toLowerCase();
     return categoryFilteredBatchStock.filter((r) => {
-      if (stockCompareFilter !== "ALL" && r.compareStatus !== stockCompareFilter) {
+      if (stockCompareFilter === "blocked") {
+        if (!r.isBlocked) return false;
+      } else if (stockCompareFilter !== "ALL" && r.compareStatus !== stockCompareFilter) {
         return false;
       }
       if (!q) return true;
@@ -3121,7 +3202,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           : r.inboundType === "external"
           ? "รับภายนอก external"
           : "";
-      return `${r.sapCategory} ${inboundLabel} ${r.machine} ${r.scannedLocation} ${r.storageLocation} ${r.materialNo} ${r.description} ${r.batch} ${r.grade} ${r.manufacturer} ${r.salesDocument} ${r.conditionText}`
+      return `${r.sapCategory} ${inboundLabel} ${r.machine} ${r.scannedLocation} ${r.storageLocation} ${r.materialNo} ${r.description} ${r.batch} ${r.grade} ${r.manufacturer} ${r.salesDocument} ${r.conditionText} ${r.isBlocked ? "block" : ""} ${r.blockRemark || ""}`
         .toLowerCase()
         .includes(q);
     });
@@ -3413,7 +3494,11 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
   const filteredBundleStockComparison = useMemo(() => {
     const q = stockSearch.trim().toLowerCase();
     return bundleStockComparison.filter((r) => {
-      if (stockCompareFilter !== "ALL" && r.compareStatus !== stockCompareFilter) {
+      if (
+        stockCompareFilter !== "ALL" &&
+        stockCompareFilter !== "blocked" &&
+        r.compareStatus !== stockCompareFilter
+      ) {
         return false;
       }
       if (!q) return true;
@@ -3486,20 +3571,23 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
 
   const stockCompareStatusCounts = useMemo(() => {
     if (activeMode !== "stock_balance") {
-      return { all: 0, matched: 0, unscanned: 0, no_sap: 0 };
+      return { all: 0, matched: 0, unscanned: 0, no_sap: 0, blocked: 0 };
     }
     const source =
       stockTableType === "batch" ? categoryFilteredBatchStock : bundleStockComparison;
     let matched = 0;
     let unscanned = 0;
     let no_sap = 0;
+    let blocked = 0;
     for (let i = 0; i < source.length; i++) {
-      const st = source[i].compareStatus;
+      const row = source[i];
+      const st = row.compareStatus;
       if (st === "matched") matched += 1;
       else if (st === "unscanned") unscanned += 1;
       else if (st === "no_sap") no_sap += 1;
+      if ("isBlocked" in row && row.isBlocked) blocked += 1;
     }
-    return { all: source.length, matched, unscanned, no_sap };
+    return { all: source.length, matched, unscanned, no_sap, blocked };
   }, [activeMode, stockTableType, categoryFilteredBatchStock, bundleStockComparison]);
 
   // ============================================================================
@@ -3542,6 +3630,12 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       labelTh: "Layout 3D (อาคาร 03)",
       labelEn: "3D Layout (FAC03)",
       icon: Box,
+    },
+    {
+      id: "space_management",
+      labelTh: "พื้นที่",
+      labelEn: "Space",
+      icon: Boxes,
     },
     {
       id: "stock_balance",
@@ -3605,6 +3699,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                 activeMode === "operator_receive" ||
                 activeMode === "relocate_layout" ||
                 activeMode === "layout_3d" ||
+                activeMode === "space_management" ||
                 activeMode === "stock_balance" ||
                 activeMode === "return_warehouse" ||
                 activeMode === "daily_report"
@@ -6235,6 +6330,20 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       )}
 
       {/* =====================================================================
+          TAB 4C: พื้นที่ (สรุปความจุและผังช่องจัดเก็บเหล็กแผ่น RM อาคาร 03)
+         ===================================================================== */}
+      {activeMode === "space_management" && (
+        <RmSpaceManagementTab
+          rmStock={rmStock}
+          rmLayouts={rmLayouts}
+          customSlotCodes={rmFac03SlotsConfig.customSlots}
+          hiddenSlotCodes={rmFac03SlotsConfig.hiddenSlots}
+          isThai={isThai}
+          onOpen3DLayout={() => setActiveMode("layout_3d")}
+        />
+      )}
+
+      {/* =====================================================================
           TAB 5: สต๊อก (แยกตาราง สต๊อก Batch และ สต๊อก Bundle ชัดเจน + เทียบสต๊อก SAP)
          ===================================================================== */}
       {activeMode === "stock_balance" && (
@@ -6267,7 +6376,12 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setStockTableType("bundle")}
+                  onClick={() => {
+                    setStockTableType("bundle");
+                    if (stockCompareFilter === "blocked") {
+                      setStockCompareFilter("ALL");
+                    }
+                  }}
                   className={`${
                     stockTableType === "bundle" ? FIORI_BTN_BUNDLE : FIORI_BTN_SECONDARY
                   } flex-1 sm:flex-initial !h-[26px] sm:!h-[30px] !px-2 sm:!px-2.5 !text-[10.5px] sm:!text-[11.5px] !gap-1 sm:!gap-1.5`}
@@ -6444,6 +6558,23 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                       </span>
                     </button>
                   ))}
+                  {stockTableType === "batch" && (
+                    <button
+                      type="button"
+                      onClick={() => setStockCompareFilter("blocked")}
+                      className={`${
+                        stockCompareFilter === "blocked"
+                          ? "inline-flex items-center justify-center gap-1 rounded-[4px] border border-[#ea580c] bg-[#f97316] text-white font-semibold leading-none whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                          : stockCompareStatusCounts.blocked > 0
+                          ? "inline-flex items-center justify-center gap-1 rounded-[4px] border border-[#fdba74] bg-[#fff7ed] text-[#c2410c] hover:bg-[#ffedd5] dark:border-orange-700/80 dark:bg-orange-950/50 dark:text-orange-300 dark:hover:bg-orange-900/60 font-semibold leading-none whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                          : FIORI_BTN_COMPACT_SECONDARY
+                      } !h-[23px] sm:!h-[26px] !px-1.5 sm:!px-2 !text-[10px] sm:!text-[11px]`}
+                    >
+                      <span className="tabular-nums">
+                        Block ({stockCompareStatusCounts.blocked.toLocaleString()})
+                      </span>
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -6782,11 +6913,35 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                             <td className="rm-col-left">
                               {r.isBlocked ? (
                                 <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className="inline-block px-1.5 py-0.5 rounded-[3px] bg-[#fee2e2] dark:bg-rose-950/70 border border-[#fca5a5] dark:border-rose-800 text-[#b91c1c] dark:text-rose-300 font-bold text-[10px] whitespace-nowrap">
+                                  <span className="inline-block px-1.5 py-0.5 rounded-[3px] bg-[#ffedd5] dark:bg-orange-950/70 border border-[#fb923c] dark:border-orange-700 text-[#c2410c] dark:text-orange-300 font-bold text-[10px] whitespace-nowrap">
                                     BLOCK
                                   </span>
+                                  {r.recordId && (
+                                    <button
+                                      type="button"
+                                      disabled={unblockingRecordId === r.recordId}
+                                      onClick={() => handleUnblockBatchStockRow(r)}
+                                      className="inline-flex h-[22px] items-center gap-1 px-2 rounded-[4px] border border-[#107e3e] bg-[#f1faf4] text-[#107e3e] hover:bg-[#107e3e] hover:text-white dark:border-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-600 dark:hover:text-white text-[10.5px] font-semibold leading-none whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
+                                      title={
+                                        isThai
+                                          ? `ปลด BLOCK รายการ Batch ${r.batch}`
+                                          : `Unblock Batch ${r.batch}`
+                                      }
+                                    >
+                                      <Unlock size={11} className="shrink-0" />
+                                      <span>
+                                        {unblockingRecordId === r.recordId
+                                          ? isThai
+                                            ? "กำลังปลด..."
+                                            : "Unblocking..."
+                                          : isThai
+                                          ? "ปลด BLOCK"
+                                          : "Unblock"}
+                                      </span>
+                                    </button>
+                                  )}
                                   {r.blockRemark && (
-                                    <span className="text-[11px] text-[#b91c1c] dark:text-rose-300">
+                                    <span className="text-[11px] text-[#c2410c] dark:text-orange-300">
                                       {r.blockRemark}
                                     </span>
                                   )}

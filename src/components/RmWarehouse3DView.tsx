@@ -49,6 +49,9 @@ export interface Rm3DBatchStockRow {
   qtyNum: number;
   weightKg: number;
   stackHeight: number; // already in mm
+  conditionText?: string;
+  isBlocked?: boolean;
+  remark?: string;
 }
 
 export interface Rm3DBundleStockRow {
@@ -65,6 +68,9 @@ export interface Rm3DBundleStockRow {
   thickness: string;
   width: string;
   length: string;
+  conditionText?: string;
+  isBlocked?: boolean;
+  remark?: string;
 }
 
 interface Rm3DUnmappedItem {
@@ -89,6 +95,8 @@ export interface Rm3DStackItem {
   weightKg: number;
   heightMm: number;
   description: string;
+  isBlocked: boolean;
+  blockRemark?: string;
 }
 
 export interface Rm3DStackSlot {
@@ -106,6 +114,8 @@ export interface Rm3DStackSlot {
   totalWeightKg: number;
   isOverLimit: boolean; // totalHeightMm > 1200
   isNearLimit: boolean; // 960 <= totalHeightMm <= 1200
+  hasBlocked: boolean; // contains at least one blocked item
+  blockedCount: number; // count of blocked items in this slot
   isCustomSlot?: boolean; // custom empty slot added beyond default 01..12
   hasCustomCoord?: boolean; // manually dragged to a custom floor coordinate
   items: Rm3DStackItem[];
@@ -446,7 +456,7 @@ function createGateSignTexture(
 
 function createFloorSlotLabelTexture(
   slotCode: string,
-  status: "empty" | "normal" | "warn" | "over",
+  status: "empty" | "normal" | "warn" | "blocked" | "over",
   maxAnisotropy: number
 ): THREE.CanvasTexture {
   const canvas = document.createElement("canvas");
@@ -457,15 +467,22 @@ function createFloorSlotLabelTexture(
   const bg =
     status === "over"
       ? "#b91c1c"
+      : status === "blocked"
+      ? "#ea580c"
       : status === "warn"
-      ? "#b45309"
+      ? "#ca8a04"
       : status === "normal"
       ? "#075985"
       : "#334155";
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, 384, 96);
 
-  ctx.strokeStyle = status === "over" ? "#fecaca" : "rgba(255,255,255,0.35)";
+  ctx.strokeStyle =
+    status === "over"
+      ? "#fecaca"
+      : status === "blocked"
+      ? "#fed7aa"
+      : "rgba(255,255,255,0.35)";
   ctx.lineWidth = 5;
   ctx.strokeRect(4, 4, 376, 88);
 
@@ -488,7 +505,8 @@ function createHeightBadgeSpriteTexture(
   isWarn: boolean,
   isThai: boolean,
   totalQty = 0,
-  itemCount = 0
+  itemCount = 0,
+  hasBlocked = false
 ): THREE.CanvasTexture {
   const canvas = document.createElement("canvas");
   canvas.width = 440;
@@ -497,10 +515,18 @@ function createHeightBadgeSpriteTexture(
 
   const bg = isOver
     ? "rgba(185, 28, 28, 0.96)"
+    : hasBlocked
+    ? "rgba(234, 88, 12, 0.96)"
     : isWarn
-    ? "rgba(180, 83, 9, 0.95)"
+    ? "rgba(161, 98, 7, 0.95)"
     : "rgba(15, 23, 42, 0.92)";
-  const border = isOver ? "#fca5a5" : isWarn ? "#fcd34d" : "#38bdf8";
+  const border = isOver
+    ? "#fca5a5"
+    : hasBlocked
+    ? "#fed7aa"
+    : isWarn
+    ? "#fde047"
+    : "#38bdf8";
 
   ctx.fillStyle = bg;
   ctx.beginPath();
@@ -512,12 +538,14 @@ function createHeightBadgeSpriteTexture(
   ctx.stroke();
 
   // Top line: Slot code + alert tag
-  ctx.fillStyle = isOver ? "#fee2e2" : "#94a3b8";
+  ctx.fillStyle = isOver ? "#fee2e2" : hasBlocked ? "#ffedd5" : "#94a3b8";
   ctx.font = "700 28px 'Noto Sans Thai', sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   const topText = isOver
-    ? `${slotCode} • ${isThai ? "เกิน 1,200 มม.!" : "> 1,200 mm!"}`
+    ? `${slotCode} • ${isThai ? "เกิน 1,200 มม.!" : "> 1,200 mm!"}${hasBlocked ? " • BLOCK" : ""}`
+    : hasBlocked
+    ? `${slotCode} • BLOCK`
     : heightMm <= 0
     ? `${slotCode} • ${isThai ? "รอความหนา" : "Pending mm"}`
     : slotCode;
@@ -618,7 +646,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
   const [verticalScale, setVerticalScale] = useState<1 | 1.5 | 2>(2);
   const [showLimitPlane, setShowLimitPlane] = useState<boolean>(true);
   const [showBuildingShell, setShowBuildingShell] = useState<boolean>(true);
-  const [slotFilter, setSlotFilter] = useState<"ALL" | "OCCUPIED" | "OVER">("ALL");
+  const [slotFilter, setSlotFilter] = useState<"ALL" | "OCCUPIED" | "BLOCKED" | "OVER">("ALL");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => typeof window !== "undefined" && window.innerWidth < 768
@@ -752,6 +780,23 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
     ) =>
       `${kind}|${String(batch || "").trim().toUpperCase()}|${String(batchHu || "").trim().toUpperCase()}|${String(loc || "").trim().toUpperCase()}`;
 
+    const resolveBlockedStatus = (
+      rec?: RmStockRecord,
+      rowBlocked?: boolean,
+      rowConditionText?: string,
+      rowRemark?: string
+    ): { isBlocked: boolean; blockRemark?: string } => {
+      const condText = String(rowConditionText || rec?.conditionText || "").trim();
+      const isBlocked = Boolean(
+        rowBlocked || rec?.isBlocked || (condText && /\bblock/i.test(condText))
+      );
+      const remarkText = String(rowRemark || rec?.remark || "").trim();
+      return {
+        isBlocked,
+        blockRemark: remarkText || (isBlocked && condText ? condText : undefined),
+      };
+    };
+
     // Aggregate Batch stock rows (already have stackHeight in mm)
     batchStockRows.forEach((row) => {
       if (!row.scannedLocation || row.scannedLocation === "-") return;
@@ -773,6 +818,13 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
       }
       slotCodesByGate[parsed.gate].add(parsed.canonical);
       const list = itemsBySlot.get(parsed.canonical) || [];
+      const linkedStock = row.recordId ? activeStockById.get(row.recordId) : undefined;
+      const blockedInfo = resolveBlockedStatus(
+        linkedStock,
+        row.isBlocked,
+        row.conditionText,
+        row.remark
+      );
       const thicknessMm =
         parseFloat(String(row.certThickness || "0").replace(/,/g, "")) || 0;
       const heightMm =
@@ -791,6 +843,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
         weightKg: Number(row.weightKg) || 0,
         heightMm,
         description: row.description || "-",
+        isBlocked: blockedInfo.isBlocked,
+        blockRemark: blockedInfo.blockRemark,
       });
       itemsBySlot.set(parsed.canonical, list);
     });
@@ -819,6 +873,12 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
       slotCodesByGate[parsed.gate].add(parsed.canonical);
       const list = itemsBySlot.get(parsed.canonical) || [];
       const linkedStock = row.recordId ? activeStockById.get(row.recordId) : undefined;
+      const blockedInfo = resolveBlockedStatus(
+        linkedStock,
+        row.isBlocked,
+        row.conditionText,
+        row.remark
+      );
       const rawThicknessStr =
         row.thickness && row.thickness !== "-"
           ? row.thickness
@@ -841,6 +901,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
         weightKg: Number(row.weightKg) || 0,
         heightMm: Number(thicknessMm.toFixed(2)),
         description: row.description || "-",
+        isBlocked: blockedInfo.isBlocked,
+        blockRemark: blockedInfo.blockRemark,
       });
       itemsBySlot.set(parsed.canonical, list);
     });
@@ -878,6 +940,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
 
       slotCodesByGate[parsed.gate].add(parsed.canonical);
       const list = itemsBySlot.get(parsed.canonical) || [];
+      const blockedInfo = resolveBlockedStatus(rec);
       const thicknessMm =
         parseFloat(String(rec.certThickness || "0").replace(/,/g, "")) || 0;
       const qty = Number(rec.inboundQty) || 0;
@@ -898,6 +961,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
         weightKg: Number(rec.weightKg) || 0,
         heightMm,
         description: rec.description || "-",
+        isBlocked: blockedInfo.isBlocked,
+        blockRemark: blockedInfo.blockRemark,
       });
       itemsBySlot.set(parsed.canonical, list);
     });
@@ -905,6 +970,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
     const builtSlots: Rm3DStackSlot[] = [];
     let occupiedSlots = 0;
     let overLimitSlots = 0;
+    let blockedSlots = 0;
     let totalWeightKg = 0;
     let maxHeightMm = 0;
     const suggestedByGate: Record<1 | 2 | 3, string[]> = { 1: [], 2: [], 3: [] };
@@ -1001,6 +1067,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
         );
         const isOverLimit = totalHeightMm > RM_STACK_HEIGHT_LIMIT_MM;
         const isNearLimit = !isOverLimit && totalHeightMm >= RM_STACK_WARN_MM;
+        const blockedCount = items.filter((it) => it.isBlocked).length;
+        const hasBlocked = blockedCount > 0;
         const fixedGridIdx = assignedGridIndex.get(code) ?? 0;
         const pos = getFixedSlotWorldPosition(gate, fixedGridIdx);
         const manualCoord = slotCoords[code];
@@ -1011,6 +1079,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
 
         if (items.length > 0) occupiedSlots += 1;
         if (isOverLimit) overLimitSlots += 1;
+        if (hasBlocked) blockedSlots += 1;
         totalWeightKg += slotWeightKg;
         if (totalHeightMm > maxHeightMm) maxHeightMm = totalHeightMm;
 
@@ -1029,6 +1098,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
           totalWeightKg: slotWeightKg,
           isOverLimit,
           isNearLimit,
+          hasBlocked,
+          blockedCount,
           isCustomSlot: customSlotSet.has(code),
           hasCustomCoord: Boolean(manualCoord),
           items,
@@ -1050,6 +1121,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
         totalSlots: builtSlots.length,
         occupiedSlots,
         overLimitSlots,
+        blockedSlots,
         totalWeightKg: Number(totalWeightKg.toFixed(1)),
         maxHeightMm,
       },
@@ -1948,7 +2020,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
 
     // Shared procedural textures for steel plates
     const normalSteelSideTex = createSteelSheetSideTexture("#64748b", "#334155", maxAnisotropy);
-    const warnSteelSideTex = createSteelSheetSideTexture("#d97706", "#92400e", maxAnisotropy);
+    const warnSteelSideTex = createSteelSheetSideTexture("#eab308", "#a16207", maxAnisotropy);
+    const blockedSteelSideTex = createSteelSheetSideTexture("#fb923c", "#c2410c", maxAnisotropy);
     const overSteelSideTex = createSteelSheetSideTexture("#dc2626", "#7f1d1d", maxAnisotropy);
 
     const normalTopMat = new THREE.MeshStandardMaterial({
@@ -1963,19 +2036,43 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
     });
 
     const warnTopMat = new THREE.MeshStandardMaterial({
-      color: 0xf59e0b,
-      emissive: 0x78350f,
+      color: 0xeab308,
+      emissive: 0x854d0e,
       emissiveIntensity: 0.16,
-      metalness: 0.55,
+      metalness: 0.52,
       roughness: 0.38,
     });
     const warnSideMat = new THREE.MeshStandardMaterial({
       map: warnSteelSideTex,
-      emissive: 0x78350f,
+      emissive: 0x854d0e,
       emissiveIntensity: 0.14,
-      metalness: 0.52,
+      metalness: 0.48,
       roughness: 0.42,
     });
+
+    // Vivid Industrial Orange for Blocked RM steel items
+    const blockedTopMat = new THREE.MeshStandardMaterial({
+      color: 0xf97316,
+      emissive: 0xc2410c,
+      emissiveIntensity: 0.28,
+      metalness: 0.38,
+      roughness: 0.34,
+    });
+    const blockedSideMat = new THREE.MeshStandardMaterial({
+      map: blockedSteelSideTex,
+      emissive: 0xc2410c,
+      emissiveIntensity: 0.24,
+      metalness: 0.36,
+      roughness: 0.38,
+    });
+    const blockedStackMaterials = [
+      blockedSideMat,
+      blockedSideMat,
+      blockedTopMat,
+      blockedTopMat,
+      blockedSideMat,
+      blockedSideMat,
+    ];
 
     // Vivid Industrial Danger Red for stacks > 1,200 mm (1.20 m)
     const overTopMat = new THREE.MeshStandardMaterial({
@@ -2062,6 +2159,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
       const matchesFilter =
         slotFilter === "ALL" ||
         (slotFilter === "OCCUPIED" && hasStock) ||
+        (slotFilter === "BLOCKED" && slot.hasBlocked) ||
         (slotFilter === "OVER" && slot.isOverLimit);
       const matchesSearch =
         !q ||
@@ -2091,8 +2189,10 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
         ? 0x087eaf
         : slot.isOverLimit
         ? 0xdc2626
+        : slot.hasBlocked
+        ? 0xf97316
         : slot.isNearLimit
-        ? 0xd97706
+        ? 0xeab308
         : hasStock
         ? 0x0ea5e9
         : 0x64748b;
@@ -2108,7 +2208,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
           ? 0.34
           : moveMode
           ? 0.24
-          : slot.isOverLimit
+          : slot.isOverLimit || slot.hasBlocked
           ? 0.26
           : hasStock
           ? 0.18
@@ -2138,8 +2238,10 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
             ? 0x087eaf
             : slot.isOverLimit
             ? 0xdc2626
+            : slot.hasBlocked
+            ? 0xea580c
             : slot.isNearLimit
-            ? 0xb45309
+            ? 0xca8a04
             : hasStock
             ? 0x0284c7
             : 0x94a3b8,
@@ -2151,8 +2253,10 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
       slotGroup.add(padEdges);
 
       // 2. Floor Stencil Slot Code Plate (FAC03/3-01)
-      const labelStatus: "empty" | "normal" | "warn" | "over" = slot.isOverLimit
+      const labelStatus: "empty" | "normal" | "warn" | "blocked" | "over" = slot.isOverLimit
         ? "over"
+        : slot.hasBlocked
+        ? "blocked"
         : slot.isNearLimit
         ? "warn"
         : hasStock
@@ -2214,7 +2318,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
           const wJitter = 1 - tIdx * 0.014;
           const dJitter = 1 - tIdx * 0.01;
           const tierGeo = new THREE.BoxGeometry(plateW * wJitter, tierH, plateD * dJitter);
-          const tierMesh = new THREE.Mesh(tierGeo, stackMaterials);
+          const tierMaterials = tier.isBlocked ? blockedStackMaterials : stackMaterials;
+          const tierMesh = new THREE.Mesh(tierGeo, tierMaterials);
           tierMesh.position.set(0, cursorY + tierH / 2, -0.16);
           tierMesh.castShadow = castShadows;
           tierMesh.receiveShadow = true;
@@ -2232,14 +2337,18 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
           slotGroup.add(strap);
         });
 
-        // High-visibility outline wireframe if Selected or Over 1,200 mm
-        if (slot.isOverLimit || isSelected) {
+        // High-visibility outline wireframe if Selected, Over 1,200 mm, or Blocked
+        if (slot.isOverLimit || slot.hasBlocked || isSelected) {
           const highlightEdges = new THREE.LineSegments(
             new THREE.EdgesGeometry(
               new THREE.BoxGeometry(plateW + 0.06, visualStackHeight + 0.04, plateD + 0.06)
             ),
             new THREE.LineBasicMaterial({
-              color: slot.isOverLimit ? 0xfef2f2 : 0x38bdf8,
+              color: slot.isOverLimit
+                ? 0xfef2f2
+                : isSelected
+                ? 0x38bdf8
+                : 0xfdba74,
             })
           );
           highlightEdges.position.set(0, DUNNAGE_HEIGHT_M + visualStackHeight / 2, -0.16);
@@ -2268,7 +2377,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
           slot.isNearLimit,
           isThai,
           slot.totalQty,
-          slot.items.length
+          slot.items.length,
+          slot.hasBlocked
         );
         const badgeMat = new THREE.SpriteMaterial({
           map: badgeTex,
@@ -2570,6 +2680,14 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
               <span className="text-[#556b82] dark:text-slate-300">
                 {hoveredSlot.items.length} {isThai ? "รายการ" : "items"}
               </span>
+              {hoveredSlot.hasBlocked && (
+                <>
+                  <span className="mx-1.5 text-[#b9c9d2] dark:text-slate-500">|</span>
+                  <span className="font-bold text-[#ea580c] dark:text-orange-400">
+                    BLOCK ({hoveredSlot.blockedCount})
+                  </span>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -2633,6 +2751,22 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
               <span>{isThai ? "น้ำหนักรวม" : "Weight"}</span>
               <strong className="font-mono tabular-nums text-[#107e3e] dark:text-emerald-400">
                 {stats.totalWeightKg.toLocaleString()} KG
+              </strong>
+            </div>
+            <div
+              className={`flex items-center justify-between gap-2 ${
+                stats.blockedSlots > 0 ? "text-[#ea580c] dark:text-orange-400 font-semibold" : ""
+              }`}
+            >
+              <span>{isThai ? "สินค้า Block" : "Blocked"}</span>
+              <strong
+                className={`font-mono tabular-nums ${
+                  stats.blockedSlots > 0
+                    ? "text-[#ea580c] dark:text-orange-400"
+                    : "text-[#1d2d3e] dark:text-white"
+                }`}
+              >
+                {stats.blockedSlots} {isThai ? "กอง" : "stacks"}
               </strong>
             </div>
             <div
@@ -2704,8 +2838,12 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
               <span>{isThai ? "ปกติ (< 960 มม.)" : "Normal (< 960 mm)"}</span>
             </span>
             <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-              <span className="inline-block w-2.5 h-2.5 rounded-[2px] bg-[#e9730c] shrink-0" />
+              <span className="inline-block w-2.5 h-2.5 rounded-[2px] bg-[#eab308] shrink-0" />
               <span>{isThai ? "ใกล้เกณฑ์ (960–1,200 มม.)" : "Near (960–1,200 mm)"}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[#ea580c] dark:text-orange-400 font-semibold">
+              <span className="inline-block w-2.5 h-2.5 rounded-[2px] bg-[#f97316] shrink-0" />
+              <span>{isThai ? "สินค้า Block (สีส้ม)" : "Blocked Stock (Orange)"}</span>
             </span>
             <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[#bb0000] dark:text-red-400 font-semibold">
               <span className="inline-block w-2.5 h-2.5 rounded-[2px] bg-[#bb0000] shrink-0" />
@@ -2787,13 +2925,14 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
                 <select
                   value={slotFilter}
                   onChange={(e) =>
-                    setSlotFilter(e.target.value as "ALL" | "OCCUPIED" | "OVER")
+                    setSlotFilter(e.target.value as "ALL" | "OCCUPIED" | "BLOCKED" | "OVER")
                   }
                   aria-label={isThai ? "กรองสถานะกองเหล็ก" : "Filter stack status"}
                   className="h-[26px] w-full px-1 rounded-[4px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#041029] text-[11px] font-semibold text-[#1d2d3e] dark:text-slate-100 focus:outline-none focus:border-[#087eaf] cursor-pointer"
                 >
                   <option value="ALL">{isThai ? "ทุกกอง" : "All"}</option>
                   <option value="OCCUPIED">{isThai ? "มีสต๊อก" : "Stock"}</option>
+                  <option value="BLOCKED">{isThai ? "Block" : "Blocked"}</option>
                   <option value="OVER">{isThai ? ">1,200" : ">1,200"}</option>
                 </select>
               </div>
@@ -2963,6 +3102,14 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
             <span className="text-[#556b82] dark:text-slate-300">
               {hoveredSlot.items.length} {isThai ? "รายการ" : "items"}
             </span>
+            {hoveredSlot.hasBlocked && (
+              <>
+                <span className="mx-1.5 text-[#b9c9d2] dark:text-slate-500">|</span>
+                <span className="font-bold text-[#ea580c] dark:text-orange-400">
+                  BLOCK ({hoveredSlot.blockedCount})
+                </span>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -2974,6 +3121,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
             className={`px-3 py-2 flex items-center justify-between gap-2 border-b ${
               selectedSlot.isOverLimit
                 ? "bg-[#fef2f2] dark:bg-red-950/60 border-[#fecaca] dark:border-red-900"
+                : selectedSlot.hasBlocked
+                ? "bg-[#fff7ed] dark:bg-orange-950/50 border-[#fed7aa] dark:border-orange-900"
                 : "bg-[#f5f7f9] dark:bg-[#0b1528] border-[#e5eaee] dark:border-[#1e3a5f]"
             }`}
           >
@@ -2984,12 +3133,19 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
                   className={
                     selectedSlot.isOverLimit
                       ? "text-[#bb0000] shrink-0"
+                      : selectedSlot.hasBlocked
+                      ? "text-[#ea580c] dark:text-orange-400 shrink-0"
                       : "text-[#087eaf] dark:text-[#38bdf8] shrink-0"
                   }
                 />
                 <span className="font-mono text-[13.5px] font-bold text-[#1d2d3e] dark:text-white truncate">
                   {selectedSlot.code}
                 </span>
+                {selectedSlot.hasBlocked && (
+                  <span className="inline-flex items-center px-1.5 py-0.5 rounded-[3px] bg-[#f97316] text-white text-[9.5px] font-bold leading-none shrink-0">
+                    BLOCK ({selectedSlot.blockedCount})
+                  </span>
+                )}
               </div>
               <p className="text-[10.5px] text-[#556b82] dark:text-slate-300 m-0 mt-0.5">
                 {isThai
@@ -3036,8 +3192,10 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
                 className={`h-full transition-all duration-200 ${
                   selectedSlot.isOverLimit
                     ? "bg-[#bb0000]"
+                    : selectedSlot.hasBlocked
+                    ? "bg-[#f97316]"
                     : selectedSlot.isNearLimit
-                    ? "bg-[#e9730c]"
+                    ? "bg-[#eab308]"
                     : "bg-[#087eaf]"
                 }`}
                 style={{
@@ -3114,13 +3272,30 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
               selectedSlot.items.map((item) => (
                 <div
                   key={item.id}
-                  className="rounded-[4px] border border-[#e5eaee] dark:border-[#1e3a5f] bg-[#f5f7f9] dark:bg-[#0a1529] px-2.5 py-2 text-[11px]"
+                  className={`rounded-[4px] border px-2.5 py-2 text-[11px] ${
+                    item.isBlocked
+                      ? "border-[#fb923c] bg-[#fff7ed] dark:border-orange-700/80 dark:bg-orange-950/40"
+                      : "border-[#e5eaee] dark:border-[#1e3a5f] bg-[#f5f7f9] dark:bg-[#0a1529]"
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono font-bold text-[#1d2d3e] dark:text-white truncate">
-                      {item.kind === "bundle" ? `HU ${item.code}` : item.code}
-                    </span>
-                    <span className="font-mono font-bold text-[#b45309] dark:text-amber-300 tabular-nums shrink-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-mono font-bold text-[#1d2d3e] dark:text-white truncate">
+                        {item.kind === "bundle" ? `HU ${item.code}` : item.code}
+                      </span>
+                      {item.isBlocked && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded-[3px] bg-[#f97316] text-white text-[9.5px] font-bold leading-none shrink-0">
+                          BLOCK
+                        </span>
+                      )}
+                    </div>
+                    <span
+                      className={`font-mono font-bold tabular-nums shrink-0 ${
+                        item.isBlocked
+                          ? "text-[#ea580c] dark:text-orange-400"
+                          : "text-[#b45309] dark:text-amber-300"
+                      }`}
+                    >
                       {item.heightMm.toLocaleString(undefined, {
                         minimumFractionDigits: 2,
                         maximumFractionDigits: 2,
@@ -3137,6 +3312,11 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
                     <span>·</span>
                     <span>{item.weightKg.toLocaleString()} KG</span>
                   </div>
+                  {item.isBlocked && item.blockRemark && (
+                    <div className="mt-1 text-[10.5px] font-medium text-[#c2410c] dark:text-orange-300 break-words">
+                      {isThai ? "หมายเหตุ Block:" : "Block Note:"} {item.blockRemark}
+                    </div>
+                  )}
                 </div>
               ))
             )}
@@ -3165,7 +3345,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
                         ? `HU ${rec.batchHu}`
                         : rec.batch}{" "}
                       ({rec.location || "-"} · {Number(rec.inboundQty || 0).toLocaleString()}{" "}
-                      {isThai ? "แผ่น" : "pcs"})
+                      {isThai ? "แผ่น" : "pcs"}
+                      {rec.isBlocked ? " · BLOCK" : ""})
                     </option>
                   ))}
                 </select>

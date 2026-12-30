@@ -20,19 +20,19 @@ import {
   toggleSubMenuInDraft,
 } from "./rbacRegistry";
 
-test("Master RBAC Registry covers all 5 active groups and exact 36 sub-menus", () => {
+test("Master RBAC Registry covers all 5 active groups and exact 37 sub-menus", () => {
   assert.equal(RBAC_GROUPS.length, 5);
-  assert.equal(TOTAL_RBAC_MENU_COUNT, 36);
+  assert.equal(TOTAL_RBAC_MENU_COUNT, 37);
   assert.equal(RBAC_MENUS_BY_GROUP.overview.length, 1);
   assert.equal(RBAC_MENUS_BY_GROUP.fleet_ops.length, 0);
   assert.equal(RBAC_MENUS_BY_GROUP.slit_ops.length, 13);
-  assert.equal(RBAC_MENUS_BY_GROUP.rm_ops.length, 8);
+  assert.equal(RBAC_MENUS_BY_GROUP.rm_ops.length, 9);
   assert.equal(RBAC_MENUS_BY_GROUP.coil_ops.length, 7);
   assert.equal(RBAC_MENUS_BY_GROUP.admin_hr.length, 7);
 
   // All IDs unique
   const uniqueIds = new Set(RBAC_MENU_REGISTRY.map((m) => m.id));
-  assert.equal(uniqueIds.size, 36);
+  assert.equal(uniqueIds.size, 37);
 });
 
 test("Default Department Matrix enforces exact scopes for Coil, Film, MH, SSRM, A&I, and Admin/Executive", () => {
@@ -60,10 +60,11 @@ test("Default Department Matrix enforces exact scopes for Coil, Film, MH, SSRM, 
   assert.equal(canAccessSubMenu(fallbackPerms, "overview.dashboard"), true);
   assert.equal(canAccessSubMenu(fallbackPerms, "coil.inbound"), false);
 
-  // SSRM Operator: 8 RM menus only
+  // SSRM Operator: 9 RM menus only
   const rmPerms = buildDefaultPermissionsForEmployee({ role: "Operator", department: "SSRM" });
   assert.equal(canAccessSubMenu(rmPerms, "rm.inbound"), true);
   assert.equal(canAccessSubMenu(rmPerms, "rm.layout_3d"), true);
+  assert.equal(canAccessSubMenu(rmPerms, "rm.space_management"), true);
   assert.equal(canAccessSubMenu(rmPerms, "rm.daily_report"), true);
   assert.equal(canAccessSubMenu(rmPerms, "overview.dashboard"), false);
 

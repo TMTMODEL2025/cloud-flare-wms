@@ -1970,6 +1970,7 @@ function WmsApp({
         { id: "operator_receive" as RmModeTab, th: "จ่ายออก", en: "Issue", icon: Cpu, activeClass: C_SKY },
         { id: "relocate_layout" as RmModeTab, th: "ย้าย Layout", en: "Relocate", icon: ArrowRightLeft, activeClass: C_PURPLE },
         { id: "layout_3d" as RmModeTab, th: "Layout 3D", en: "3D Layout", icon: Box, activeClass: C_SKY },
+        { id: "space_management" as RmModeTab, th: "พื้นที่", en: "Space", icon: Boxes, activeClass: C_CYAN },
         { id: "stock_balance" as RmModeTab, th: "สต๊อก", en: "Stock", icon: Package, activeClass: C_CYAN },
         { id: "return_warehouse" as RmModeTab, th: "คืนคลัง", en: "Return", icon: RotateCcw, activeClass: C_TEAL },
         { id: "daily_report" as RmModeTab, th: "ประวัติการเคลื่อนไหว", en: "Movement History", icon: FileText, activeClass: C_INDIGO },
@@ -2487,6 +2488,13 @@ function WmsApp({
                                             labelEn: "3D Layout (FAC03)",
                                             icon: Box,
                                             color: "#0ea5e9",
+                                          },
+                                          {
+                                            id: "space_management" as RmModeTab,
+                                            labelTh: "พื้นที่",
+                                            labelEn: "Space",
+                                            icon: Boxes,
+                                            color: "#06b6d4",
                                           },
                                           {
                                             id: "stock_balance" as RmModeTab,

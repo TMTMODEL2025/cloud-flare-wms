@@ -260,7 +260,7 @@ export const RBAC_MENU_REGISTRY: readonly RbacMenuItem[] = [
     actions: FULL_ACTIONS,
   },
 
-  // 4. เหล็กแผ่น RM (8)
+  // 4. เหล็กแผ่น RM (9)
   {
     id: "rm.inbound",
     group: "rm_ops",
@@ -308,6 +308,16 @@ export const RBAC_MENU_REGISTRY: readonly RbacMenuItem[] = [
     labelEn: "3D Layout (FAC03)",
     activeMenu: "rm",
     subTab: "layout_3d",
+    defaultDepartments: ["SSRM", "Admin & Workforce", "Executive"],
+    actions: FULL_ACTIONS,
+  },
+  {
+    id: "rm.space_management",
+    group: "rm_ops",
+    labelTh: "พื้นที่",
+    labelEn: "Space",
+    activeMenu: "rm",
+    subTab: "space_management",
     defaultDepartments: ["SSRM", "Admin & Workforce", "Executive"],
     actions: FULL_ACTIONS,
   },

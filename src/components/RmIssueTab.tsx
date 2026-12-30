@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import { CameraBarcodeScanner } from "./CameraBarcodeScanner";
 import { cleanBarcode } from "../utils/barcodeUtils";
-import { showToast } from "../utils/swalUtils";
+import { showErrorAlert, showToast } from "../utils/swalUtils";
 import { formatNowTimestamp } from "../services/coilDataService";
 import {
   RmSapBatchCategory,
@@ -27,6 +27,7 @@ import {
   RmStagingOrder,
   RmStockRecord,
   RmTransactionRecord,
+  isRmItemBlocked,
   issueRmStockToCloud,
   resolveRmStagingItemProgress,
   sanitizeRmDocId,
@@ -80,6 +81,8 @@ export interface RmBatchStockViewRow {
   salesDocument: string;
   salesItem: string;
   conditionText: string;
+  isBlocked?: boolean;
+  blockRemark?: string;
 }
 
 export interface RmBundleStockViewRow {
@@ -131,6 +134,8 @@ interface ResolvedIssueTarget {
   salesDocument: string;
   salesItem: string;
   conditionText: string;
+  isBlocked: boolean;
+  blockRemark: string;
   availableQty: number;
   availableWeightKg: number;
   recordId?: string;
@@ -330,6 +335,8 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
       progress: RmStagingItemProgress;
       stockAvailableQty: number;
       stockAvailableWeightKg: number;
+      isAllStockBlocked: boolean;
+      blockedStockCount: number;
       stockLocation: string;
       salesOrder: string;
       rawMaterial: string;
@@ -357,16 +364,65 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
           bRows = batchRowsByMaterialMap.get(itemRawMatCode) || [];
         }
         const huRow = code ? bundleByHuMap.get(code) || bundleByBatchMap.get(code) : undefined;
+        const huExistingRec = huRow
+          ? rmStock.find(
+              (r) =>
+                r.internalSubMode === "bundle" &&
+                r.status !== "issued" &&
+                ((huRow.batchHu &&
+                  normalizeScanCode(r.batchHu || "") === normalizeScanCode(huRow.batchHu)) ||
+                  (huRow.batch &&
+                    huRow.batch !== "-" &&
+                    normalizeScanCode(r.batch || "") === normalizeScanCode(huRow.batch)))
+            )
+          : undefined;
+        const huSapMatch = huRow
+          ? (huRow.batchHu ? sapByHu.get(normalizeScanCode(huRow.batchHu)) : undefined) ||
+            (huRow.batch && huRow.batch !== "-"
+              ? sapByBatch.get(normalizeScanCode(huRow.batch))
+              : undefined)
+          : undefined;
+        const isHuBlocked = Boolean(
+          huRow && isRmItemBlocked(huExistingRec, huSapMatch?.conditionText)
+        );
+        const blockedBatchRows = bRows.filter((r) => {
+          const rec = r.recordId
+            ? rmStock.find((s) => s.id === r.recordId)
+            : rmStock.find(
+                (s) =>
+                  s.internalSubMode !== "bundle" &&
+                  s.status !== "issued" &&
+                  normalizeScanCode(s.batch || "") === normalizeScanCode(r.batch || "") &&
+                  (s.location || "-").trim().toUpperCase() ===
+                    (r.scannedLocation || "-").trim().toUpperCase()
+              );
+          const sap = sapByBatch.get(normalizeScanCode(r.batch || ""));
+          return Boolean(r.isBlocked || isRmItemBlocked(rec, r.conditionText || sap?.conditionText));
+        });
+        const unblockedBatchRows = bRows.filter((r) => !blockedBatchRows.includes(r));
+        const blockedStockCount = bRows.length > 0 ? blockedBatchRows.length : isHuBlocked ? 1 : 0;
+        const isAllStockBlocked =
+          bRows.length > 0
+            ? unblockedBatchRows.length === 0 && blockedBatchRows.length > 0
+            : isHuBlocked;
         const stockAvailableQty =
           bRows.length > 0
-            ? Number(bRows.reduce((sum, r) => sum + (Number(r.qtyNum) || 0), 0).toFixed(2))
-            : huRow
+            ? Number(
+                unblockedBatchRows
+                  .reduce((sum, r) => sum + (Number(r.qtyNum) || 0), 0)
+                  .toFixed(2)
+              )
+            : huRow && !isHuBlocked
             ? huRow.inboundQty
             : 0;
         const stockAvailableWeightKg =
           bRows.length > 0
-            ? Number(bRows.reduce((sum, r) => sum + (Number(r.weightKg) || 0), 0).toFixed(3))
-            : huRow
+            ? Number(
+                unblockedBatchRows
+                  .reduce((sum, r) => sum + (Number(r.weightKg) || 0), 0)
+                  .toFixed(3)
+              )
+            : huRow && !isHuBlocked
             ? huRow.weightKg
             : 0;
         const batchLocations = Array.from(
@@ -429,6 +485,8 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
           progress,
           stockAvailableQty,
           stockAvailableWeightKg,
+          isAllStockBlocked,
+          blockedStockCount,
           stockLocation,
           salesOrder,
           rawMaterial,
@@ -445,6 +503,7 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
   }, [
     rmStagingOrders,
     rmTransactions,
+    rmStock,
     batchRowsByBatchMap,
     batchRowsByMaterialMap,
     bundleByHuMap,
@@ -486,6 +545,9 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
         (bundleHuRow.batch && bundleHuRow.batch !== "-"
           ? sapByBatch.get(bundleHuRow.batch.trim().toUpperCase())
           : undefined);
+      const resolvedConditionText = existingRec?.conditionText || sapMatch?.conditionText || "";
+      const isBlocked = isRmItemBlocked(existingRec, resolvedConditionText);
+      const blockRemark = String(existingRec?.remark || (isBlocked ? resolvedConditionText : "")).trim();
       return {
         kind: "bundle",
         displayCode: bundleHuRow.batchHu || normalizedCode,
@@ -504,7 +566,9 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
         manufacturer: existingRec?.manufacturer || sapMatch?.manufacturer || "",
         salesDocument: existingRec?.salesDocument || sapMatch?.salesDocument || "",
         salesItem: existingRec?.salesItem || sapMatch?.salesItem || "0",
-        conditionText: existingRec?.conditionText || sapMatch?.conditionText || "",
+        conditionText: resolvedConditionText,
+        isBlocked,
+        blockRemark,
         availableQty: Number(bundleHuRow.inboundQty) || 0,
         availableWeightKg: Number(bundleHuRow.weightKg) || 0,
         existingRec,
@@ -532,6 +596,14 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                 (batchRow.scannedLocation || "-").trim().toUpperCase())
       );
       const sapMatch = sapByBatch.get(normalizedCode);
+      const resolvedConditionText =
+        batchRow.conditionText || existingRec?.conditionText || sapMatch?.conditionText || "";
+      const isBlocked = Boolean(
+        batchRow.isBlocked || isRmItemBlocked(existingRec, resolvedConditionText)
+      );
+      const blockRemark = String(
+        batchRow.blockRemark || existingRec?.remark || (isBlocked ? resolvedConditionText : "")
+      ).trim();
       return {
         kind: "batch",
         displayCode: batchRow.batch,
@@ -550,7 +622,9 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
         manufacturer: batchRow.manufacturer || existingRec?.manufacturer || sapMatch?.manufacturer || "",
         salesDocument: batchRow.salesDocument || existingRec?.salesDocument || sapMatch?.salesDocument || "",
         salesItem: batchRow.salesItem || existingRec?.salesItem || sapMatch?.salesItem || "0",
-        conditionText: batchRow.conditionText || existingRec?.conditionText || sapMatch?.conditionText || "",
+        conditionText: resolvedConditionText,
+        isBlocked,
+        blockRemark,
         availableQty: Number(batchRow.qtyNum) || 0,
         availableWeightKg: Number(batchRow.weightKg) || 0,
         recordId: batchRow.recordId || existingRec?.id,
@@ -571,6 +645,9 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
             r.batch.trim().toUpperCase() === normalizedCode)
       );
       const sapMatch = (huCode ? sapByHu.get(huCode) : undefined) || sapByBatch.get(normalizedCode);
+      const resolvedConditionText = existingRec?.conditionText || sapMatch?.conditionText || "";
+      const isBlocked = isRmItemBlocked(existingRec, resolvedConditionText);
+      const blockRemark = String(existingRec?.remark || (isBlocked ? resolvedConditionText : "")).trim();
       return {
         kind: "bundle",
         displayCode: bundleBatchRow.batchHu || bundleBatchRow.batch,
@@ -589,7 +666,9 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
         manufacturer: existingRec?.manufacturer || sapMatch?.manufacturer || "",
         salesDocument: existingRec?.salesDocument || sapMatch?.salesDocument || "",
         salesItem: existingRec?.salesItem || sapMatch?.salesItem || "0",
-        conditionText: existingRec?.conditionText || sapMatch?.conditionText || "",
+        conditionText: resolvedConditionText,
+        isBlocked,
+        blockRemark,
         availableQty: Number(bundleBatchRow.inboundQty) || 0,
         availableWeightKg: Number(bundleBatchRow.weightKg) || 0,
         existingRec,
@@ -808,12 +887,21 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
     dimensions: string;
     grade: string;
     qty: number;
+    isBlocked: boolean;
+    blockRemark: string;
   }
 
   const allScanStockOptions = useMemo<ScanStockOption[]>(() => {
     const list: ScanStockOption[] = [];
     batchStockRows.forEach((row) => {
       if (!row.batch || row.batch === "-") return;
+      const linkedRec = row.recordId
+        ? rmStock.find((r) => r.id === row.recordId)
+        : undefined;
+      const sap = sapByBatch.get(normalizeScanCode(row.batch || ""));
+      const isBlocked = Boolean(
+        row.isBlocked || isRmItemBlocked(linkedRec, row.conditionText || sap?.conditionText)
+      );
       list.push({
         id: row.key,
         kind: "batch",
@@ -831,12 +919,30 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
         dimensions: `${row.certThickness || "-"} × ${row.width || "-"} × ${row.length || "-"}`,
         grade: row.grade || "-",
         qty: Number(row.qtyNum) || 0,
+        isBlocked,
+        blockRemark: String(row.blockRemark || linkedRec?.remark || "").trim(),
       });
     });
 
     bundleStockRows.forEach((row) => {
       const code = row.batchHu || row.batch;
       if (!code || code === "-") return;
+      const huNorm = normalizeScanCode(row.batchHu || "");
+      const linkedRec = rmStock.find(
+        (r) =>
+          r.internalSubMode === "bundle" &&
+          r.status !== "issued" &&
+          ((huNorm && normalizeScanCode(r.batchHu || "") === huNorm) ||
+            (row.batch &&
+              row.batch !== "-" &&
+              normalizeScanCode(r.batch || "") === normalizeScanCode(row.batch)))
+      );
+      const sap =
+        (huNorm ? sapByHu.get(huNorm) : undefined) ||
+        (row.batch && row.batch !== "-"
+          ? sapByBatch.get(normalizeScanCode(row.batch))
+          : undefined);
+      const isBlocked = isRmItemBlocked(linkedRec, sap?.conditionText);
       list.push({
         id: row.key,
         kind: "bundle",
@@ -854,11 +960,13 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
         dimensions: `${row.thickness || "-"} × ${row.width || "-"} × ${row.length || "-"}`,
         grade: "-",
         qty: Number(row.inboundQty) || 0,
+        isBlocked,
+        blockRemark: String(linkedRec?.remark || "").trim(),
       });
     });
 
     return list;
-  }, [batchStockRows, bundleStockRows]);
+  }, [batchStockRows, bundleStockRows, rmStock, sapByBatch, sapByHu]);
 
   const filteredScanOptions = useMemo(() => {
     const q = scanInput.trim().toLowerCase();
@@ -943,6 +1051,17 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
       if (!machineInput.trim()) setMachineInput(matchPlan.order.machineId);
     }
 
+    if (opt.isBlocked) {
+      playBeep("error");
+      showToast(
+        isThai
+          ? `ห้ามจ่ายออก! ${opt.code} ถูก BLOCK${opt.blockRemark ? ` (${opt.blockRemark})` : ""}`
+          : `BLOCKED! Cannot issue ${opt.code}`,
+        "error"
+      );
+      return;
+    }
+
     playBeep("success");
     setTimeout(() => {
       qtyInputRef.current?.focus();
@@ -1025,6 +1144,17 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
       if (!machineInput.trim()) setMachineInput(matchedStagingMatch.order.machineId);
     }
 
+    if (resolvedTarget.isBlocked) {
+      playBeep("error");
+      showToast(
+        isThai
+          ? `ห้ามจ่ายออก! รายการ ${resolvedTarget.displayCode} ถูก BLOCK โดยเด็ดขาด`
+          : `BLOCKED! Cannot issue ${resolvedTarget.displayCode}`,
+        "error"
+      );
+      return;
+    }
+
     playBeep("success");
     setTimeout(() => {
       qtyInputRef.current?.focus();
@@ -1037,6 +1167,36 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
     if (!cleaned) return;
     setShowCameraScanner(false);
     applyScannedCode(cleaned);
+    const scannedBatchRows = batchRowsByBatchMap.get(cleaned) || [];
+    const scannedHuRow = bundleByHuMap.get(cleaned) || bundleByBatchMap.get(cleaned);
+    const scannedRec = rmStock.find(
+      (r) =>
+        r.status !== "issued" &&
+        (normalizeScanCode(r.batchHu || "") === cleaned ||
+          normalizeScanCode(r.batch || "") === cleaned)
+    );
+    const isBlockedScan =
+      (scannedBatchRows.length > 0 &&
+        scannedBatchRows.every(
+          (r) =>
+            r.isBlocked ||
+            isRmItemBlocked(
+              r.recordId ? rmStock.find((s) => s.id === r.recordId) : undefined,
+              r.conditionText
+            )
+        )) ||
+      (Boolean(scannedHuRow) && isRmItemBlocked(scannedRec)) ||
+      isRmItemBlocked(scannedRec);
+    if (isBlockedScan) {
+      playBeep("error");
+      showToast(
+        isThai
+          ? `ห้ามจ่ายออก! รายการ ${cleaned} ถูก BLOCK โดยเด็ดขาด`
+          : `BLOCKED! Cannot issue ${cleaned}`,
+        "error"
+      );
+      return;
+    }
     playBeep("success");
   };
 
@@ -1066,6 +1226,28 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
           : `Code ${normalizedCode} not found in stock`,
         "error"
       );
+      scanInputRef.current?.focus();
+      return;
+    }
+
+    if (resolvedTarget.isBlocked || isRmItemBlocked(resolvedTarget.existingRec, resolvedTarget.conditionText)) {
+      playBeep("error");
+      const reasonText = resolvedTarget.blockRemark || resolvedTarget.conditionText || "";
+      setLastIssuedBanner({
+        type: "error",
+        message: isThai
+          ? `ห้ามจ่ายออกโดยเด็ดขาด! ${resolvedTarget.displayCode} อยู่ในสถานะ BLOCK`
+          : `Strictly Blocked: Cannot issue ${resolvedTarget.displayCode}`,
+        detail: isThai
+          ? `${reasonText ? `หมายเหตุ: ${reasonText} • ` : ""}กรุณาปลด BLOCK ที่หน้า สต๊อก → สต๊อก Batch ก่อนทำรายการจ่ายออก`
+          : `${reasonText ? `Note: ${reasonText} • ` : ""}Please unblock this item in Stock → Batch Stock first.`,
+      });
+      await showErrorAlert({
+        title: isThai ? "ห้ามจ่ายออกสินค้าที่ถูก BLOCK" : "Blocked Item Cannot Be Issued",
+        text: isThai
+          ? `รายการ ${resolvedTarget.displayCode} (${resolvedTarget.location || "-"}) อยู่ในสถานะ BLOCK${reasonText ? `\nหมายเหตุ: ${reasonText}` : ""}\nระบบไม่อนุญาตให้จ่ายออกโดยเด็ดขาด กรุณาปลด BLOCK ที่หน้า สต๊อก Batch ก่อน`
+          : `Item ${resolvedTarget.displayCode} (${resolvedTarget.location || "-"}) is currently BLOCKED${reasonText ? `\nNote: ${reasonText}` : ""}.\nIssuing blocked stock is strictly prohibited.`,
+      });
       scanInputRef.current?.focus();
       return;
     }
@@ -1312,6 +1494,7 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
 
   const canSubmit =
     Boolean(resolvedTarget) &&
+    !resolvedTarget?.isBlocked &&
     parsedIssueQty > 0 &&
     !deductionPreview.exceedsStock &&
     !deductionPreview.exceedsPlan &&
@@ -1532,7 +1715,9 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                                       handleSelectDropdownOption(opt);
                                     }}
                                     className={`cursor-pointer transition-colors ${
-                                      isActive
+                                      opt.isBlocked
+                                        ? "bg-[#fff7ed] dark:bg-orange-950/35 hover:bg-[#ffedd5] dark:hover:bg-orange-950/55"
+                                        : isActive
                                         ? "bg-[#edf7fb] dark:bg-[#152b4f]"
                                         : "hover:bg-[#f5f9fc] dark:hover:bg-[#132544]"
                                     }`}
@@ -1551,20 +1736,31 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                                         <span className="font-mono font-bold text-[#1d2d3e] dark:text-white text-[12px]">
                                           {opt.code}
                                         </span>
+                                        {opt.isBlocked && (
+                                          <span className="px-1.5 py-0.5 rounded-[3px] bg-[#f97316] text-white text-[9.5px] font-bold leading-none">
+                                            BLOCK
+                                          </span>
+                                        )}
                                       </div>
                                     </td>
                                     <td className="px-2 py-1.5 whitespace-nowrap">
                                       <div className="flex items-center gap-1.5">
                                         <span
                                           className={`px-1.5 py-0.5 rounded-[3px] text-[10px] font-semibold ${
-                                            opt.compareStatus === "matched"
+                                            opt.isBlocked
+                                              ? "bg-[#ffedd5] text-[#c2410c] dark:bg-orange-950/70 dark:text-orange-300"
+                                              : opt.compareStatus === "matched"
                                               ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
                                               : opt.compareStatus === "unscanned"
                                               ? "bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
                                               : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
                                           }`}
                                         >
-                                          {statusLabel}
+                                          {opt.isBlocked
+                                            ? isThai
+                                              ? "ห้ามจ่าย"
+                                              : "Blocked"
+                                            : statusLabel}
                                         </span>
                                         <span className="font-mono font-semibold text-[#075985] dark:text-[#38bdf8]">
                                           {opt.location}
@@ -1620,7 +1816,7 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                   <Layers size={12} className="text-[#b45309] dark:text-amber-400" />
                   <span>{isThai ? "จำนวนจ่ายออก (แผ่น) *" : "Issue Qty (Sheets) *"}</span>
                 </label>
-                {resolvedTarget && maxAllowedQty > 0 && (
+                {resolvedTarget && !resolvedTarget.isBlocked && maxAllowedQty > 0 && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1645,11 +1841,16 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                 inputMode="decimal"
                 step="any"
                 min="0"
+                disabled={Boolean(resolvedTarget?.isBlocked)}
                 max={resolvedTarget ? maxAllowedQty : undefined}
                 value={issueQtyInput}
                 onChange={(e) => setIssueQtyInput(e.target.value)}
                 placeholder={
-                  resolvedTarget
+                  resolvedTarget?.isBlocked
+                    ? isThai
+                      ? "ห้ามจ่าย — สินค้าถูก BLOCK"
+                      : "BLOCKED — Cannot issue"
+                    : resolvedTarget
                     ? isThai
                       ? `สูงสุด ${maxAllowedQty.toLocaleString()} แผ่น`
                       : `Max ${maxAllowedQty.toLocaleString()}`
@@ -1657,8 +1858,8 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                     ? "ระบุจำนวนแผ่น..."
                     : "Enter qty..."
                 }
-                className={`${FIORI_CONTROL_INPUT} w-full px-2.5 font-mono font-bold text-right ${
-                  deductionPreview.exceedsStock || deductionPreview.exceedsPlan
+                className={`${FIORI_CONTROL_INPUT} w-full px-2.5 font-mono font-bold text-right disabled:bg-orange-50 dark:disabled:bg-orange-950/30 disabled:cursor-not-allowed disabled:opacity-75 ${
+                  resolvedTarget?.isBlocked || deductionPreview.exceedsStock || deductionPreview.exceedsPlan
                     ? "!border-rose-500 !text-rose-600 dark:!text-rose-400"
                     : ""
                 }`}
@@ -1743,6 +1944,12 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                       <span className="font-mono font-bold text-[#1d2d3e] dark:text-slate-100 text-[13px]">
                         {resolvedTarget.displayCode}
                       </span>
+                      {resolvedTarget.isBlocked && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] bg-[#f97316] text-white font-bold text-[10.5px] leading-none">
+                          <AlertTriangle size={11} />
+                          BLOCK — {isThai ? "ห้ามจ่ายออก" : "DO NOT ISSUE"}
+                        </span>
+                      )}
                       {resolvedTarget.kind === "bundle" &&
                         resolvedTarget.batch &&
                         resolvedTarget.batch !== resolvedTarget.displayCode && (
@@ -1770,6 +1977,32 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                     </div>
                   </div>
 
+                  {/* Hard BLOCK Prohibition Banner */}
+                  {resolvedTarget.isBlocked && (
+                    <div className="flex flex-wrap items-start gap-2 px-3 py-2.5 rounded-[4px] bg-[#fef2f2] dark:bg-rose-950/60 border border-[#f87171] dark:border-rose-700 text-[#b91c1c] dark:text-rose-200 text-[12px]">
+                      <AlertTriangle size={15} className="shrink-0 mt-0.5 text-[#ea580c]" />
+                      <div className="min-w-0">
+                        <div className="font-bold">
+                          {isThai
+                            ? `ห้ามจ่ายเหล็กแผ่นที่ถูก BLOCK (${resolvedTarget.displayCode}) โดยเด็ดขาด`
+                            : `Strictly Prohibited: Cannot issue BLOCKED item (${resolvedTarget.displayCode})`}
+                        </div>
+                        <div className="text-[11px] mt-0.5 text-[#991b1b] dark:text-rose-300">
+                          {resolvedTarget.blockRemark && (
+                            <span className="font-semibold mr-2">
+                              {isThai ? "หมายเหตุ Block:" : "Block note:"} {resolvedTarget.blockRemark}
+                            </span>
+                          )}
+                          <span>
+                            {isThai
+                              ? "กรุณาปลด BLOCK ที่หน้า สต๊อก → สต๊อก Batch ก่อนจึงจะสามารถทำรายการจ่ายออกได้"
+                              : "Please unblock this item under Stock → Batch Stock before issuing."}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Multi-location Batch selector (when Batch is split across multiple stacks) */}
                   {resolvedTarget.kind === "batch" && matchingBatchRows.length > 1 && (
                     <div className="flex flex-wrap items-center gap-2 px-3 py-2 rounded-[4px] bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 text-[12px]">
@@ -1787,22 +2020,43 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                             matchingBatchRows[0]?.recordId ||
                             matchingBatchRows[0]?.key;
                           const isSelected = rowIdentifier === activeIdentifier;
+                          const linkedRec = row.recordId
+                            ? rmStock.find((s) => s.id === row.recordId)
+                            : undefined;
+                          const isRowBlocked = Boolean(
+                            row.isBlocked || isRmItemBlocked(linkedRec, row.conditionText)
+                          );
                           return (
                             <button
                               key={row.key}
                               type="button"
                               onClick={() => {
                                 setSelectedIssueRecordId(rowIdentifier);
-                                qtyInputRef.current?.focus();
+                                if (isRowBlocked) {
+                                  playBeep("error");
+                                } else {
+                                  qtyInputRef.current?.focus();
+                                }
                               }}
-                              className={`px-2.5 py-1 rounded-[4px] font-mono text-[11px] font-bold border transition-colors cursor-pointer ${
-                                isSelected
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-[4px] font-mono text-[11px] font-bold border transition-colors cursor-pointer ${
+                                isRowBlocked
+                                  ? isSelected
+                                    ? "border-[#ea580c] bg-[#f97316] text-white"
+                                    : "border-[#fb923c] bg-[#fff7ed] dark:bg-orange-950/50 text-[#c2410c] dark:text-orange-300"
+                                  : isSelected
                                   ? "border-[#087eaf] bg-[#087eaf] text-white"
                                   : "border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#111e38] text-[#1d2d3e] dark:text-slate-200 hover:border-[#087eaf]"
                               }`}
                             >
-                              {row.scannedLocation || "-"} ({row.qtyNum.toLocaleString()}{" "}
-                              {isThai ? "แผ่น" : "pcs"})
+                              <span>
+                                {row.scannedLocation || "-"} ({row.qtyNum.toLocaleString()}{" "}
+                                {isThai ? "แผ่น" : "pcs"})
+                              </span>
+                              {isRowBlocked && (
+                                <span className="px-1 py-0.5 rounded-[2px] bg-[#c2410c] text-white text-[9px] leading-none">
+                                  BLOCK
+                                </span>
+                              )}
                             </button>
                           );
                         })}
@@ -1860,7 +2114,7 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                           </>
                         )}
                       </div>
-                      {matchedStagingMatch.progress.remainingQty > 0 && (
+                      {!resolvedTarget.isBlocked && matchedStagingMatch.progress.remainingQty > 0 && (
                         <button
                           type="button"
                           onClick={() => {
@@ -2176,6 +2430,8 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                         item,
                         progress,
                         stockAvailableQty,
+                        isAllStockBlocked,
+                        blockedStockCount,
                         stockLocation,
                         salesOrder,
                         rawMaterial,
@@ -2189,11 +2445,15 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                         const plannedQty = progress.plannedQty;
                         const remainingPlanQty = progress.remainingQty;
                         const issuedPlanQty = progress.issuedQty;
-                        const canPick = stockAvailableQty > 0 && Boolean(pickCode);
+                        const canPick = stockAvailableQty > 0 && Boolean(pickCode) && !isAllStockBlocked;
                         return (
                           <tr
                             key={`${order.id}-${item.id}`}
-                            className="hover:bg-[#f8fbfd] dark:hover:bg-[#152542] transition-colors"
+                            className={`transition-colors ${
+                              isAllStockBlocked
+                                ? "bg-[#fff7ed]/80 dark:bg-orange-950/25 hover:bg-[#ffedd5]/80 dark:hover:bg-orange-950/40"
+                                : "hover:bg-[#f8fbfd] dark:hover:bg-[#152542]"
+                            }`}
                           >
                             <td className="rm-col-left font-mono font-semibold text-[#1d2d3e] dark:text-slate-100 whitespace-nowrap">
                               <div>{order.orderNo}</div>
@@ -2285,18 +2545,38 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                             </td>
                             <td
                               className={`rm-col-right font-mono font-bold tabular-nums whitespace-nowrap ${
-                                canPick
+                                isAllStockBlocked
+                                  ? "text-[#c2410c] dark:text-orange-400"
+                                  : canPick
                                   ? "text-emerald-700 dark:text-emerald-400"
                                   : "text-rose-600 dark:text-rose-400"
                               }`}
                             >
-                              {stockAvailableQty.toLocaleString()}
+                              <div className="inline-flex items-center justify-end gap-1">
+                                <span>{stockAvailableQty.toLocaleString()}</span>
+                                {blockedStockCount > 0 && (
+                                  <span className="px-1 py-0.5 rounded-[2px] bg-[#f97316] text-white text-[9px] font-bold leading-none">
+                                    BLOCK
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="rm-col-center whitespace-nowrap">
                               <button
                                 type="button"
                                 disabled={!canPick}
+                                title={
+                                  isAllStockBlocked
+                                    ? isThai
+                                      ? "ห้ามจ่าย — สินค้าถูก BLOCK"
+                                      : "Blocked — Cannot issue"
+                                    : undefined
+                                }
                                 onClick={() => {
+                                  if (isAllStockBlocked) {
+                                    playBeep("error");
+                                    return;
+                                  }
                                   const suggestedQty =
                                     remainingPlanQty > 0
                                       ? Math.min(remainingPlanQty, stockAvailableQty)
@@ -2311,7 +2591,13 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                                 }}
                                 className={`${FIORI_BTN_COMPACT_SECONDARY} disabled:opacity-40 disabled:cursor-not-allowed`}
                               >
-                                {isThai ? "เลือกจ่ายออก" : "Select"}
+                                {isAllStockBlocked
+                                  ? isThai
+                                    ? "ถูก BLOCK"
+                                    : "Blocked"
+                                  : isThai
+                                  ? "เลือกจ่ายออก"
+                                  : "Select"}
                               </button>
                             </td>
                           </tr>

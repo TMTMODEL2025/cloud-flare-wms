@@ -43,6 +43,7 @@ export type RmModeTab =
   | "operator_receive"
   | "relocate_layout"
   | "layout_3d"
+  | "space_management"
   | "stock_balance"
   | "return_warehouse"
   | "daily_report";
@@ -1442,6 +1443,15 @@ export interface IssueRmStockParams {
   baseStagingIssuedQty?: number;
 }
 
+export function isRmItemBlocked(
+  record?: { isBlocked?: boolean; conditionText?: string } | null,
+  extraConditionText?: string | null
+): boolean {
+  if (record?.isBlocked) return true;
+  const condText = String(extraConditionText || record?.conditionText || "").trim();
+  return Boolean(condText && /\bblock/i.test(condText));
+}
+
 export async function issueRmStockToCloud(
   params: IssueRmStockParams
 ): Promise<{ record: RmStockRecord; transaction: RmTransactionRecord }> {
@@ -1456,6 +1466,20 @@ export async function issueRmStockToCloud(
     matchedStagingItemId,
     baseStagingIssuedQty,
   } = params;
+
+  // Hard server-boundary guard: strictly forbid issuing blocked RM stock
+  const cachedStockForGuard = readChannelCache<RmStockRecord[]>("stock", RM_STOCK_CACHE_KEY, []);
+  const existingCachedRec = cachedStockForGuard.find((r) => r.id === record.id);
+  if (isRmItemBlocked(record) || isRmItemBlocked(existingCachedRec)) {
+    const blockedCode =
+      (record.internalSubMode === "bundle" && record.batchHu) ||
+      record.batch ||
+      existingCachedRec?.batch ||
+      record.id;
+    throw new Error(
+      `RM_STOCK_BLOCKED: ห้ามจ่ายออกเหล็กแผ่นที่ถูก BLOCK (${blockedCode}) โดยเด็ดขาด`
+    );
+  }
 
   const { dateYmd, timestamp } = formatNowTimestamp();
   const cleanOrderNo = String(orderNo || "").trim().toUpperCase().slice(0, 64);
@@ -1833,6 +1857,87 @@ export async function relocateRmStockInCloud(params: {
   }
 
   return updatedRecords.length;
+}
+
+export async function unblockRmStockInCloud(params: {
+  recordId: string;
+  unblockRemark?: string;
+}): Promise<RmStockRecord | null> {
+  const { recordId, unblockRemark = "" } = params;
+  const targetId = String(recordId || "").trim();
+  if (!targetId) return null;
+
+  const { dateYmd, timestamp } = formatNowTimestamp();
+  const currentStock = readChannelCache<RmStockRecord[]>("stock", RM_STOCK_CACHE_KEY, []);
+  const currentTx = readChannelCache<RmTransactionRecord[]>("transactions", RM_TX_CACHE_KEY, []);
+
+  let updatedRecord: RmStockRecord | null = null;
+  let newTx: RmTransactionRecord | null = null;
+
+  const nextStock = currentStock.map((rec) => {
+    if (rec.id !== targetId) return rec;
+    const prevBlockRemark = String(rec.remark || "").trim();
+    const cleanUnblockNote = String(unblockRemark || "").trim().slice(0, 200);
+    const updated: RmStockRecord = {
+      ...rec,
+      isBlocked: false,
+      remark: "",
+      updatedAt: new Date().toISOString(),
+    };
+    updatedRecord = updated;
+    const remarkParts = [
+      `ปลด BLOCK (${rec.batchHu || rec.batch}) ที่ ${rec.location || "-"}`,
+      prevBlockRemark ? `หมายเหตุเดิม: ${prevBlockRemark}` : "",
+      cleanUnblockNote ? `เหตุผล: ${cleanUnblockNote}` : "",
+    ].filter(Boolean);
+    newTx = {
+      id: sanitizeRmDocId(`RMTX-UNBLK-${rec.batchHu || rec.batch}-${Date.now()}`, "RMTX"),
+      txType: "adjust",
+      inboundType: rec.inboundType,
+      internalSubMode: rec.internalSubMode,
+      batch: rec.batch,
+      batchHu: rec.batchHu || "",
+      materialNo: rec.materialNo,
+      description: rec.description,
+      weightKg: rec.weightKg,
+      inboundQty: rec.inboundQty,
+      fromLocation: rec.location || "-",
+      toLocation: rec.location || "-",
+      machineId: rec.machine,
+      grade: rec.grade,
+      thickness: rec.certThickness,
+      width: rec.width,
+      length: rec.length,
+      manufacturer: rec.manufacturer,
+      operator: getActiveRecorderDisplay().label,
+      isBlocked: false,
+      remark: remarkParts.join(" · ").slice(0, 256),
+      timestamp,
+      dateYmd,
+      updatedAt: new Date().toISOString(),
+    };
+    return updated;
+  });
+
+  if (!updatedRecord || !newTx) return null;
+
+  writeChannelCache("stock", RM_STOCK_CACHE_KEY, nextStock);
+  setRmCache(RM_STOCK_COLLECTION, nextStock);
+  const nextTx = [newTx, ...currentTx];
+  writeChannelCache("transactions", RM_TX_CACHE_KEY, nextTx);
+  setRmCache(`${RM_TRANSACTIONS_COLLECTION}:${getRmTxCutoffYmd(RM_TX_LOOKBACK_DAYS)}`, nextTx);
+  notifyLocalRmChannels("stock", "transactions");
+
+  try {
+    await Promise.all([
+      d1RmSyncStock({ upserts: [updatedRecord] }),
+      d1RmSyncTransactions([newTx]),
+    ]);
+  } catch (error) {
+    handleRmD1Error(error, `${RM_STOCK_COLLECTION}/${targetId}`);
+  }
+
+  return updatedRecord;
 }
 
 export function parseRmDescDimensions(
