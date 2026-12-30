@@ -98,6 +98,7 @@ export interface RmStockRecord {
   hasSapData?: boolean;
   pendingPreSapQty?: number; // จำนวนที่รับเข้าก่อนอัปโหลด SAP (รอ + เพิ่มเมื่ออัปโหลด SAP)
   pendingPreSapWeightKg?: number; // น้ำหนักที่รับเข้าก่อนอัปโหลด SAP (รอ + เพิ่มเมื่ออัปโหลด SAP)
+  isBlocked?: boolean; // สถานะงาน Block (รับเข้าเป็นงาน Block)
   remark?: string;
   scanTimestamp: string;
   updatedAt: string;
@@ -124,6 +125,7 @@ export interface RmTransactionRecord {
   length?: string;
   manufacturer?: string;
   operator?: string;
+  isBlocked?: boolean;
   remark?: string;
   timestamp: string;
   dateYmd: string;
@@ -632,6 +634,7 @@ function sanitizeRmStockPayload(record: RmStockRecord): RmStockRecord {
     hasSapData: Boolean(record.hasSapData),
     pendingPreSapQty: Math.max(0, Number(record.pendingPreSapQty) || 0),
     pendingPreSapWeightKg: Math.max(0, Number(record.pendingPreSapWeightKg) || 0),
+    isBlocked: Boolean(record.isBlocked),
     remark: String(record.remark || "").slice(0, 256),
     scanTimestamp: String(record.scanTimestamp || formatNowTimestamp().timestamp).slice(0, 64),
     updatedAt: new Date().toISOString(),
@@ -1367,13 +1370,19 @@ export async function saveRmInboundToCloud(
     length: cleanRecord.length,
     manufacturer: cleanRecord.manufacturer,
     operator: getActiveRecorderDisplay().label,
-    remark: isReturnTx
-      ? `คืนคลัง (${matBatchLabel}) +${txQty.toLocaleString()} แผ่น -> ${cleanRecord.location} (รวม ${cleanRecord.inboundQty.toLocaleString()} แผ่น)`
-      : cleanRecord.inboundType === "internal"
-      ? cleanRecord.internalSubMode === "bundle"
-        ? `รับภายใน Bundle (BATCH HU: ${cleanRecord.batchHu}) +${txQty.toLocaleString()} แผ่น จากเครื่อง ${cleanRecord.machine} -> ${cleanRecord.location}`
-        : `รับภายใน (${matBatchLabel}) +${txQty.toLocaleString()} แผ่น จากเครื่อง ${cleanRecord.machine} -> ${cleanRecord.location} (รวมกอง ${cleanRecord.inboundQty.toLocaleString()} แผ่น)`
-      : `รับภายนอก (Batch: ${cleanRecord.batch}) +${txQty.toLocaleString()} แผ่น -> ${cleanRecord.location} (รวมกอง ${cleanRecord.inboundQty.toLocaleString()} แผ่น)`,
+    isBlocked: Boolean(cleanRecord.isBlocked),
+    remark: (() => {
+      const baseRemark = isReturnTx
+        ? `คืนคลัง (${matBatchLabel}) +${txQty.toLocaleString()} แผ่น -> ${cleanRecord.location} (รวม ${cleanRecord.inboundQty.toLocaleString()} แผ่น)`
+        : cleanRecord.inboundType === "internal"
+        ? cleanRecord.internalSubMode === "bundle"
+          ? `รับภายใน Bundle (BATCH HU: ${cleanRecord.batchHu}) +${txQty.toLocaleString()} แผ่น จากเครื่อง ${cleanRecord.machine} -> ${cleanRecord.location}`
+          : `รับภายใน (${matBatchLabel}) +${txQty.toLocaleString()} แผ่น จากเครื่อง ${cleanRecord.machine} -> ${cleanRecord.location} (รวมกอง ${cleanRecord.inboundQty.toLocaleString()} แผ่น)`
+        : `รับภายนอก (Batch: ${cleanRecord.batch}) +${txQty.toLocaleString()} แผ่น -> ${cleanRecord.location} (รวมกอง ${cleanRecord.inboundQty.toLocaleString()} แผ่น)`;
+      if (!cleanRecord.isBlocked) return baseRemark;
+      const noteText = (cleanRecord.remark || "").trim();
+      return noteText ? `[BLOCK: ${noteText}] ${baseRemark}` : `[BLOCK] ${baseRemark}`;
+    })(),
     timestamp: cleanRecord.scanTimestamp || timestamp,
     dateYmd,
     updatedAt: new Date().toISOString(),

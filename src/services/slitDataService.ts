@@ -335,6 +335,7 @@ function sanitizeRecordPayload(r: SlitBarcodeRecord): Record<string, unknown> {
   if (r.qualityClass) payload.qualityClass = String(r.qualityClass).slice(0, 32);
   if (r.description) payload.description = String(r.description).slice(0, 256);
   if (r.coilNo) payload.coilNo = String(r.coilNo).slice(0, 64);
+  if (r.scannedBy) payload.scannedBy = String(r.scannedBy).trim().slice(0, 128);
   payload.conditionText = r.conditionText ? String(r.conditionText).slice(0, 128) : "";
 
   return stripUndefinedDeep(payload);
@@ -553,6 +554,7 @@ function getPickListVerifiedScore(order: PickListOrder): number {
   for (const item of items) {
     if (item.machineIssued) score += 10;
     else if (item.status === "verified") score += 2;
+    else if (item.status === "scanned") score += 1;
   }
   return score;
 }
@@ -761,11 +763,20 @@ function sanitizePickListOrderPayload(order: PickListOrder): Record<string, unkn
       plant: String(item.plant || ""),
       storageLocation: String(item.storageLocation || ""),
       batch: String(item.batch || "").trim().toUpperCase(),
-      status: item.status === "verified" ? "verified" : "pending",
+      status:
+        item.status === "verified"
+          ? "verified"
+          : item.status === "scanned"
+          ? "scanned"
+          : "pending",
       machineIssued: Boolean(item.machineIssued),
     };
     if (item.scannedAt) cleanItem.scannedAt = String(item.scannedAt);
+    if (item.scannedBy) cleanItem.scannedBy = String(item.scannedBy).trim().slice(0, 128);
+    if (item.confirmedBy) cleanItem.confirmedBy = String(item.confirmedBy).trim().slice(0, 128);
+    if (item.confirmedAt) cleanItem.confirmedAt = String(item.confirmedAt).trim().slice(0, 64);
     if (item.machineIssuedAt) cleanItem.machineIssuedAt = String(item.machineIssuedAt);
+    if (item.machineIssuedBy) cleanItem.machineIssuedBy = String(item.machineIssuedBy).trim().slice(0, 128);
     if (item.deliveryStatus === "in_transit" || item.deliveryStatus === "delivered") {
       cleanItem.deliveryStatus = item.deliveryStatus;
     }
@@ -781,12 +792,14 @@ function sanitizePickListOrderPayload(order: PickListOrder): Record<string, unkn
   );
   const pool = validCheckPool.length > 0 ? validCheckPool : cleanItems;
   const allVerified = pool.length > 0 && pool.every((i) => i.status === "verified");
-  const someVerified = pool.some((i) => i.status === "verified");
+  const someProgressed = pool.some(
+    (i) => i.status === "verified" || i.status === "scanned"
+  );
 
   const resolvedStatus =
     order.status === "completed" || allVerified
       ? "completed"
-      : order.status === "in_progress" || someVerified
+      : order.status === "in_progress" || someProgressed
       ? "in_progress"
       : "pending";
 
@@ -805,6 +818,8 @@ function sanitizePickListOrderPayload(order: PickListOrder): Record<string, unkn
 
   if (order.isTemporary !== undefined) payload.isTemporary = Boolean(order.isTemporary);
   if (order.matchedOrderNo) payload.matchedOrderNo = String(order.matchedOrderNo).slice(0, 64);
+  if (order.confirmedBy) payload.confirmedBy = String(order.confirmedBy).trim().slice(0, 128);
+  if (order.confirmedAt) payload.confirmedAt = String(order.confirmedAt).trim().slice(0, 64);
 
   return stripUndefinedDeep(payload);
 }

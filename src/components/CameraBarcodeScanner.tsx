@@ -26,6 +26,7 @@ export interface CameraBarcodeScannerProps {
   isThai?: boolean;
   placeholderText?: string;
   barcodeOnly?: boolean;
+  allowQrAndBarcode?: boolean;
   compactTopLayout?: boolean;
   preserveFullCode?: boolean;
 }
@@ -74,11 +75,38 @@ const FALLBACK_HTML5_BARCODE_ONLY_FORMATS = [
   Html5QrcodeSupportedFormats.UPC_E,
 ];
 
+const ALL_BARCODE_AND_QR_FORMATS = [
+  "code_128",
+  "code_39",
+  "code_93",
+  "ean_13",
+  "ean_8",
+  "itf",
+  "codabar",
+  "upc_a",
+  "upc_e",
+  "qr_code",
+];
+
+const FALLBACK_HTML5_ALL_BARCODE_AND_QR_FORMATS = [
+  Html5QrcodeSupportedFormats.CODE_128,
+  Html5QrcodeSupportedFormats.CODE_39,
+  Html5QrcodeSupportedFormats.CODE_93,
+  Html5QrcodeSupportedFormats.EAN_13,
+  Html5QrcodeSupportedFormats.EAN_8,
+  Html5QrcodeSupportedFormats.ITF,
+  Html5QrcodeSupportedFormats.CODABAR,
+  Html5QrcodeSupportedFormats.UPC_A,
+  Html5QrcodeSupportedFormats.UPC_E,
+  Html5QrcodeSupportedFormats.QR_CODE,
+];
+
 export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
   onScan,
   onClose,
   isThai = true,
   barcodeOnly = false,
+  allowQrAndBarcode = false,
   compactTopLayout = false,
   preserveFullCode = false,
 }) => {
@@ -211,9 +239,9 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
         const canvas = offscreenCanvasRef.current;
 
         // ROI (Region of Interest) Cropping:
-        // Crop center 90% width and 55% height corresponding to wider viewfinder aiming box
+        // Use taller ROI when QR Code + Barcode dual mode is enabled so square QR codes scan reliably
         const roiW = Math.round(vw * 0.90);
-        const roiH = Math.round(vh * 0.55);
+        const roiH = Math.round(vh * (allowQrAndBarcode && !barcodeOnly ? 0.75 : 0.55));
         const roiX = Math.round((vw - roiW) / 2);
         const roiY = Math.round((vh - roiH) / 2);
 
@@ -251,7 +279,7 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
     } finally {
       isDecodingRef.current = false;
     }
-  }, [barcodeOnly, handleDetectedCode]);
+  }, [allowQrAndBarcode, barcodeOnly, handleDetectedCode]);
 
   // Main RAF scheduling loop throttled to ~12 FPS for decode to prevent main-thread lag
   const startNativeScanLoop = useCallback(() => {
@@ -282,7 +310,11 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
 
       if (supportsNative) {
         try {
-          const targetFormats = barcodeOnly ? LINEAR_BARCODE_ONLY_FORMATS : WAREHOUSE_BARCODE_FORMATS;
+          const targetFormats = barcodeOnly
+            ? LINEAR_BARCODE_ONLY_FORMATS
+            : allowQrAndBarcode
+            ? ALL_BARCODE_AND_QR_FORMATS
+            : WAREHOUSE_BARCODE_FORMATS;
           let activeFormats = targetFormats;
           if (typeof (window as any).BarcodeDetector.getSupportedFormats === "function") {
             try {
@@ -364,7 +396,11 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
       try {
         setIsNativeMode(false);
         const qrCode = new Html5Qrcode(containerId, {
-          formatsToSupport: barcodeOnly ? FALLBACK_HTML5_BARCODE_ONLY_FORMATS : FALLBACK_HTML5_FORMATS,
+          formatsToSupport: barcodeOnly
+            ? FALLBACK_HTML5_BARCODE_ONLY_FORMATS
+            : allowQrAndBarcode
+            ? FALLBACK_HTML5_ALL_BARCODE_AND_QR_FORMATS
+            : FALLBACK_HTML5_FORMATS,
           verbose: false,
         });
         html5QrCodeRef.current = qrCode;
@@ -374,7 +410,10 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
           fps: 12,
           qrbox: (viewfinderWidth: number, viewfinderHeight: number) => ({
             width: Math.min(Math.floor(viewfinderWidth * 0.90), 350),
-            height: Math.min(Math.floor(viewfinderHeight * 0.55), 180),
+            height:
+              allowQrAndBarcode && !barcodeOnly
+                ? Math.min(Math.floor(viewfinderHeight * 0.75), 240)
+                : Math.min(Math.floor(viewfinderHeight * 0.55), 180),
           }),
           videoConstraints: {
             deviceId: cameraId ? { exact: cameraId } : undefined,
@@ -446,7 +485,7 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
         setIsScanning(false);
       }
     },
-    [barcodeOnly, containerId, isThai, handleDetectedCode, startNativeScanLoop, stopScanner]
+    [allowQrAndBarcode, barcodeOnly, containerId, isThai, handleDetectedCode, startNativeScanLoop, stopScanner]
   );
 
   // Initial camera discovery and launch
@@ -585,7 +624,11 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-3">
             <div
               className={`relative w-[90%] max-w-[340px] ${
-                compactTopLayout
+                allowQrAndBarcode && !barcodeOnly
+                  ? compactTopLayout
+                    ? "h-[min(195px,76%)] sm:h-[min(215px,76%)]"
+                    : "h-[200px] sm:h-[220px]"
+                  : compactTopLayout
                   ? "h-[min(150px,68%)] sm:h-[min(175px,68%)]"
                   : "h-[160px] sm:h-[180px]"
               }`}

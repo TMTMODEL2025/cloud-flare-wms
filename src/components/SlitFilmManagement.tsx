@@ -61,6 +61,7 @@ import {
   Calendar,
   Truck,
   Filter,
+  User,
 } from "lucide-react";
 import { CameraBarcodeScanner } from "./CameraBarcodeScanner";
 import { cleanBarcode } from "../utils/barcodeUtils";
@@ -183,6 +184,7 @@ export interface SlitBarcodeRecord {
   matchedOrderNo?: string; // เลขที่ใบสั่งจริงที่ผูกย้อนหลังแล้ว
   matchedAt?: string; // วันเวลาที่ทำการผูกย้อนหลัง
   isMachineIssued?: boolean; // ระบุว่าพนักงานที่จ่ายหน้าเครื่องทำการสแกนรับแล้วหรือไม่
+  scannedBy?: string; // ชื่อผู้ทำรายการ / ผู้สแกน
 }
 
 export interface PickListItem {
@@ -198,10 +200,14 @@ export interface PickListItem {
   plant?: string;
   storageLocation?: string;
   batch: string;
-  status: "pending" | "verified";
+  status: "pending" | "scanned" | "verified";
   scannedAt?: string;
+  scannedBy?: string;
+  confirmedBy?: string;
+  confirmedAt?: string;
   machineIssued?: boolean;
   machineIssuedAt?: string;
+  machineIssuedBy?: string;
   isTemporary?: boolean;
   tempOrderRef?: string;
   matchedAt?: string;
@@ -224,6 +230,8 @@ export interface PickListOrder {
   operatorDismissed?: boolean;
   isTemporary?: boolean;
   matchedOrderNo?: string;
+  confirmedBy?: string;
+  confirmedAt?: string;
 }
 
 export interface MachineDef {
@@ -305,6 +313,36 @@ const FIORI_BTN_COMPACT_DANGER = `${FIORI_BTN_COMPACT_BASE} border-[#fca5a5] bg-
 
 const FIORI_CONTROL_INPUT =
   "h-[36px] rounded-[4px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#041029] !text-[14px] text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:border-[#087eaf] dark:focus:border-[#38bdf8] focus:outline-none transition-colors";
+
+// Compact SAP Fiori Horizon Tokens for Outbound ('สแกน Batch ส่งงาน') — Harmonized with Admin & Manpower (EmployeeManagement)
+const OUTBOUND_PANEL =
+  "overflow-hidden rounded-[6px] border border-[#d9e0e5] bg-white shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:border-[#1e3a5f] dark:bg-[#111e38] dark:shadow-none";
+const OUTBOUND_PANEL_HEADER =
+  "flex flex-wrap items-center justify-between gap-2 border-b border-[#d9e0e5] bg-[#f7f9fb] px-3 py-1.5 sm:px-3.5 sm:py-2 dark:border-[#1e3a5f] dark:bg-[#0d1b33]";
+const OUTBOUND_KPI_CELL = "flex min-w-0 flex-col justify-center px-3 py-2 sm:px-3.5 sm:py-2.5";
+const OUTBOUND_KPI_LABEL =
+  "truncate text-[11px] font-semibold leading-tight whitespace-nowrap text-[#6a6d70] dark:text-slate-400";
+const OUTBOUND_INPUT =
+  "h-[32px] w-full rounded-[4px] border border-[#b9c9d2] bg-white px-2.5 !text-[12px] font-medium !leading-none text-[#1d2d3e] placeholder:text-slate-400 transition-colors hover:border-[#087eaf] focus:border-[#087eaf] focus:outline-none dark:border-[#1e3a5f] dark:bg-[#0c1930] dark:text-slate-100 dark:placeholder:text-[#6E86A3] dark:hover:border-[#38bdf8] dark:focus:border-[#38bdf8]";
+const OUTBOUND_BTN_BASE =
+  "inline-flex h-[32px] items-center justify-center gap-1.5 rounded-[4px] border px-2.5 !text-[12px] font-semibold !leading-none whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45";
+const OUTBOUND_BTN_PRIMARY = `${OUTBOUND_BTN_BASE} border-[#087eaf] bg-[#087eaf] text-white hover:border-[#075985] hover:bg-[#075985]`;
+const OUTBOUND_BTN_SECONDARY = `${OUTBOUND_BTN_BASE} border-[#b9c9d2] bg-white text-[#075985] hover:border-[#087eaf] hover:bg-[#edf7fb] dark:border-[#1e3a5f] dark:bg-[#0d1b33] dark:text-[#38bdf8] dark:hover:border-[#38bdf8] dark:hover:bg-[#152b4f]`;
+const OUTBOUND_BTN_DANGER = `${OUTBOUND_BTN_BASE} border-[#b91c1c] bg-[#b91c1c] text-white hover:border-[#991b1b] hover:bg-[#991b1b] dark:border-rose-600 dark:bg-rose-600 dark:hover:border-rose-700 dark:hover:bg-rose-700`;
+const OUTBOUND_BTN_HEADER_BASE =
+  "inline-flex h-[28px] items-center justify-center gap-1 rounded-[4px] border px-2.5 !text-[11.5px] font-semibold !leading-none whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45";
+const OUTBOUND_BTN_HEADER_PRIMARY = `${OUTBOUND_BTN_HEADER_BASE} border-[#087eaf] bg-[#087eaf] text-white hover:border-[#075985] hover:bg-[#075985]`;
+const OUTBOUND_BTN_HEADER_SECONDARY = `${OUTBOUND_BTN_HEADER_BASE} border-[#b9c9d2] bg-white text-[#075985] hover:border-[#087eaf] hover:bg-[#edf7fb] dark:border-[#1e3a5f] dark:bg-[#0d1b33] dark:text-[#38bdf8] dark:hover:border-[#38bdf8] dark:hover:bg-[#152b4f]`;
+const OUTBOUND_BTN_HEADER_SUCCESS = `${OUTBOUND_BTN_HEADER_BASE} border-[#107e3e] bg-[#107e3e] text-white hover:border-[#0d6933] hover:bg-[#0d6933] dark:border-emerald-600 dark:bg-emerald-600 dark:hover:border-emerald-700 dark:hover:bg-emerald-700`;
+const OUTBOUND_BTN_HEADER_DANGER = `${OUTBOUND_BTN_HEADER_BASE} border-[#b91c1c] bg-[#b91c1c] text-white hover:border-[#991b1b] hover:bg-[#991b1b] dark:border-rose-600 dark:bg-rose-600 dark:hover:border-rose-700 dark:hover:bg-rose-700`;
+const OUTBOUND_BTN_COMPACT_BASE =
+  "inline-flex h-[26px] items-center justify-center gap-1 rounded-[4px] border px-2 !text-[11px] font-semibold !leading-none whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45";
+const OUTBOUND_BTN_COMPACT_PRIMARY = `${OUTBOUND_BTN_COMPACT_BASE} border-[#087eaf] bg-[#087eaf] text-white hover:border-[#075985] hover:bg-[#075985]`;
+const OUTBOUND_BTN_COMPACT_SECONDARY = `${OUTBOUND_BTN_COMPACT_BASE} border-[#b9c9d2] bg-white text-[#075985] hover:border-[#087eaf] hover:bg-[#edf7fb] dark:border-[#1e3a5f] dark:bg-[#0d1b33] dark:text-[#38bdf8] dark:hover:border-[#38bdf8] dark:hover:bg-[#152b4f]`;
+const OUTBOUND_BTN_ICON_COMPACT_SECONDARY =
+  "inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-[4px] border border-[#b9c9d2] bg-white text-[#075985] hover:border-[#087eaf] hover:bg-[#edf7fb] dark:border-[#1e3a5f] dark:bg-[#0d1b33] dark:text-[#38bdf8] dark:hover:border-[#38bdf8] dark:hover:bg-[#152b4f] transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45";
+const OUTBOUND_BTN_ICON_COMPACT_DANGER =
+  "inline-flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-[4px] border border-[#fca5a5] bg-white text-[#b91c1c] hover:border-[#ef4444] hover:bg-[#fee2e2] dark:border-rose-800/70 dark:bg-[#0d1b33] dark:text-rose-300 dark:hover:border-rose-500 dark:hover:bg-rose-950/40 transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45";
 
 const STORAGE_KEY_INBOUND = "tmt_wms_slit_inbound_records";
 const STORAGE_KEY_OUTBOUND = "tmt_wms_slit_outbound_records";
@@ -926,7 +964,8 @@ function generateRecordFromBatch(
   mode: "inbound" | "outbound",
   batchLocation: string = "-",
   batchMachine: string = "SM01",
-  sapMap?: Map<string, SapMasterItem>
+  sapMap?: Map<string, SapMasterItem>,
+  scannedBy?: string
 ): SlitBarcodeRecord {
   const now = new Date();
   const timestamp = now.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -957,6 +996,7 @@ function generateRecordFromBatch(
       description: matchedSap.description,
       coilNo: matchedSap.coilNo,
       conditionText: matchedSap.conditionText,
+      ...(scannedBy ? { scannedBy } : {}),
     };
   }
 
@@ -970,6 +1010,7 @@ function generateRecordFromBatch(
     location: batchLocation || "-",
     hasSapData: false,
     storageLocation: batchLocation || "-",
+    ...(scannedBy ? { scannedBy } : {}),
   };
 }
 
@@ -1041,6 +1082,9 @@ export function mergeSlitBarcodeRecords(
     targetThickness,
     qualityClass,
     coilNo,
+    ...(incoming.scannedBy || existing.scannedBy
+      ? { scannedBy: incoming.scannedBy || existing.scannedBy }
+      : {}),
   };
 }
 
@@ -1051,8 +1095,13 @@ export function SlitFilmManagement({
   onNavigateToAdminShiftSchedule,
 }: SlitFilmManagementProps) {
   const { language } = useLanguage();
-  const { canAccessSubMenu } = useAuth();
+  const { canAccessSubMenu, currentUser } = useAuth();
   const isThai = language === "th";
+  const currentActorName = currentUser
+    ? `${currentUser.employeeName}${currentUser.employeeId ? ` (${currentUser.employeeId})` : ""}`
+    : isThai
+    ? "ไม่ระบุผู้ใช้"
+    : "Unknown User";
   const canReadSlitPickLists =
     canAccessSubMenu("slit.inbound_outbound") ||
     canAccessSubMenu("slit.daily_report") ||
@@ -2295,6 +2344,47 @@ export function SlitFilmManagement({
   } | null>(null);
   const outboundScannerInputRef = useRef<HTMLInputElement>(null);
 
+  // Auto-Match Outbound Batch Scanner (สแกน Batch จับคู่ใบสั่งเบิกอัตโนมัติ โดยไม่ต้องเลือกใบสั่งก่อน)
+  const [autoMatchBarcodeInput, setAutoMatchBarcodeInput] = useState<string>("");
+  const [isAutoMatchCameraActive, setIsAutoMatchCameraActive] = useState<boolean>(false);
+  const [autoMatchScanStatus, setAutoMatchScanStatus] = useState<{
+    type: "success" | "error" | "info";
+    message: string;
+    batch?: string;
+    orderNo?: string;
+    machineId?: string;
+    verifiedCount?: number;
+    totalCount?: number;
+    isCompleted?: boolean;
+    isConfirmed?: boolean;
+    weightKg?: number;
+  } | null>(null);
+  const [lastAutoMatchedOrderNo, setLastAutoMatchedOrderNo] = useState<string | null>(null);
+  const [autoMatchHistory, setAutoMatchHistory] = useState<
+    Array<{
+      id: string;
+      batch: string;
+      orderNo: string;
+      machineId: string;
+      scannedAt: string;
+      verifiedCount: number;
+      totalCount: number;
+      isCompleted: boolean;
+      weightKg: number;
+      scannedBy?: string;
+    }>
+  >([]);
+  const autoMatchInputRef = useRef<HTMLInputElement>(null);
+  const isAutoMatchAlertOpenRef = useRef<boolean>(false);
+  const lastAutoMatchCameraRef = useRef<{ code: string; time: number }>({ code: "", time: 0 });
+
+  // Automatically turn off inline auto-match camera when leaving the Outbound tab
+  useEffect(() => {
+    if (activeMode !== "outbound") {
+      setIsAutoMatchCameraActive(false);
+    }
+  }, [activeMode]);
+
   // Auto-focus barcode input when Emergency Pre-Staging Modal opens or camera closes
   useEffect(() => {
     if (isEmergencyModalOpen && !isEmergencyCameraActive) {
@@ -2399,6 +2489,43 @@ export function SlitFilmManagement({
   const outboundPickLists = useMemo(() => {
     return pickLists.filter((o) => !isOrderIssuedAtMachine(o));
   }, [pickLists, isOrderIssuedAtMachine]);
+
+  // Summary counters across all active Pick List Orders for the Auto-Match Scanner header
+  const outboundAutoMatchSummary = useMemo(() => {
+    let pendingOrders = 0;
+    let pendingBatches = 0;
+    let verifiedBatches = 0;
+    outboundPickLists.forEach((order) => {
+      const validItems = (order.items || []).filter((i) =>
+        Boolean(i.batch && /^[A-Za-z0-9]{10}$/.test(i.batch.trim()))
+      );
+      const pool = validItems.length > 0 ? validItems : order.items || [];
+      let orderPending = 0;
+      pool.forEach((item) => {
+        const bKey = (item.batch || "").trim().toUpperCase();
+        const issued =
+          Boolean(item.machineIssued) ||
+          (Boolean(bKey) &&
+            (outboundIssuedBatchSet.has(bKey) ||
+              outboundIssuedBatchSet.has(`${bKey}::${order.orderNo}`)));
+        if (item.status === "verified" || item.status === "scanned" || issued) {
+          verifiedBatches += 1;
+        } else {
+          orderPending += 1;
+          pendingBatches += 1;
+        }
+      });
+      if (orderPending > 0) {
+        pendingOrders += 1;
+      }
+    });
+    return {
+      totalActiveOrders: outboundPickLists.length,
+      pendingOrders,
+      pendingBatches,
+      verifiedBatches,
+    };
+  }, [outboundPickLists, outboundIssuedBatchSet]);
 
   // Active Pick List Order derived
   const activePickListOrder = useMemo(() => {
@@ -2591,7 +2718,7 @@ export function SlitFilmManagement({
         thicknessMm: thkMm,
         weightKg: b.weightKg,
         grade: b.grade,
-        operator: `Operator ${emergencyMachineId}`,
+        operator: currentActorName,
         notes: `เบิกฉุกเฉิน #${tempOrderNo}`
       });
     });
@@ -2618,6 +2745,7 @@ export function SlitFilmManagement({
       conditionText: `ย้ายรอหน้าเครื่องฉุกเฉิน (รอใบสั่งเบิกจริง: #${tempOrderNo})`,
       hasSapData: true,
       isMachineIssued: false,
+      scannedBy: currentActorName,
     }));
 
     setOutboundList((prev) => [...newOutboundRecords, ...prev]);
@@ -2634,6 +2762,8 @@ export function SlitFilmManagement({
       createdDate: formatLocalYMD(),
       status: "in_progress",
       isTemporary: true,
+      confirmedBy: currentActorName,
+      confirmedAt: nowStr,
       items: emergencyScannedBatches.map((b, idx) => ({
         id: `PLI-TEMP-${Date.now()}-${idx}`,
         bomItem: String(idx + 1).padStart(4, "0"),
@@ -2644,6 +2774,9 @@ export function SlitFilmManagement({
         batch: b.batch,
         status: "verified",
         scannedAt: nowStr,
+        scannedBy: currentActorName,
+        confirmedBy: currentActorName,
+        confirmedAt: nowStr,
         machineIssued: false,
         isTemporary: true,
         tempOrderRef: tempOrderNo,
@@ -3156,10 +3289,13 @@ export function SlitFilmManagement({
     );
     const checkPool = validNextItems.length > 0 ? validNextItems : latestOrder.items || [];
     const verifiedCountNow = checkPool.filter((i) => i.status === "verified").length;
+    const scannedOrVerifiedCount = checkPool.filter(
+      (i) => i.status === "verified" || i.status === "scanned"
+    ).length;
     const isAllVerified = checkPool.length > 0 && verifiedCountNow === checkPool.length;
     const resolvedStatus: PickListOrder["status"] = isAllVerified
       ? "completed"
-      : verifiedCountNow > 0
+      : scannedOrVerifiedCount > 0
       ? "in_progress"
       : "pending";
     const resolvedOrderDocId =
@@ -3170,7 +3306,7 @@ export function SlitFilmManagement({
       id: resolvedOrderDocId,
       status: resolvedStatus,
       items: (latestOrder.items || []).map((itm) => {
-        if (itm.status !== "verified") return itm;
+        if (itm.status !== "verified" && itm.status !== "scanned") return itm;
         return { ...itm, machineIssued: Boolean(itm.machineIssued) };
       }),
     };
@@ -3189,19 +3325,19 @@ export function SlitFilmManagement({
 
     try {
       await savePickListToCloud(syncedOrder);
-      if (sendDirectToMachine && verifiedCountNow > 0) {
+      if (sendDirectToMachine && verifiedCountNow > 0 && isAllVerified) {
         setNotificationToast({
           type: "success",
           message: isThai
             ? `ส่งข้อมูลเตรียมเบิกใบสั่ง [${syncedOrder.orderNo}] (${verifiedCountNow}/${checkPool.length} รายการ) ไปหน้า "จ่ายหน้าเครื่อง" เรียบร้อยแล้ว`
             : `Sent Pick List [${syncedOrder.orderNo}] (${verifiedCountNow}/${checkPool.length} prepared) directly to Machine Issue.`,
         });
-      } else if (verifiedCountNow > 0) {
+      } else if (scannedOrVerifiedCount > 0) {
         setNotificationToast({
           type: "success",
           message: isThai
-            ? `บันทึกสถานะเตรียมเบิกใบสั่ง [${syncedOrder.orderNo}] (${verifiedCountNow}/${checkPool.length} รายการ) เรียบร้อยแล้ว`
-            : `Synced Pick List [${syncedOrder.orderNo}] (${verifiedCountNow}/${checkPool.length} prepared).`,
+            ? `บันทึกการสแกนใบสั่ง [${syncedOrder.orderNo}] (${scannedOrVerifiedCount}/${checkPool.length} รายการ) แล้ว — กรุณากดปุ่ม "ครบตามจำนวน/ยืนยัน" เพื่อยืนยันสถานะเตรียมแล้ว`
+            : `Saved scanned items for Order [${syncedOrder.orderNo}] (${scannedOrVerifiedCount}/${checkPool.length}) — click "Completed / Confirm" to finalize.`,
         });
       }
     } catch (error) {
@@ -3244,28 +3380,29 @@ export function SlitFilmManagement({
 
     const matchedItem = latestTargetOrder.items[matchingItemIndex];
 
-    if (matchedItem.status === "verified") {
+    if (matchedItem.status === "verified" || matchedItem.status === "scanned") {
       if (soundEnabled) playScanSound(false);
       setOutboundScanStatus({
         type: "info",
         message: isThai
-          ? `แจ้งเตือน: Batch [${trimmed}] สแกนสำเร็จไปแล้วก่อนหน้านี้`
-          : `Notice: Batch [${trimmed}] has already been verified in this order.`,
+          ? `แจ้งเตือน: Batch [${trimmed}] สแกนไว้แล้วก่อนหน้านี้`
+          : `Notice: Batch [${trimmed}] has already been scanned in this order.`,
       });
       setOutboundBarcodeInput("");
       outboundScannerInputRef.current?.focus();
       return;
     }
 
-    // Mark item as verified safely across all items in the latest order snapshot (sent directly to จ่ายหน้าเครื่อง on "เสร็จสิ้นการสแกน")
+    // Mark item as "scanned" (awaiting explicit "ครบตามจำนวน/ยืนยัน" click before showing "เตรียมแล้ว")
     const nowTime = new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
     const nextItems = latestTargetOrder.items.map((itm) => {
       if (itm.batch && itm.batch.trim().toUpperCase() === trimmed) {
         const { machineIssuedAt: _unusedMachineIssuedAt, ...restItm } = itm;
         return {
           ...restItm,
-          status: "verified" as const,
+          status: "scanned" as const,
           scannedAt: nowTime,
+          scannedBy: currentActorName,
           machineIssued: false,
         };
       }
@@ -3275,14 +3412,15 @@ export function SlitFilmManagement({
       Boolean(itm.batch && /^[A-Za-z0-9]{10}$/.test(itm.batch.trim()))
     );
     const checkPool = validNextItems.length > 0 ? validNextItems : nextItems;
-    const isAllVerified = checkPool.length > 0 && checkPool.every((itm) => itm.status === "verified");
+    const scannedCountNow = checkPool.filter(
+      (i) => i.status === "scanned" || i.status === "verified"
+    ).length;
     const updatedActiveOrder: PickListOrder = {
       ...latestTargetOrder,
       id: latestTargetOrder.id || `ORD-${latestTargetOrder.orderNo.trim().replace(/[^a-zA-Z0-9_\-]/g, "_")}`,
-      status: isAllVerified ? ("completed" as const) : ("in_progress" as const),
+      status: "in_progress" as const,
       items: nextItems,
     };
-    const verifiedCountNow = checkPool.filter((i) => i.status === "verified").length;
 
     // Update ref synchronously so consecutive scans never overwrite each other
     const nextPickLists = pickListsRef.current.map((o) =>
@@ -3293,32 +3431,334 @@ export function SlitFilmManagement({
     pickListsRef.current = nextPickLists;
     setPickLists(nextPickLists);
 
-    // Immediately persist updated PickListOrder to Firestore & central state
+    // Immediately persist scanned progress to cloud (still awaiting "ครบตามจำนวน/ยืนยัน")
     void savePickListToCloud(updatedActiveOrder).catch(console.error);
-
-    if (isAllVerified) {
-      syncVerifiedOrderInboundRefs(updatedActiveOrder);
-    }
 
     if (soundEnabled) playScanSound(true);
 
     setOutboundScanStatus({
       type: "success",
       message: isThai
-        ? `สแกนสำเร็จ: Batch [${trimmed}] สถานะ "เตรียมแล้ว (รอรับเข้า)" (${verifiedCountNow}/${checkPool.length})`
-        : `Scan Success: Batch [${trimmed}] prepared (${verifiedCountNow}/${checkPool.length})`,
+        ? `สแกนจับคู่สำเร็จ: Batch [${trimmed}] (${scannedCountNow}/${checkPool.length} รายการ) — กดปุ่ม "ครบตามจำนวน/ยืนยัน" เพื่อยืนยันสถานะเตรียมแล้ว`
+        : `Scanned: Batch [${trimmed}] (${scannedCountNow}/${checkPool.length}) — click "Completed / Confirm" to finalize`,
     });
 
     onLogTransaction?.(
-      `Outbound Scan Verified: Batch ${trimmed} for Pick List ${updatedActiveOrder.orderNo} (Machine: ${updatedActiveOrder.machineId})`,
+      `Outbound Scan Matched (Pending Confirm): Batch ${trimmed} for Pick List ${updatedActiveOrder.orderNo} (Machine: ${updatedActiveOrder.machineId})`,
       trimmed,
-      isAllVerified ? "Completed" : "In-Progress"
+      "In-Progress"
     );
 
     setOutboundBarcodeInput("");
     if (!isOutboundCameraActive) {
       outboundScannerInputRef.current?.focus();
     }
+  };
+
+  // Handler: Auto-Match Outbound Batch Scan across ALL active Pick List Orders (no pre-selection required)
+  const processAutoMatchOutboundScan = (rawCode: string, fromCamera = false) => {
+    const trimmed = cleanBarcode(rawCode);
+    if (!trimmed) return;
+
+    // Prevent duplicate scans while a blocking warning modal is visible
+    if (isAutoMatchAlertOpenRef.current) return;
+
+    // Short cooldown for identical camera frames to avoid immediate duplicate-scan alerts
+    if (fromCamera) {
+      const nowMs = Date.now();
+      if (
+        lastAutoMatchCameraRef.current.code === trimmed &&
+        nowMs - lastAutoMatchCameraRef.current.time < 2500
+      ) {
+        return;
+      }
+      lastAutoMatchCameraRef.current = { code: trimmed, time: nowMs };
+    }
+
+    const isItemAlreadyIssued = (item: PickListItem, orderNo: string): boolean => {
+      if (Boolean(item.machineIssued)) return true;
+      if (!item.batch) return false;
+      const bKey = item.batch.trim().toUpperCase();
+      return (
+        outboundIssuedBatchSet.has(bKey) ||
+        outboundIssuedBatchSet.has(`${bKey}::${orderNo}`)
+      );
+    };
+
+    // Active Pick List Orders waiting in "- เตรียมเบิก" (prioritize currently selected machine first, then all others)
+    const activeOrders = pickListsRef.current.filter((o) => !isOrderIssuedAtMachine(o));
+    const prioritizedOrders = [
+      ...activeOrders.filter((o) => o.machineId === selectedOutboundMachine),
+      ...activeOrders.filter((o) => o.machineId !== selectedOutboundMachine),
+    ];
+
+    // Pass 1: Search for an unscanned, unverified, not-yet-issued matching Batch in any active Pick List Order
+    let matchedOrder: PickListOrder | null = null;
+    let matchedItem: PickListItem | null = null;
+    for (const order of prioritizedOrders) {
+      const foundItem = (order.items || []).find(
+        (item) =>
+          item.batch &&
+          item.batch.trim().toUpperCase() === trimmed &&
+          item.status !== "verified" &&
+          item.status !== "scanned" &&
+          !isItemAlreadyIssued(item, order.orderNo)
+      );
+      if (foundItem) {
+        matchedOrder = order;
+        matchedItem = foundItem;
+        break;
+      }
+    }
+
+    if (matchedOrder && matchedItem) {
+      const nowTime = new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+      // Mark item as "scanned" (NOT "verified" yet — Status will NOT show "เตรียมแล้ว" until user clicks "ครบตามจำนวน/ยืนยัน")
+      const nextItems = matchedOrder.items.map((itm) => {
+        if (itm.batch && itm.batch.trim().toUpperCase() === trimmed) {
+          const { machineIssuedAt: _unusedMachineIssuedAt, ...restItm } = itm;
+          return {
+            ...restItm,
+            status: "scanned" as const,
+            scannedAt: nowTime,
+            scannedBy: currentActorName,
+            machineIssued: false,
+          };
+        }
+        return itm;
+      });
+
+      const validNextItems = nextItems.filter((itm) =>
+        Boolean(itm.batch && /^[A-Za-z0-9]{10}$/.test(itm.batch.trim()))
+      );
+      const checkPool = validNextItems.length > 0 ? validNextItems : nextItems;
+      const scannedCountNow = checkPool.filter(
+        (itm) =>
+          itm.status === "scanned" ||
+          itm.status === "verified" ||
+          isItemAlreadyIssued(itm, matchedOrder!.orderNo)
+      ).length;
+      const isAllScanned = checkPool.length > 0 && scannedCountNow === checkPool.length;
+
+      const updatedOrder: PickListOrder = {
+        ...matchedOrder,
+        id:
+          matchedOrder.id ||
+          `ORD-${matchedOrder.orderNo.trim().replace(/[^a-zA-Z0-9_\-]/g, "_")}`,
+        status: "in_progress" as const,
+        items: nextItems,
+      };
+
+      // Update ref synchronously so rapid consecutive scans never overwrite each other
+      const nextPickLists = pickListsRef.current.map((o) =>
+        o.orderNo.trim().toUpperCase() === updatedOrder.orderNo.trim().toUpperCase()
+          ? updatedOrder
+          : o
+      );
+      pickListsRef.current = nextPickLists;
+      setPickLists(nextPickLists);
+
+      // Persist scanned progress to cloud (do NOT mark verified / sync to จ่ายหน้าเครื่อง until "ครบตามจำนวน/ยืนยัน")
+      void savePickListToCloud(updatedOrder).catch(console.error);
+
+      // Auto-select the matched machine & order and expand its card for immediate visual verification
+      const matchedMachineDef = outboundMachines.find((m) => m.id === updatedOrder.machineId);
+      if (matchedMachineDef) {
+        setActiveCategory(matchedMachineDef.type);
+      }
+      setSelectedOutboundMachine(updatedOrder.machineId);
+      setSelectedOrderNo(updatedOrder.orderNo);
+      setLastAutoMatchedOrderNo(updatedOrder.orderNo);
+      setExpandedOrderNos((prev) =>
+        prev.includes(updatedOrder.orderNo) ? prev : [...prev, updatedOrder.orderNo]
+      );
+
+      if (soundEnabled) playScanSound(true);
+
+      const resolvedWeight =
+        Number(matchedItem.reqQty) ||
+        Number(sapMasterMap.get(trimmed)?.weightKg) ||
+        Number(inboundByBatchMap.get(trimmed)?.weightKg) ||
+        0;
+
+      setAutoMatchScanStatus({
+        type: "success",
+        batch: trimmed,
+        orderNo: updatedOrder.orderNo,
+        machineId: updatedOrder.machineId,
+        verifiedCount: scannedCountNow,
+        totalCount: checkPool.length,
+        isCompleted: isAllScanned,
+        isConfirmed: false,
+        weightKg: resolvedWeight,
+        message: isAllScanned
+          ? isThai
+            ? `ครบจำนวนแล้ว (${scannedCountNow}/${checkPool.length} ม้วน • รอยืนยัน)`
+            : `All Matched (${scannedCountNow}/${checkPool.length} • Pending Confirm)`
+          : isThai
+          ? `จับคู่สำเร็จ (${scannedCountNow}/${checkPool.length} ม้วน • รอยืนยัน)`
+          : `Auto-Matched (${scannedCountNow}/${checkPool.length} • Pending Confirm)`,
+      });
+
+      setAutoMatchHistory((prev) => [
+        {
+          id: `${trimmed}-${Date.now()}`,
+          batch: trimmed,
+          orderNo: updatedOrder.orderNo,
+          machineId: updatedOrder.machineId,
+          scannedAt: nowTime,
+          verifiedCount: scannedCountNow,
+          totalCount: checkPool.length,
+          isCompleted: isAllScanned,
+          weightKg: resolvedWeight,
+          scannedBy: currentActorName,
+        },
+        ...prev.filter(
+          (entry) => !(entry.batch === trimmed && entry.orderNo === updatedOrder.orderNo)
+        ),
+      ].slice(0, 15));
+
+      onLogTransaction?.(
+        `Outbound Auto-Match Scanned (Pending Confirm): Batch ${trimmed} → Pick List ${updatedOrder.orderNo} (Machine: ${updatedOrder.machineId})`,
+        trimmed,
+        "In-Progress"
+      );
+
+      setAutoMatchBarcodeInput("");
+      if (!isAutoMatchCameraActive) {
+        autoMatchInputRef.current?.focus();
+      }
+      return;
+    }
+
+    // Pass 2: Check if this Batch was already scanned, confirmed prepared (verified), or issued at machine in any Pick List Order
+    let existingOrder: PickListOrder | null = null;
+    let existingItem: PickListItem | null = null;
+    for (const order of [...prioritizedOrders, ...pickListsRef.current.filter((o) => isOrderIssuedAtMachine(o))]) {
+      const foundItem = (order.items || []).find(
+        (item) => item.batch && item.batch.trim().toUpperCase() === trimmed
+      );
+      if (foundItem) {
+        existingOrder = order;
+        existingItem = foundItem;
+        break;
+      }
+    }
+
+    if (existingOrder && existingItem) {
+      const alreadyIssued = isItemAlreadyIssued(existingItem, existingOrder.orderNo);
+      if (soundEnabled) playScanSound(false);
+
+      if (!alreadyIssued) {
+        const matchedMachineDef = outboundMachines.find((m) => m.id === existingOrder!.machineId);
+        if (matchedMachineDef) setActiveCategory(matchedMachineDef.type);
+        setSelectedOutboundMachine(existingOrder.machineId);
+        setSelectedOrderNo(existingOrder.orderNo);
+        setLastAutoMatchedOrderNo(existingOrder.orderNo);
+        setExpandedOrderNos((prev) =>
+          prev.includes(existingOrder!.orderNo) ? prev : [...prev, existingOrder!.orderNo]
+        );
+      }
+
+      const duplicateMsg = alreadyIssued
+        ? isThai
+          ? `ห้ามทำรายการซ้ำ! Batch [${trimmed}] ถูกจ่ายหน้าเครื่องไปแล้วในใบสั่ง #${existingOrder.orderNo} (เครื่อง ${existingOrder.machineId})`
+          : `Blocked! Batch [${trimmed}] was already issued at machine for Order #${existingOrder.orderNo} (${existingOrder.machineId}).`
+        : existingItem.status === "scanned"
+        ? isThai
+          ? `Batch [${trimmed}] สแกนจับคู่ไว้แล้วในใบสั่ง #${existingOrder.orderNo} (เครื่อง ${existingOrder.machineId}) — รอกดปุ่ม "ครบตามจำนวน/ยืนยัน"`
+          : `Notice: Batch [${trimmed}] is already scanned in Order #${existingOrder.orderNo} (${existingOrder.machineId}) — awaiting confirmation.`
+        : isThai
+        ? `Batch [${trimmed}] ยืนยันเตรียมเบิกไปแล้วในใบสั่ง #${existingOrder.orderNo} (เครื่อง ${existingOrder.machineId}) — ไม่ต้องสแกนซ้ำ`
+        : `Notice: Batch [${trimmed}] is already confirmed prepared in Order #${existingOrder.orderNo} (${existingOrder.machineId}).`;
+
+      setAutoMatchScanStatus({
+        type: alreadyIssued ? "error" : "info",
+        batch: trimmed,
+        orderNo: existingOrder.orderNo,
+        machineId: existingOrder.machineId,
+        message: duplicateMsg,
+      });
+
+      setAutoMatchBarcodeInput("");
+
+      if (alreadyIssued) {
+        const safeBatch = trimmed.replace(/[<>&"']/g, "");
+        const safeOrder = existingOrder.orderNo.replace(/[<>&"']/g, "");
+        const safeMachine = existingOrder.machineId.replace(/[<>&"']/g, "");
+        isAutoMatchAlertOpenRef.current = true;
+        Swal.fire({
+          icon: "warning",
+          title: isThai ? "ห้ามทำรายการซ้ำ!" : "Duplicate Action Blocked!",
+          html: isThai
+            ? `<div class="space-y-2 text-sm">
+                <div class="inline-block px-3 py-1 rounded bg-rose-100 text-rose-800 font-mono font-black text-base tracking-wider">${safeBatch}</div>
+                <p class="text-slate-700 font-semibold">Batch นี้ถูกจ่ายเข้าเครื่อง <strong>${safeMachine}</strong> (ใบสั่ง <strong>#${safeOrder}</strong>) ไปแล้ว</p>
+                <p class="text-rose-600 font-bold">กรุณาตรวจสอบสินค้าและห้ามทำรายการต่อ</p>
+              </div>`
+            : `Batch <strong>${safeBatch}</strong> was already issued for Order #${safeOrder} (${safeMachine}). Action blocked.`,
+          confirmButtonColor: "#dc2626",
+          confirmButtonText: isThai ? "รับทราบ" : "OK",
+          allowOutsideClick: false,
+        }).finally(() => {
+          isAutoMatchAlertOpenRef.current = false;
+          if (!isAutoMatchCameraActive) {
+            autoMatchInputRef.current?.focus();
+          }
+        });
+      } else if (!isAutoMatchCameraActive) {
+        autoMatchInputRef.current?.focus();
+      }
+      return;
+    }
+
+    // Pass 3: Strictly REJECT & BLOCK — Batch does not exist in ANY Pick List Order
+    if (soundEnabled) playScanSound(false);
+
+    const rejectMessage =
+      activeOrders.length === 0
+        ? isThai
+          ? `ห้ามทำรายการต่อ! ยังไม่มีใบสั่งเบิกวัตถุดิบที่รอเตรียมในระบบ — ไม่สามารถจับคู่ Batch [${trimmed}] ได้`
+          : `Action Blocked! No pending Pick List Orders in system — cannot match Batch [${trimmed}].`
+        : isThai
+        ? `ห้ามทำรายการต่อ! ไม่พบ Batch [${trimmed}] ในใบสั่งเบิกวัตถุดิบใดๆ กรุณาตรวจสอบสินค้าก่อนยกขึ้นรถ`
+        : `Action Blocked! Batch [${trimmed}] not found in any Pick List Order. Please verify the coil before loading.`;
+
+    setAutoMatchScanStatus({
+      type: "error",
+      batch: trimmed,
+      message: rejectMessage,
+    });
+    setAutoMatchBarcodeInput("");
+
+    const safeBatch = trimmed.replace(/[<>&"']/g, "");
+    isAutoMatchAlertOpenRef.current = true;
+    Swal.fire({
+      icon: "error",
+      title: isThai ? "ไม่พบ Batch ในใบสั่งเบิก — ห้ามทำรายการต่อ!" : "Batch Not Found — Action Blocked!",
+      html: isThai
+        ? `<div class="space-y-2 text-sm">
+            <div class="inline-block px-3 py-1 rounded bg-rose-100 text-rose-800 font-mono font-black text-base tracking-wider border border-rose-300">${safeBatch}</div>
+            <p class="text-slate-700 font-semibold">${
+              activeOrders.length === 0
+                ? "ยังไม่มีใบสั่งเบิกวัตถุดิบที่นำเข้ามารอเตรียมเบิกในระบบ"
+                : "ไม่พบรหัส Batch นี้ในรายการใบสั่งเบิกวัตถุดิบใดๆ ที่รอเตรียมเบิก"
+            }</p>
+            <p class="text-rose-600 font-bold">กรุณาตรวจสอบป้ายสินค้าและห้ามยกสินค้านี้ขึ้นรถ</p>
+          </div>`
+        : `<div class="space-y-2 text-sm">
+            <div class="inline-block px-3 py-1 rounded bg-rose-100 text-rose-800 font-mono font-black text-base">${safeBatch}</div>
+            <p>This Batch does not match any active Pick List Order. Do NOT proceed.</p>
+          </div>`,
+      confirmButtonColor: "#dc2626",
+      confirmButtonText: isThai ? "รับทราบ (ห้ามทำรายการต่อ)" : "Acknowledge (Blocked)",
+      allowOutsideClick: false,
+    }).finally(() => {
+      isAutoMatchAlertOpenRef.current = false;
+      if (!isAutoMatchCameraActive) {
+        autoMatchInputRef.current?.focus();
+      }
+    });
   };
 
   // Handler: Save Draft & In-Progress (Inspector saves incomplete scan state)
@@ -3338,30 +3778,36 @@ export function SlitFilmManagement({
     savePickListToCloud(updatedOrder).catch(console.error);
 
     const validItems = targetOrder.items.filter((i) => Boolean(i.batch && i.batch.trim().length > 0));
-    const verifiedCount = validItems.filter((i) => i.status === "verified").length;
+    const scannedCount = validItems.filter(
+      (i) => i.status === "verified" || i.status === "scanned"
+    ).length;
 
     setNotificationToast({
       type: "success",
       message: isThai
-        ? `บันทึกไว้ก่อน: ใบสั่ง [${targetOrder.orderNo}] สถานะ "กำลังเตรียม" (เตรียมแล้ว ${verifiedCount}/${validItems.length} รายการ)`
-        : `Saved Draft: Order [${targetOrder.orderNo}] status "In-Progress" (${verifiedCount}/${validItems.length} verified)`,
+        ? `บันทึกไว้ก่อน: ใบสั่ง [${targetOrder.orderNo}] สถานะ "กำลังเตรียม" (สแกนแล้ว ${scannedCount}/${validItems.length} รายการ)`
+        : `Saved Draft: Order [${targetOrder.orderNo}] status "In-Progress" (${scannedCount}/${validItems.length} scanned)`,
     });
 
     onLogTransaction?.(
-      `Outbound Draft Saved: Pick List ${targetOrder.orderNo} (Machine: ${targetOrder.machineId}, ${verifiedCount}/${validItems.length} verified)`,
+      `Outbound Draft Saved: Pick List ${targetOrder.orderNo} (Machine: ${targetOrder.machineId}, ${scannedCount}/${validItems.length} scanned)`,
       targetOrder.orderNo,
       "In-Progress"
     );
   };
 
-  // Handler: Final Confirm Outbound
+  // Handler: Final Confirm Outbound ("ครบตามจำนวน/ยืนยัน")
   const handleConfirmOutboundFinal = async (targetOrderNo?: string) => {
     const oNo = targetOrderNo || selectedOrderNo;
-    const targetOrder = pickLists.find((o) => o.orderNo === oNo);
+    const targetOrder =
+      pickListsRef.current.find((o) => o.orderNo === oNo) ||
+      pickLists.find((o) => o.orderNo === oNo);
     if (!targetOrder) return;
 
     const validItems = targetOrder.items.filter((i) => Boolean(i.batch && i.batch.trim().length > 0));
-    const verifiedItems = validItems.filter((i) => i.status === "verified");
+    const verifiedItems = validItems.filter(
+      (i) => i.status === "scanned" || i.status === "verified"
+    );
 
     if (verifiedItems.length === 0) {
       if (soundEnabled) playScanSound(false);
@@ -3468,10 +3914,26 @@ export function SlitFilmManagement({
 
     const latestTargetOrder =
       pickListsRef.current.find((o) => o.orderNo === targetOrder.orderNo) || targetOrder;
+    const confirmedItemsList = (latestTargetOrder.items || []).map((itm) => {
+      if (itm.status === "scanned" || itm.status === "verified") {
+        return {
+          ...itm,
+          status: "verified" as const,
+          scannedBy: itm.scannedBy || currentActorName,
+          confirmedBy: currentActorName,
+          confirmedAt: nowStr,
+          machineIssued: Boolean(itm.machineIssued),
+        };
+      }
+      return itm;
+    });
     const updatedOrder: PickListOrder = {
       ...latestTargetOrder,
       id: latestTargetOrder.id || `ORD-${latestTargetOrder.orderNo.trim().replace(/[^a-zA-Z0-9_\-]/g, "_")}`,
       status: "completed",
+      confirmedBy: currentActorName,
+      confirmedAt: nowStr,
+      items: confirmedItemsList,
     };
     const nextPickLists = pickListsRef.current.map((o) =>
       o.orderNo === updatedOrder.orderNo ? updatedOrder : o
@@ -3479,6 +3941,20 @@ export function SlitFilmManagement({
     pickListsRef.current = nextPickLists;
     setPickLists(nextPickLists);
     await savePickListToCloud(updatedOrder);
+
+    // Update Auto-Match status banner if it was displaying this order awaiting confirmation
+    setAutoMatchScanStatus((prev) =>
+      prev && prev.orderNo === updatedOrder.orderNo
+        ? {
+            ...prev,
+            isCompleted: false,
+            isConfirmed: true,
+            message: isThai
+              ? `ยืนยันเตรียมเบิกแล้ว • ใบสั่ง #${updatedOrder.orderNo} (${updatedOrder.machineId})`
+              : `Confirmed Prepared • Order #${updatedOrder.orderNo} (${updatedOrder.machineId})`,
+          }
+        : prev
+    );
 
     setNotificationToast({
       type: "success",
@@ -4903,12 +5379,13 @@ export function SlitFilmManagement({
                 location: destLayout,
                 storageLocation: destLayout,
                 scanTimestamp: timestamp,
+                scannedBy: currentActorName,
                 conditionText: `ย้าย Layout จาก ${relocItem.sourceLayout} ➔ ${destLayout}`,
               };
               updated[existsIdx] = updatedRecord;
               relocatedRecordsForCloud.push(updatedRecord);
             } else {
-              const record = generateRecordFromBatch(relocItem.batch, "inbound", destLayout);
+              const record = generateRecordFromBatch(relocItem.batch, "inbound", destLayout, "SM01", sapMasterMap, currentActorName);
               record.previousLocation = sourceLoc;
               record.conditionText = `ย้าย Layout จาก ${relocItem.sourceLayout} ➔ ${destLayout}`;
               updated.unshift(record);
@@ -5426,6 +5903,7 @@ export function SlitFilmManagement({
           manufacturer: matchedSap?.manufacturer || "-",
           description: item.description || matchedSap?.description || "",
           conditionText: `คืนคลังจาก ${item.machineCode || item.machineId}${item.rackNameTh && item.rackNameTh !== "-" ? ` (${item.rackNameTh})` : ""}`,
+          scannedBy: currentActorName,
         };
       });
 
@@ -5458,7 +5936,7 @@ export function SlitFilmManagement({
             ...ord,
             items: ord.items.map((i) => {
               if (returnedBatchesSet.has(i.batch?.trim().toUpperCase())) {
-                const { machineIssuedAt, scannedAt, ...restItem } = i;
+                const { machineIssuedAt, machineIssuedBy, scannedAt, scannedBy, confirmedBy, confirmedAt, ...restItem } = i;
                 return {
                   ...restItem,
                   status: "pending" as const,
@@ -5878,6 +6356,7 @@ export function SlitFilmManagement({
       description: matchedSap?.description || "รับเข้าภายนอก",
       coilNo: matchedSap?.coilNo || "",
       conditionText: matchedSap?.conditionText || "รับเข้าภายนอก (ซื้อจากลูกค้า/Supplier)",
+      scannedBy: currentActorName,
     };
 
     // Save/merge into inboundList
@@ -6129,7 +6608,14 @@ export function SlitFilmManagement({
       const nowTime = new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
       const checkOrderItems = foundOrder.items.map((itm) =>
         itm.id === foundItem!.id || itm.batch.trim().toUpperCase() === trimmed
-          ? { ...itm, status: "verified" as const, machineIssued: true, machineIssuedAt: nowTime, scannedAt: nowTime }
+          ? {
+              ...itm,
+              status: "verified" as const,
+              machineIssued: true,
+              machineIssuedAt: nowTime,
+              machineIssuedBy: currentActorName,
+              scannedAt: itm.scannedAt || nowTime,
+            }
           : itm
       );
       const validOrderItems = checkOrderItems.filter((i) =>
@@ -6150,7 +6636,8 @@ export function SlitFilmManagement({
                   status: "verified" as const,
                   machineIssued: true,
                   machineIssuedAt: nowTime,
-                  scannedAt: nowTime,
+                  machineIssuedBy: currentActorName,
+                  scannedAt: itm.scannedAt || nowTime,
                 };
               }
               return itm;
@@ -6206,6 +6693,7 @@ export function SlitFilmManagement({
           description: matchedSap?.description || foundItem?.description || "",
           conditionText: `รับงานหน้าเครื่อง ${targetMachine} เรียบร้อยแล้ว`,
           hasSapData: Boolean(matchedSap),
+          scannedBy: currentActorName,
         };
         if (existsIdx !== -1) {
           const updated = [...prev];
@@ -6238,7 +6726,7 @@ export function SlitFilmManagement({
         weightKg: totalKg,
         grade,
         spec,
-        operator: `Operator ${targetMachine}`,
+        operator: currentActorName,
         notes: `รับจากใบสั่ง #${foundOrder.orderNo}`
       });
 
@@ -6329,7 +6817,8 @@ export function SlitFilmManagement({
       (activeMode === "inbound" ? "inbound" : "outbound") as "inbound" | "outbound",
       "PENDING",
       activeMachineId,
-      sapMasterMap
+      sapMasterMap,
+      currentActorName
     );
 
     // STRICT VALIDATION (Inbound Mode): Cumulative width must not exceed 2.00 meters (2,000 mm)
@@ -6716,6 +7205,7 @@ export function SlitFilmManagement({
           location: finalLocation,
           storageLocation: finalLocation,
           machine: item.machine || finalizedMachine,
+          scannedBy: item.scannedBy || currentActorName,
           ...(cleanTransferDocNo ? { transferDocNo: cleanTransferDocNo } : {}),
           status: "Inbound Completed",
         };
@@ -6726,6 +7216,7 @@ export function SlitFilmManagement({
         location: finalLocation,
         storageLocation: finalLocation,
         machine: item.machine || finalizedMachine,
+        scannedBy: item.scannedBy || currentActorName,
         ...(cleanTransferDocNo ? { transferDocNo: cleanTransferDocNo } : {}),
         status: "Inbound Completed",
       };
@@ -7994,36 +8485,571 @@ export function SlitFilmManagement({
         </section>
       )}
 
-      {/* 2. Outbound Workflow: Officer Import & Inspector Machine & Order Selection (SAP Fiori) */}
+      {/* 2. Outbound Workflow: Direct Auto-Match Scanner + Officer Import & Inspector Machine View (SAP Fiori) */}
       {activeMode === "outbound" && (
-        <section className="space-y-2.5">
-          {/* Machine Category Tabs (4 Groups) */}
-          <div className="p-2.5 sm:p-3 rounded-[4px] border bg-white dark:bg-[#111e38] border-[#b9c9d2] dark:border-[#1e3a5f] shadow-xs space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-[#1e3a5f]/60 pb-2">
-              <span className="text-[13px] font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                <Factory size={15} className="text-[#b45309] dark:text-amber-400" />
-                <span>
-                  {isThai
-                    ? `เลือกกลุ่มประเภทเครื่องจักร (${outboundMachines.length} เครื่อง):`
-                    : `Select Machine Category (${outboundMachines.length} Machines):`}
+        <section className="space-y-2.5 sm:space-y-3">
+          {/* Outbound Summary KPI Strip (Unified SAP Fiori Strip — Harmonized with Admin & Manpower) */}
+          <div className={OUTBOUND_PANEL}>
+            <div className="grid grid-cols-2 divide-x divide-y divide-[#e5eaee] sm:grid-cols-4 sm:divide-y-0 dark:divide-[#1e3a5f]">
+              <div className={OUTBOUND_KPI_CELL}>
+                <span className={OUTBOUND_KPI_LABEL}>
+                  {isThai ? "ใบสั่งเบิกทั้งหมด" : "Active Orders"}
                 </span>
-              </span>
+                <div className="mt-0.5 flex items-baseline gap-1.5 whitespace-nowrap">
+                  <span className="font-mono text-[17px] font-bold leading-tight text-[#1d2d3e] tabular-nums dark:text-white">
+                    {outboundAutoMatchSummary.totalActiveOrders}
+                  </span>
+                  <span className="text-[11px] font-medium text-[#6a6d70] dark:text-slate-400">
+                    {isThai ? "ใบสั่ง" : "orders"}
+                  </span>
+                </div>
+              </div>
 
-              <div className="hidden sm:flex items-center gap-2">
-                <span className="text-[11px] font-mono text-slate-400">
-                  {isThai ? `${outboundMachines.length} เครื่อง` : `${outboundMachines.length} Machines`}
+              <div className={OUTBOUND_KPI_CELL}>
+                <span className={OUTBOUND_KPI_LABEL}>
+                  {isThai ? "รอเตรียมเบิก" : "Pending Orders"}
                 </span>
+                <div className="mt-0.5 flex items-baseline gap-1.5 whitespace-nowrap">
+                  <span
+                    className={`font-mono text-[17px] font-bold leading-tight tabular-nums ${
+                      outboundAutoMatchSummary.pendingOrders > 0
+                        ? "text-[#c66900] dark:text-amber-400"
+                        : "text-[#6a6d70] dark:text-slate-400"
+                    }`}
+                  >
+                    {outboundAutoMatchSummary.pendingOrders}
+                  </span>
+                  <span className="text-[11px] font-medium text-[#6a6d70] dark:text-slate-400">
+                    {isThai ? "ใบสั่ง" : "orders"}
+                  </span>
+                </div>
+              </div>
+
+              <div className={OUTBOUND_KPI_CELL}>
+                <span className={OUTBOUND_KPI_LABEL}>
+                  {isThai ? "รอสแกน Batch" : "Coils Remaining"}
+                </span>
+                <div className="mt-0.5 flex items-baseline gap-1.5 whitespace-nowrap">
+                  <span className="font-mono text-[17px] font-bold leading-tight text-[#087eaf] tabular-nums dark:text-[#38bdf8]">
+                    {outboundAutoMatchSummary.pendingBatches}
+                  </span>
+                  <span className="text-[11px] font-medium text-[#6a6d70] dark:text-slate-400">
+                    {isThai ? "ม้วน" : "coils"}
+                  </span>
+                </div>
+              </div>
+
+              <div className={OUTBOUND_KPI_CELL}>
+                <span className={OUTBOUND_KPI_LABEL}>
+                  {isThai ? "สแกนจับคู่แล้ว" : "Matched Coils"}
+                </span>
+                <div className="mt-0.5 flex items-baseline gap-1.5 whitespace-nowrap">
+                  <span className="font-mono text-[17px] font-bold leading-tight text-[#107e3e] tabular-nums dark:text-emerald-400">
+                    {outboundAutoMatchSummary.verifiedBatches}
+                  </span>
+                  <span className="text-[11px] font-medium text-[#6a6d70] dark:text-slate-400">
+                    {isThai ? "ม้วน" : "coils"}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Direct Auto-Match Batch Scanner Panel (สแกน Batch ส่งงาน) */}
+          <div className={OUTBOUND_PANEL}>
+            {/* Compact Panel Header */}
+            <div className={OUTBOUND_PANEL_HEADER}>
+              <div className="flex items-center gap-2 min-w-0">
+                <Barcode size={14} className="shrink-0 text-[#087eaf] dark:text-[#38bdf8]" />
+                <h3 className="truncate text-[13px] font-bold text-[#1d2d3e] dark:text-slate-100">
+                  {isThai ? "สแกน Batch ส่งงาน" : "Scan Batch Dispatch"}
+                </h3>
+                <span className="font-mono text-[11px] font-medium tabular-nums text-[#5b6770] dark:text-slate-400 whitespace-nowrap">
+                  ({isThai
+                    ? `รอสแกน ${outboundAutoMatchSummary.pendingBatches} ม้วน`
+                    : `${outboundAutoMatchSummary.pendingBatches} left`})
+                </span>
+              </div>
+            </div>
+
+            <div className="p-2.5 sm:px-3.5 sm:py-2.5 space-y-2">
+            {/* Top-Anchored Camera Scanner Overlay (Pinned to very top of mobile phone screen) */}
+            {isAutoMatchCameraActive && (
+              <div
+                className="fixed inset-0 z-[70] bg-black/80 backdrop-blur-sm flex justify-center items-start pt-1.5 sm:pt-4 px-2 sm:px-4 pb-6 overflow-y-auto"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) {
+                    setIsAutoMatchCameraActive(false);
+                  }
+                }}
+              >
+                <div className="w-full max-w-md flex flex-col gap-2">
+                  <div className="flex items-center justify-between px-3 py-1.5 rounded-[8px] bg-[#0d1b33]/95 border border-[#1e3a5f] text-white shadow-sm">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold">
+                      <Camera size={14} className="text-[#38bdf8] shrink-0" />
+                      <span>{isThai ? "สแกน Batch ส่งงาน" : "Scan Batch Dispatch"}</span>
+                    </span>
+                    <span className="text-[11px] font-mono text-amber-300 font-bold">
+                      {isThai
+                        ? `รอสแกน ${outboundAutoMatchSummary.pendingBatches} ม้วน`
+                        : `${outboundAutoMatchSummary.pendingBatches} Left`}
+                    </span>
+                  </div>
+
+                  <CameraBarcodeScanner
+                    isThai={isThai}
+                    compactTopLayout={true}
+                    placeholderText={
+                      isThai ? "เล็งกล้องไปที่บาร์โค้ด Batch" : "Point camera at Batch barcode"
+                    }
+                    onScan={(decoded) => {
+                      const cleaned = cleanBarcode(decoded);
+                      if (cleaned) {
+                        processAutoMatchOutboundScan(cleaned, true);
+                      }
+                    }}
+                    onClose={() => setIsAutoMatchCameraActive(false)}
+                  />
+
+                  {/* Live Scan Result Feedback directly below camera viewfinder */}
+                  {autoMatchScanStatus && (
+                    <div
+                      className={`px-2.5 py-2 rounded-[8px] border shadow-lg text-xs ${
+                        autoMatchScanStatus.type === "success"
+                          ? "bg-emerald-50 dark:bg-emerald-950/95 border-emerald-400 dark:border-emerald-600 text-emerald-900 dark:text-emerald-100"
+                          : autoMatchScanStatus.type === "info"
+                          ? "bg-amber-50 dark:bg-amber-950/95 border-amber-300 dark:border-amber-600 text-amber-900 dark:text-amber-100"
+                          : "bg-rose-50 dark:bg-rose-950/95 border-rose-400 dark:border-rose-600 text-rose-900 dark:text-rose-100"
+                      }`}
+                    >
+                      {autoMatchScanStatus.type === "success" && autoMatchScanStatus.orderNo ? (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <CheckCircle2
+                                size={15}
+                                className="text-emerald-600 dark:text-emerald-400 shrink-0"
+                              />
+                              <span className="font-bold text-[12px] truncate">
+                                {autoMatchScanStatus.isConfirmed
+                                  ? isThai
+                                    ? "ยืนยันเตรียมเบิกแล้ว"
+                                    : "Confirmed"
+                                  : autoMatchScanStatus.isCompleted
+                                  ? isThai
+                                    ? "ครบจำนวนแล้ว"
+                                    : "All Matched"
+                                  : isThai
+                                  ? "จับคู่สำเร็จ"
+                                  : "Matched"}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded-[3px] text-[10px] font-mono font-bold whitespace-nowrap bg-emerald-200/70 dark:bg-emerald-900/80 text-emerald-900 dark:text-emerald-200">
+                                {autoMatchScanStatus.isConfirmed
+                                  ? isThai
+                                    ? "เตรียมแล้ว"
+                                    : "Prepared"
+                                  : `${autoMatchScanStatus.verifiedCount ?? 0}/${autoMatchScanStatus.totalCount ?? 0} ${
+                                      isThai ? "ม้วน • รอยืนยัน" : "Pending"
+                                    }`}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setAutoMatchScanStatus(null)}
+                              className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
+                              aria-label={isThai ? "ปิด" : "Close"}
+                            >
+                              <X size={14} />
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-3 divide-x divide-emerald-200 dark:divide-emerald-800/80 rounded-[4px] bg-white/85 dark:bg-[#071a14]/70 border border-emerald-200/90 dark:border-emerald-800/80 px-1 py-1 text-center">
+                            <div className="px-1 min-w-0">
+                              <div className="text-[9px] text-slate-500 dark:text-slate-400 leading-tight">
+                                Batch
+                              </div>
+                              <div className="font-mono font-black text-[11px] text-emerald-800 dark:text-emerald-200 truncate">
+                                {autoMatchScanStatus.batch}
+                              </div>
+                            </div>
+                            <div className="px-1 min-w-0">
+                              <div className="text-[9px] text-slate-500 dark:text-slate-400 leading-tight">
+                                {isThai ? "ใบสั่ง" : "Order"}
+                              </div>
+                              <div className="font-mono font-bold text-[11px] text-slate-800 dark:text-slate-100 truncate">
+                                #{autoMatchScanStatus.orderNo}
+                              </div>
+                            </div>
+                            <div className="px-1 min-w-0">
+                              <div className="text-[9px] text-slate-500 dark:text-slate-400 leading-tight">
+                                {isThai ? "เครื่อง" : "Machine"}
+                              </div>
+                              <div className="font-mono font-black text-[11px] text-amber-700 dark:text-amber-300 truncate">
+                                {autoMatchScanStatus.machineId}
+                              </div>
+                            </div>
+                          </div>
+
+                          {autoMatchScanStatus.isCompleted && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsAutoMatchCameraActive(false);
+                                void handleConfirmOutboundFinal(autoMatchScanStatus.orderNo);
+                              }}
+                              className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-[4px] bg-[#107e3e] hover:bg-[#0d6933] text-white text-[11px] font-bold cursor-pointer shadow-xs"
+                            >
+                              <CheckCircle2 size={13} />
+                              <span>{isThai ? "ครบตามจำนวน/ยืนยัน" : "Completed / Confirm"}</span>
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                            {autoMatchScanStatus.type === "info" ? (
+                              <Info
+                                size={15}
+                                className="text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"
+                              />
+                            ) : (
+                              <AlertTriangle
+                                size={15}
+                                className="text-rose-600 dark:text-rose-400 shrink-0 mt-0.5"
+                              />
+                            )}
+                            <div className="font-bold leading-snug text-[11.5px] min-w-0">
+                              {autoMatchScanStatus.message}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setAutoMatchScanStatus(null)}
+                            className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
+                            aria-label={isThai ? "ปิด" : "Close"}
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Barcode Input Form + Camera Toggle (Compact SAP Fiori Controls) */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (autoMatchBarcodeInput.trim()) {
+                  processAutoMatchOutboundScan(autoMatchBarcodeInput, false);
+                }
+              }}
+              className="flex flex-col sm:flex-row gap-1.5 sm:gap-2"
+            >
+              <div className="relative flex-1 min-w-0">
+                <input
+                  ref={autoMatchInputRef}
+                  type="text"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="characters"
+                  spellCheck={false}
+                  value={autoMatchBarcodeInput}
+                  onChange={(e) => {
+                    const val = cleanBarcode(e.target.value);
+                    setAutoMatchBarcodeInput(val);
+                    if (val.length === 10) {
+                      processAutoMatchOutboundScan(val, false);
+                    }
+                  }}
+                  placeholder={
+                    isThai
+                      ? "ยิงบาร์โค้ด หรือพิมพ์รหัส Batch 10 หลัก เพื่อจับคู่ใบสั่งอัตโนมัติ..."
+                      : "Scan or type 10-digit Batch to auto-match..."
+                  }
+                  className={`${OUTBOUND_INPUT} pr-8 font-mono font-semibold tracking-wider border-[#087eaf] dark:border-[#38bdf8]`}
+                />
+                <div className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#087eaf] dark:text-[#38bdf8] pointer-events-none">
+                  <Barcode size={14} />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:flex items-center gap-1.5 shrink-0">
+                <button
+                  type="submit"
+                  className={`${OUTBOUND_BTN_PRIMARY} justify-center`}
+                >
+                  <CheckCircle2 size={13} />
+                  <span>{isThai ? "จับคู่ Batch" : "Match Batch"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsAutoMatchCameraActive((prev) => !prev)}
+                  className={`${
+                    isAutoMatchCameraActive ? OUTBOUND_BTN_DANGER : OUTBOUND_BTN_SECONDARY
+                  } justify-center`}
+                >
+                  <Camera size={13} />
+                  <span>
+                    {isAutoMatchCameraActive
+                      ? isThai
+                        ? "ปิดกล้อง"
+                        : "Close Cam"
+                      : isThai
+                      ? "เปิดกล้องสแกน"
+                      : "Camera Scan"}
+                  </span>
+                </button>
+              </div>
+            </form>
+
+            {/* Live Auto-Match Result / Blocking Error Banner */}
+            {autoMatchScanStatus && (
+              <div
+                className={`px-2.5 py-2 sm:p-2.5 rounded-[4px] border text-xs ${
+                  autoMatchScanStatus.type === "success"
+                    ? "bg-emerald-50 dark:bg-emerald-950/45 border-emerald-400 dark:border-emerald-700 text-emerald-900 dark:text-emerald-200"
+                    : autoMatchScanStatus.type === "info"
+                    ? "bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200"
+                    : "bg-rose-50 dark:bg-rose-950/50 border-rose-400 dark:border-rose-700 text-rose-900 dark:text-rose-200"
+                }`}
+              >
+                {autoMatchScanStatus.type === "success" && autoMatchScanStatus.orderNo ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                        <CheckCircle2
+                          size={15}
+                          className="text-emerald-600 dark:text-emerald-400 shrink-0"
+                        />
+                        <span className="font-bold text-[12px] sm:text-[13px]">
+                          {autoMatchScanStatus.isConfirmed
+                            ? isThai
+                              ? "ยืนยันเตรียมเบิกแล้ว"
+                              : "Confirmed Prepared"
+                            : autoMatchScanStatus.isCompleted
+                            ? isThai
+                              ? "ครบจำนวนแล้ว"
+                              : "All Matched"
+                            : isThai
+                            ? "จับคู่สำเร็จ"
+                            : "Auto-Matched"}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded-[3px] text-[10px] sm:text-[11px] font-mono font-bold whitespace-nowrap bg-emerald-200/70 dark:bg-emerald-900/70 text-emerald-900 dark:text-emerald-200">
+                          {autoMatchScanStatus.isConfirmed
+                            ? isThai
+                              ? "เตรียมแล้ว"
+                              : "Prepared"
+                            : `${autoMatchScanStatus.verifiedCount ?? 0}/${autoMatchScanStatus.totalCount ?? 0} ${
+                                isThai ? "ม้วน • รอยืนยัน" : "Pending"
+                              }`}
+                        </span>
+                        {typeof autoMatchScanStatus.weightKg === "number" &&
+                          autoMatchScanStatus.weightKg > 0 && (
+                            <span className="hidden sm:inline-block px-1.5 py-0.5 rounded-[3px] text-[11px] font-mono bg-white/80 dark:bg-slate-800 border border-emerald-200 dark:border-emerald-800 text-slate-700 dark:text-slate-300">
+                              {autoMatchScanStatus.weightKg.toLocaleString()} KG
+                            </span>
+                          )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {autoMatchScanStatus.isCompleted && (
+                          <button
+                            type="button"
+                            onClick={() => handleConfirmOutboundFinal(autoMatchScanStatus.orderNo)}
+                            className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-[3px] bg-[#107e3e] hover:bg-[#0d6933] text-white text-[11px] font-bold cursor-pointer shadow-xs"
+                          >
+                            <CheckCircle2 size={12} />
+                            <span>{isThai ? "ครบตามจำนวน/ยืนยัน" : "Completed / Confirm"}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setAutoMatchScanStatus(null)}
+                          className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
+                          aria-label={isThai ? "ปิดข้อความแจ้งเตือน" : "Dismiss"}
+                        >
+                          <X size={15} />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 divide-x divide-emerald-200 dark:divide-emerald-800/80 rounded-[4px] bg-white/85 dark:bg-[#071a14]/65 border border-emerald-200/90 dark:border-emerald-800/80 px-1 py-1 text-center sm:text-left sm:flex sm:items-center sm:divide-x-0 sm:gap-3 sm:px-2.5">
+                      <div className="px-1 sm:px-0 min-w-0 sm:flex sm:items-center sm:gap-1.5">
+                        <div className="text-[9.5px] sm:text-[11px] text-slate-500 dark:text-slate-400 leading-tight">
+                          Batch
+                        </div>
+                        <div className="font-mono font-black text-[11.5px] sm:text-[12px] text-emerald-800 dark:text-emerald-200 truncate">
+                          {autoMatchScanStatus.batch}
+                        </div>
+                      </div>
+                      <div className="px-1 sm:px-0 min-w-0 sm:flex sm:items-center sm:gap-1.5">
+                        <div className="text-[9.5px] sm:text-[11px] text-slate-500 dark:text-slate-400 leading-tight">
+                          {isThai ? "ใบสั่ง" : "Order"}
+                        </div>
+                        <div className="font-mono font-bold text-[11.5px] sm:text-[12px] text-slate-800 dark:text-slate-100 truncate">
+                          #{autoMatchScanStatus.orderNo}
+                        </div>
+                      </div>
+                      <div className="px-1 sm:px-0 min-w-0 sm:flex sm:items-center sm:gap-1.5">
+                        <div className="text-[9.5px] sm:text-[11px] text-slate-500 dark:text-slate-400 leading-tight">
+                          {isThai ? "เครื่อง" : "Machine"}
+                        </div>
+                        <div className="font-mono font-black text-[11.5px] sm:text-[12px] text-amber-700 dark:text-amber-300 truncate">
+                          {autoMatchScanStatus.machineId}
+                        </div>
+                      </div>
+                    </div>
+
+                    {autoMatchScanStatus.isCompleted && (
+                      <button
+                        type="button"
+                        onClick={() => handleConfirmOutboundFinal(autoMatchScanStatus.orderNo)}
+                        className="sm:hidden w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-[4px] bg-[#107e3e] hover:bg-[#0d6933] text-white text-[11.5px] font-bold cursor-pointer shadow-xs"
+                      >
+                        <CheckCircle2 size={13} />
+                        <span>{isThai ? "ครบตามจำนวน/ยืนยัน" : "Completed / Confirm"}</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2 min-w-0 flex-1">
+                      {autoMatchScanStatus.type === "info" ? (
+                        <Info
+                          size={16}
+                          className="text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"
+                        />
+                      ) : (
+                        <AlertTriangle
+                          size={16}
+                          className="text-rose-600 dark:text-rose-400 shrink-0 mt-0.5"
+                        />
+                      )}
+                      <div className="font-bold leading-snug min-w-0">
+                        {autoMatchScanStatus.message}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAutoMatchScanStatus(null)}
+                      className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
+                      aria-label={isThai ? "ปิดข้อความแจ้งเตือน" : "Dismiss"}
+                    >
+                      <X size={15} />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Recent Auto-Matched History Strip (this session) */}
+            {autoMatchHistory.length > 0 && (
+              <div className="pt-2 border-t border-slate-200 dark:border-[#1e3a5f]/60 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                    <Check size={12} className="text-emerald-600 dark:text-emerald-400" />
+                    <span>
+                      {isThai
+                        ? `รายการที่จับคู่สำเร็จล่าสุด (${autoMatchHistory.length} ม้วน)`
+                        : `Recently Auto-Matched (${autoMatchHistory.length})`}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAutoMatchHistory([])}
+                    className="text-[11px] font-semibold text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                  >
+                    {isThai ? "ล้างรายการ" : "Clear"}
+                  </button>
+                </div>
+
+                <div className="max-h-32 overflow-y-auto divide-y divide-[#e5eaee] dark:divide-[#1e3a5f]/60 rounded-[4px] border border-[#d9e0e5] dark:border-[#1e3a5f] bg-[#f7f9fb] dark:bg-[#0c1930]">
+                  {autoMatchHistory.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        const matchedMachineDef = outboundMachines.find(
+                          (m) => m.id === item.machineId
+                        );
+                        if (matchedMachineDef) setActiveCategory(matchedMachineDef.type);
+                        setSelectedOutboundMachine(item.machineId);
+                        setSelectedOrderNo(item.orderNo);
+                        setLastAutoMatchedOrderNo(item.orderNo);
+                        setExpandedOrderNos((prev) =>
+                          prev.includes(item.orderNo) ? prev : [...prev, item.orderNo]
+                        );
+                      }}
+                      className="w-full px-2.5 py-1 flex items-center justify-between gap-2 text-left hover:bg-[#edf7fb] dark:hover:bg-[#152646] transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                        <span className="font-mono font-bold text-[11.5px] text-[#075985] dark:text-[#38bdf8]">
+                          {item.batch}
+                        </span>
+                        <span className="text-[11px] font-mono font-semibold text-slate-700 dark:text-slate-200">
+                          #{item.orderNo}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded-[3px] text-[10px] font-mono font-bold bg-amber-100 dark:bg-amber-950/70 text-[#b45309] dark:text-amber-300 border border-amber-300/70 dark:border-amber-800">
+                          {item.machineId}
+                        </span>
+                        {item.scannedBy && (
+                          <span className="inline-flex items-center gap-1 text-[10px] text-slate-600 dark:text-slate-300 font-medium">
+                            <User size={10} className="text-slate-400 shrink-0" />
+                            <span>{item.scannedBy}</span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0 text-[10.5px] font-mono">
+                        <span
+                          className={`px-1.5 py-0.5 rounded-[3px] font-bold text-[10px] ${
+                            item.isCompleted
+                              ? "bg-[#107e3e] text-white"
+                              : "bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300"
+                          }`}
+                        >
+                          {item.verifiedCount}/{item.totalCount}
+                        </span>
+                        <span className="text-[10px] text-slate-400">{item.scannedAt}</span>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            </div>
+          </div>
+
+          {/* Machine Category Tabs (4 Groups) */}
+          <div className={OUTBOUND_PANEL}>
+            <div className={OUTBOUND_PANEL_HEADER}>
+              <div className="flex items-center gap-2 min-w-0">
+                <Factory size={14} className="shrink-0 text-[#b45309] dark:text-amber-400" />
+                <span className="truncate text-[13px] font-bold text-[#1d2d3e] dark:text-slate-100">
+                  {isThai
+                    ? `เลือกกลุ่มประเภทเครื่องจักร`
+                    : `Select Machine Category`}
+                </span>
+                <span className="font-mono text-[11px] font-medium tabular-nums text-[#5b6770] dark:text-slate-400 whitespace-nowrap">
+                  ({outboundMachines.length} {isThai ? "เครื่อง" : "machines"})
+                </span>
+              </div>
+
+              <div className="hidden sm:flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={handleOpenAddOutboundMachine}
-                  className={FIORI_BTN_PRIMARY}
+                  className={OUTBOUND_BTN_HEADER_PRIMARY}
                 >
-                  <Plus size={14} />
+                  <Plus size={13} />
                   <span>{isThai ? "เพิ่มเครื่องใหม่" : "Add Machine"}</span>
                 </button>
               </div>
             </div>
 
+            <div className="p-2.5 sm:px-3.5 sm:py-2.5 space-y-2">
             <div
               className={
                 availableCategories.length <= 4
@@ -8044,10 +9070,10 @@ export function SlitFilmManagement({
                       const firstM = outboundMachines.find((m) => m.type === cat.key);
                       if (firstM) setSelectedOutboundMachine(firstM.id);
                     }}
-                    className={`${isActive ? FIORI_BTN_PRIMARY : FIORI_BTN_SECONDARY} !px-1.5 sm:!px-3 min-w-0 w-full sm:w-auto min-h-[38px] sm:min-h-[32px] !gap-1 sm:!gap-1.5`}
+                    className={`${isActive ? OUTBOUND_BTN_HEADER_PRIMARY : OUTBOUND_BTN_HEADER_SECONDARY} !h-[28px] !px-2 sm:!px-2.5 min-w-0 w-full sm:w-auto !gap-1`}
                   >
                     <span className="truncate">{isThai ? cat.labelTh : cat.labelEn}</span>
-                    <span className={`px-1 sm:px-1.5 py-0.5 rounded-[3px] text-[10.5px] sm:text-[11px] font-mono font-bold leading-none shrink-0 ${isActive ? "bg-white/20 text-white" : "bg-[#edf7fb] dark:bg-slate-800 text-[#075985] dark:text-[#38bdf8]"}`}>
+                    <span className={`px-1 py-0.5 rounded-[3px] text-[10px] font-mono font-bold leading-none shrink-0 ${isActive ? "bg-white/20 text-white" : "bg-[#edf7fb] dark:bg-slate-800 text-[#075985] dark:text-[#38bdf8]"}`}>
                       {catCount}
                     </span>
                   </button>
@@ -8056,8 +9082,8 @@ export function SlitFilmManagement({
             </div>
 
             {/* Zone Divider Line & Machine Number Header */}
-            <div className="pt-2 border-t border-slate-200 dark:border-[#1e3a5f]/60 flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+            <div className="pt-1.5 border-t border-[#e5eaee] dark:border-[#1e3a5f]/60 flex items-center justify-between">
+              <span className="text-[11.5px] font-semibold text-[#5b6770] dark:text-slate-300 flex items-center gap-1.5">
                 <span>{isThai ? "เลือกหมายเลขเครื่องจักร:" : "Select Machine No.:"}</span>
                 <span className="text-[#b45309] dark:text-amber-400 font-mono font-bold">
                   [ {availableCategories.find((c) => c.key === activeCategory)?.labelTh || activeCategory} ]
@@ -8066,7 +9092,7 @@ export function SlitFilmManagement({
             </div>
 
             {/* Compact Machine Buttons for Active Category (SAP Fiori Tiles) */}
-            <div className="grid grid-cols-4 sm:grid-cols-7 lg:grid-cols-11 gap-1.5 pt-0.5">
+            <div className="grid grid-cols-4 sm:grid-cols-7 lg:grid-cols-11 gap-1.5">
               {outboundMachines.filter((m) => m.type === activeCategory).map((m) => {
                 const isMSelected = selectedOutboundMachine === m.id;
                 const mOrders = outboundPickLists.filter((o) => o.machineId === m.id);
@@ -8081,7 +9107,7 @@ export function SlitFilmManagement({
                     onClick={() => {
                       setSelectedOutboundMachine(m.id);
                     }}
-                    className={`relative py-2 px-1.5 sm:px-2 rounded-[4px] border transition-colors cursor-pointer text-center min-h-[62px] flex flex-col justify-center items-center gap-0.5 ${
+                    className={`relative py-1.5 px-1.5 rounded-[4px] border transition-colors cursor-pointer text-center min-h-[48px] flex flex-col justify-center items-center gap-0.5 ${
                       isMSelected
                         ? "bg-[#b45309] text-white border-[#b45309] dark:bg-amber-600 dark:border-amber-500 shadow-xs"
                         : "bg-white dark:bg-[#0c1930] border-[#b9c9d2] dark:border-[#1e3a5f] text-slate-800 dark:text-slate-100 hover:border-[#087eaf] hover:bg-[#edf7fb] dark:hover:bg-[#152646]"
@@ -8104,17 +9130,17 @@ export function SlitFilmManagement({
                             : "text-slate-400 hover:bg-rose-100 dark:hover:bg-rose-950/60 hover:text-rose-600 dark:hover:text-rose-400"
                         }`}
                       >
-                        <Trash2 size={10} />
+                        <Trash2 size={9} />
                       </span>
                     )}
 
-                    <div className={`text-sm sm:text-[15px] font-black font-mono leading-none ${isMSelected ? "text-white" : "text-[#075985] dark:text-[#38bdf8]"}`}>
+                    <div className={`text-[12.5px] sm:text-[13px] font-black font-mono leading-none ${isMSelected ? "text-white" : "text-[#075985] dark:text-[#38bdf8]"}`}>
                       {m.id}
                     </div>
 
                     {facLabel && (
                       <div
-                        className={`text-[10px] font-bold tracking-tight leading-none truncate max-w-full ${
+                        className={`text-[9.5px] font-semibold tracking-tight leading-none truncate max-w-full ${
                           isMSelected
                             ? "text-amber-100"
                             : "text-slate-500 dark:text-cyan-400"
@@ -8127,7 +9153,7 @@ export function SlitFilmManagement({
                     {/* Badge for Order Count */}
                     <div className="mt-0.5 flex items-center justify-center">
                       <span
-                        className={`px-1.5 py-0.5 rounded-[3px] text-[10px] font-bold leading-none ${
+                        className={`px-1 py-0.5 rounded-[3px] text-[9.5px] font-bold leading-none ${
                           activeOrdersCount > 0
                             ? isMSelected
                               ? "bg-white text-[#92400e]"
@@ -8142,13 +9168,14 @@ export function SlitFilmManagement({
                     </div>
 
                     {isMSelected && (
-                      <div className="absolute top-1 right-1 p-0.5 rounded-[3px] bg-white/20 text-white">
-                        <Check size={9} />
+                      <div className="absolute top-0.5 right-0.5 p-0.5 rounded-[3px] bg-white/20 text-white">
+                        <Check size={8} />
                       </div>
                     )}
                   </button>
                 );
               })}
+            </div>
             </div>
           </div>
 
@@ -8206,7 +9233,7 @@ export function SlitFilmManagement({
                         if (addOutboundMachineError) setAddOutboundMachineError(null);
                       }}
                       placeholder={isThai ? "พิมพ์หรือเลือกกลุ่มเครื่องจักร (เช่น TM, CF, มินิ, ZF, ST...)" : "Type or select category (e.g. TM, CF, Mini, ZF, ST...)"}
-                      className={`w-full px-3 font-sans ${FIORI_CONTROL_INPUT}`}
+                      className={`font-sans ${OUTBOUND_INPUT}`}
                     />
                     <datalist id="outbound-machine-category-list">
                       <option value="TM - ผลิตท่อ (Pipe Mill)">TM - ผลิตท่อ (Pipe Mill)</option>
@@ -8222,7 +9249,7 @@ export function SlitFilmManagement({
                   </div>
 
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                    <label className="block text-[11.5px] font-semibold text-[#32363a] dark:text-slate-200 mb-1">
                       {isThai ? "รหัสเครื่องจักร (Machine ID):" : "Machine ID:"}
                     </label>
                     <input
@@ -8235,23 +9262,23 @@ export function SlitFilmManagement({
                       placeholder={isThai ? "เช่น TM15, CF06, ML03, ZF03..." : "e.g. TM15, CF06..."}
                       autoFocus
                       maxLength={12}
-                      className={`w-full px-3 font-mono font-bold tracking-wider ${FIORI_CONTROL_INPUT}`}
+                      className={`font-mono font-bold tracking-wider ${OUTBOUND_INPUT}`}
                     />
                   </div>
 
-                  <div className="pt-3 flex items-center justify-end gap-2 border-t border-slate-200 dark:border-[#1e3a5f]">
+                  <div className="pt-2.5 flex items-center justify-end gap-1.5 border-t border-[#e5eaee] dark:border-[#1e3a5f]">
                     <button
                       type="button"
                       onClick={() => setIsAddOutboundMachineOpen(false)}
-                      className={FIORI_BTN_SECONDARY}
+                      className={OUTBOUND_BTN_SECONDARY}
                     >
                       {isThai ? "ยกเลิก" : "Cancel"}
                     </button>
                     <button
                       type="submit"
-                      className={FIORI_BTN_PRIMARY}
+                      className={OUTBOUND_BTN_PRIMARY}
                     >
-                      <Plus size={14} />
+                      <Plus size={13} />
                       <span>{isThai ? "บันทึกเพิ่มเครื่อง" : "Add Machine"}</span>
                     </button>
                   </div>
@@ -8261,38 +9288,32 @@ export function SlitFilmManagement({
           )}
 
           {/* Active Machine Orders Collapsible Cards Section (SAP Fiori) */}
-          <div className="p-2.5 sm:p-3 rounded-[4px] border bg-white dark:bg-[#111e38] border-[#b9c9d2] dark:border-[#1e3a5f] shadow-xs space-y-2">
+          <div className={OUTBOUND_PANEL}>
             {/* Machine Section Toolbar Header */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2.5 border-b border-slate-200 dark:border-[#1e3a5f]/60">
-              <div className="flex items-center gap-2 min-w-0">
-                <div className="p-1.5 rounded-[4px] bg-amber-50 dark:bg-amber-950/40 text-[#b45309] dark:text-amber-400 border border-amber-300/60 dark:border-amber-800/60 flex-shrink-0">
-                  <ClipboardList size={16} />
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-xs font-mono font-bold text-[#b45309] dark:text-amber-400">
-                      [ เครื่อง {selectedOutboundMachine} ]
-                    </span>
-                    <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded-[3px] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                      {outboundMachineOrders.length} {isThai ? "ใบสั่ง" : "orders"}
-                    </span>
-                  </div>
-                  <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 leading-tight truncate">
-                    {isThai ? "รายการใบสั่งเบิกวัตถุดิบ (Pick List Orders)" : "Pick List Orders"}
-                  </h3>
-                </div>
+            <div className={OUTBOUND_PANEL_HEADER}>
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                <ClipboardList size={14} className="shrink-0 text-[#b45309] dark:text-amber-400" />
+                <h3 className="truncate text-[13px] font-bold text-[#1d2d3e] dark:text-slate-100">
+                  {isThai ? "รายการใบสั่งเบิกวัตถุดิบ (Pick List Orders)" : "Pick List Orders"}
+                </h3>
+                <span className="font-mono text-[11px] font-bold text-[#b45309] dark:text-amber-400 whitespace-nowrap">
+                  [{selectedOutboundMachine}]
+                </span>
+                <span className="font-mono text-[11px] font-medium tabular-nums text-[#5b6770] dark:text-slate-400 whitespace-nowrap">
+                  ({outboundMachineOrders.length} {isThai ? "ใบสั่ง" : "orders"})
+                </span>
               </div>
 
-              {/* Action buttons - SAP Fiori (Office Desktop Only; hidden on mobile floor view) */}
-              <div className="hidden sm:flex items-center gap-2 w-auto justify-end">
+              {/* Action buttons - Compact SAP Fiori (Office Desktop Only; hidden on mobile floor view) */}
+              <div className="hidden sm:flex items-center gap-1.5 w-auto justify-end">
                 {/* Emergency Pre-Staging Button */}
                 <button
                   type="button"
                   onClick={handleOpenEmergencyModal}
-                  className={FIORI_BTN_DANGER}
+                  className={OUTBOUND_BTN_HEADER_DANGER}
                   title={isThai ? "ย้ายเหล็กสลิตไปวางรอหน้าเครื่องแบบฉุกเฉิน (ยังไม่มีเลขที่ใบสั่ง)" : "Emergency Staging to Machine"}
                 >
-                  <Zap size={14} className="text-yellow-300 shrink-0" />
+                  <Zap size={12} className="text-yellow-300 shrink-0" />
                   <span>{isThai ? "เบิกฉุกเฉิน (TEMP)" : "Emergency Staging"}</span>
                 </button>
 
@@ -8303,38 +9324,61 @@ export function SlitFilmManagement({
                     setImportMachineId(selectedOutboundMachine);
                     setIsImportModalOpen(true);
                   }}
-                  className={FIORI_BTN_PRIMARY}
+                  className={OUTBOUND_BTN_HEADER_PRIMARY}
                 >
-                  <Plus size={14} className="shrink-0" />
+                  <Plus size={13} className="shrink-0" />
                   <span>{isThai ? "นำเข้าใบเบิก" : "Import Pick List"}</span>
                 </button>
               </div>
             </div>
 
+            <div className="p-2.5 sm:p-3">
             {/* Render Each Order as a Collapsible Card (Accordion Item) */}
             {outboundMachineOrders.length > 0 ? (
               <div className="space-y-2">
                 {outboundMachineOrders.map((order) => {
                   const isExpanded = expandedOrderNos.includes(order.orderNo);
                   const validItems = order.items.filter((i) => Boolean(i.batch && /^[A-Za-z0-9]{10}$/.test(i.batch.trim())));
-                  const verifiedItems = validItems.filter((i) => i.status === "verified" || isItemMachineIssued(i, order.orderNo));
-                  const verifiedWeight = verifiedItems.reduce((sum, i) => sum + (i.reqQty || 0), 0);
+                  const confirmedItems = validItems.filter(
+                    (i) => i.status === "verified" || isItemMachineIssued(i, order.orderNo)
+                  );
+                  const scannedItems = validItems.filter(
+                    (i) =>
+                      i.status === "scanned" ||
+                      i.status === "verified" ||
+                      isItemMachineIssued(i, order.orderNo)
+                  );
+                  const verifiedWeight = scannedItems.reduce((sum, i) => sum + (i.reqQty || 0), 0);
                   const totalWeight = validItems.reduce((sum, i) => sum + (i.reqQty || 0), 0);
 
-                  const scannedCount = verifiedItems.length;
+                  const scannedCount = scannedItems.length;
+                  const confirmedCount = confirmedItems.length;
                   const totalCount = validItems.length;
                   const isTempOrder = Boolean(order.isTemporary || order.orderNo.startsWith("TEMP-"));
-                  const dynamicStatus =
-                    order.status === "completed" || (totalCount > 0 && scannedCount === totalCount)
-                      ? "completed"
-                      : scannedCount > 0 || order.status === "in_progress"
-                      ? "in_progress"
-                      : "pending";
+                  const hasPendingConfirmation = scannedItems.some((i) => i.status === "scanned");
+                  const isOrderConfirmed =
+                    totalCount > 0 &&
+                    confirmedCount === totalCount &&
+                    !hasPendingConfirmation &&
+                    order.status === "completed";
+                  const dynamicStatus = isOrderConfirmed
+                    ? "completed"
+                    : scannedCount === totalCount && totalCount > 0 && hasPendingConfirmation
+                    ? "ready_to_confirm"
+                    : scannedCount > 0 || order.status === "in_progress"
+                    ? "in_progress"
+                    : "pending";
+
+                  const isAutoMatchHighlighted = lastAutoMatchedOrderNo === order.orderNo;
 
                   return (
                     <div
                       key={order.orderNo}
-                      className="rounded-[4px] border bg-white dark:bg-[#111e38] border-[#b9c9d2] dark:border-[#1e3a5f] shadow-xs overflow-hidden transition-all"
+                      className={`rounded-[4px] border bg-white dark:bg-[#111e38] shadow-xs overflow-hidden transition-all ${
+                        isAutoMatchHighlighted
+                          ? "border-emerald-500 dark:border-emerald-500 ring-1 ring-emerald-500/35"
+                          : "border-[#b9c9d2] dark:border-[#1e3a5f]"
+                      }`}
                     >
                       {/* Card Header (Collapsible Accordion Bar) */}
                         <div
@@ -8352,6 +9396,12 @@ export function SlitFilmManagement({
                                 {`ใบสั่งเบิก: ${order.orderNo}`}
                               </span>
 
+                              {isAutoMatchHighlighted && (
+                                <span className="flex-shrink-0 px-1.5 py-0.5 rounded-[3px] text-[10px] font-bold leading-tight bg-[#107e3e] text-white">
+                                  {isThai ? "จับคู่อัตโนมัติล่าสุด" : "Auto-Matched"}
+                                </span>
+                              )}
+
                               {isTempOrder && (
                                 <span className="flex-shrink-0 px-1.5 py-0.5 rounded-[3px] text-[10px] font-bold border leading-tight bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-800">
                                   {isThai ? "เบิกฉุกเฉิน (รอเลขที่ใบสั่ง)" : "Emergency Temp"}
@@ -8368,6 +9418,8 @@ export function SlitFilmManagement({
                                 className={`flex-shrink-0 px-1.5 py-0.5 rounded-[3px] text-[10px] font-bold border leading-tight ${
                                   dynamicStatus === "completed"
                                     ? "bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800"
+                                    : dynamicStatus === "ready_to_confirm"
+                                    ? "bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-300 dark:border-indigo-800"
                                     : dynamicStatus === "in_progress"
                                     ? "bg-sky-50 dark:bg-blue-950/60 text-[#075985] dark:text-blue-300 border-[#b9c9d2] dark:border-blue-800"
                                     : "bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800"
@@ -8375,6 +9427,8 @@ export function SlitFilmManagement({
                               >
                                 {dynamicStatus === "completed"
                                   ? "เบิกสำเร็จ"
+                                  : dynamicStatus === "ready_to_confirm"
+                                  ? "ครบแล้ว (รอยืนยัน)"
                                   : dynamicStatus === "in_progress"
                                   ? "กำลังเตรียม"
                                   : "รอเตรียม"}
@@ -8382,16 +9436,16 @@ export function SlitFilmManagement({
                             </div>
                           </div>
 
-                          {/* Card Header Quick Actions (SAP Fiori Compact Buttons) */}
-                          <div className="flex items-center gap-1.5 flex-shrink-0" onClick={(e) => e.stopPropagation()}>
+                          {/* Card Header Quick Actions (Compact SAP Fiori Buttons) */}
+                          <div className="flex items-center gap-1 flex-shrink-0" onClick={(e) => e.stopPropagation()}>
                             {isTempOrder && (
                               <button
                                 type="button"
                                 onClick={() => handleManualMatchTempOrder(order.orderNo)}
-                                className={FIORI_BTN_COMPACT_SECONDARY}
+                                className={OUTBOUND_BTN_COMPACT_SECONDARY}
                                 title={isThai ? "ผูกกับเลขที่ใบสั่งเบิกจริงย้อนหลัง" : "Link Real Order No"}
                               >
-                                <Zap size={12} className="text-[#087eaf] dark:text-[#38bdf8]" />
+                                <Zap size={11} className="text-[#087eaf] dark:text-[#38bdf8]" />
                                 <span>{isThai ? "ผูกใบสั่งจริง" : "Link Real Order"}</span>
                               </button>
                             )}
@@ -8405,9 +9459,9 @@ export function SlitFilmManagement({
                                 setIsOutboundCameraActive(true);
                                 setIsOutboundScannerOpen(true);
                               }}
-                              className={FIORI_BTN_COMPACT_PRIMARY}
+                              className={OUTBOUND_BTN_COMPACT_PRIMARY}
                             >
-                              <Barcode size={12} />
+                              <Barcode size={11} />
                               <span>สแกนบาร์โค้ด</span>
                             </button>
 
@@ -8417,10 +9471,10 @@ export function SlitFilmManagement({
                               e.stopPropagation();
                               setDeleteModalOrderNo(order.orderNo);
                             }}
-                            className={`${FIORI_BTN_ICON_DANGER} !h-[28px] !w-[28px]`}
+                            className={OUTBOUND_BTN_ICON_COMPACT_DANGER}
                             title="ลบใบสั่งนี้"
                           >
-                            <Trash2 size={13} />
+                            <Trash2 size={12} />
                           </button>
 
                           <button
@@ -8437,38 +9491,38 @@ export function SlitFilmManagement({
                       {/* Card Collapsible Content Body */}
                       {isExpanded && (
                         <div className="p-2 sm:p-2.5 space-y-2 bg-white dark:bg-[#111e38]">
-                          {/* Compact Details Banner: Machine, Date/Time, Batch Count & Total Weight */}
-                          <div className="p-1.5 sm:p-2 rounded-lg bg-slate-50 dark:bg-[#0c1930] border border-slate-200 dark:border-[#1e3a5f] grid grid-cols-2 sm:grid-cols-4 gap-1.5 sm:gap-2 text-[11px] sm:text-xs">
-                            <div>
-                              <span className="text-[9.5px] sm:text-[10px] text-slate-400 block uppercase font-semibold leading-tight">เครื่องจักร</span>
-                              <span className="font-mono font-bold text-amber-600 dark:text-amber-400 text-[11px] sm:text-xs">
+                          {/* Compact Details KPI Strip (Harmonized with Admin & Manpower) */}
+                          <div className="overflow-hidden rounded-[4px] border border-[#d9e0e5] dark:border-[#1e3a5f] bg-[#f7f9fb] dark:bg-[#0c1930] grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-[#e5eaee] dark:divide-[#1e3a5f]">
+                            <div className="px-2.5 py-1.5 min-w-0">
+                              <span className="text-[10px] text-[#6a6d70] dark:text-slate-400 block font-semibold leading-tight">เครื่องจักร</span>
+                              <span className="font-mono font-bold text-[#b45309] dark:text-amber-400 text-[11.5px] leading-snug">
                                 เครื่อง {order.machineId}
                               </span>
                             </div>
 
-                            <div>
-                              <span className="text-[9.5px] sm:text-[10px] text-slate-400 block uppercase font-semibold leading-tight">วันที่เวลาบันทึก</span>
-                              <span className="font-mono text-slate-700 dark:text-slate-300 text-[10.5px] sm:text-[11px]">
+                            <div className="px-2.5 py-1.5 min-w-0">
+                              <span className="text-[10px] text-[#6a6d70] dark:text-slate-400 block font-semibold leading-tight">วันที่เวลาบันทึก</span>
+                              <span className="font-mono text-[#1d2d3e] dark:text-slate-200 text-[11px] leading-snug">
                                 {order.createdDate} {order.createdAt}
                               </span>
                             </div>
 
-                            <div>
-                              <span className="text-[9.5px] sm:text-[10px] text-slate-400 block uppercase font-semibold leading-tight">จำนวน Batch</span>
-                              <span className="font-mono font-bold text-slate-800 dark:text-slate-200 text-[11px] sm:text-xs">
-                                {validItems.length} รายการ (สแกน {verifiedItems.length}/{validItems.length})
+                            <div className="px-2.5 py-1.5 min-w-0">
+                              <span className="text-[10px] text-[#6a6d70] dark:text-slate-400 block font-semibold leading-tight">จำนวน Batch</span>
+                              <span className="font-mono font-bold text-[#1d2d3e] dark:text-slate-100 text-[11.5px] leading-snug tabular-nums">
+                                {validItems.length} รายการ (สแกน {scannedItems.length}/{validItems.length})
                               </span>
                             </div>
 
-                            <div>
-                              <span className="text-[9.5px] sm:text-[10px] text-slate-400 block uppercase font-semibold leading-tight">น้ำหนักเตรียม / ยอดรวม</span>
-                              <span className="font-mono font-black text-emerald-600 dark:text-emerald-400 text-[11px] sm:text-xs">
+                            <div className="px-2.5 py-1.5 min-w-0">
+                              <span className="text-[10px] text-[#6a6d70] dark:text-slate-400 block font-semibold leading-tight">น้ำหนักเตรียม / ยอดรวม</span>
+                              <span className="font-mono font-bold text-[#107e3e] dark:text-emerald-400 text-[11.5px] leading-snug tabular-nums">
                                 {verifiedWeight.toLocaleString()} / {totalWeight.toLocaleString()} kg
                               </span>
                             </div>
                           </div>
 
-                          {/* Ultra-Compact Android Items Table (6 Columns: No., Batch, หนา x กว้าง, Req Qty, Location, Status) */}
+                          {/* Compact SAP Fiori Items Table */}
                           {(() => {
                             const totalItemsCount = validItems.length;
                             const totalPages = Math.max(1, Math.ceil(totalItemsCount / pickListItemPageSize));
@@ -8486,33 +9540,39 @@ export function SlitFilmManagement({
                             };
 
                             return (
-                              <div className="overflow-x-auto max-w-full rounded-lg border border-slate-200 dark:border-[#1e3a5f]">
-                                <table className="w-full border-collapse text-[10px] sm:text-xs whitespace-nowrap">
+                              <div className="overflow-x-auto max-w-full rounded-[4px] border border-[#d9e0e5] dark:border-[#1e3a5f]">
+                                <table className="w-full border-collapse text-[11px] sm:text-[11.5px] whitespace-nowrap">
                                   <colgroup>
-                                    <col className="w-10 sm:w-12" />
+                                    <col className="w-9 sm:w-11" />
                                     <col className="w-24 sm:w-32" />
                                     <col className="w-32 sm:w-44" />
                                     <col className="w-20 sm:w-28" />
                                     <col className="w-24 sm:w-32" />
                                     <col className="w-28 sm:w-36" />
+                                    <col className="w-28 sm:w-40" />
                                   </colgroup>
                                   <thead>
-                                    <tr className="bg-slate-100/80 dark:bg-[#0d1b33] text-slate-700 dark:text-slate-300 border-b border-slate-200 dark:border-[#1e3a5f] font-bold uppercase tracking-wider text-[10px] sm:text-xs">
-                                      <th className="!py-1.5 !px-1.5 sm:!px-2.5 !text-center align-middle">No.</th>
-                                      <th className="!py-1.5 !px-1.5 sm:!px-2.5 !text-center align-middle">Batch</th>
-                                      <th className="!py-1.5 !px-1.5 sm:!px-2.5 !text-center align-middle">
+                                    <tr className="bg-[#f7f9fb] dark:bg-[#0d1b33] text-[#5b6770] dark:text-slate-300 border-b border-[#d9e0e5] dark:border-[#1e3a5f] font-bold text-[10.5px] sm:text-[11px]">
+                                      <th className="!py-1.5 !px-2 !text-center align-middle">No.</th>
+                                      <th className="!py-1.5 !px-2 !text-center align-middle">Batch</th>
+                                      <th className="!py-1.5 !px-2 !text-center align-middle">
                                         {isThai ? "หนา x กว้าง (mm)" : "Thick x Width"}
                                       </th>
-                                      <th className="!py-1.5 !px-1.5 sm:!px-2.5 !text-right align-middle">Req Qty</th>
-                                      <th className="!py-1.5 !px-1.5 sm:!px-2.5 !text-center align-middle">Location</th>
-                                      <th className="!py-1.5 !px-1.5 sm:!px-2.5 !text-center align-middle">Status</th>
+                                      <th className="!py-1.5 !px-2 !text-right align-middle">Req Qty</th>
+                                      <th className="!py-1.5 !px-2 !text-center align-middle">Location</th>
+                                      <th className="!py-1.5 !px-2 !text-center align-middle">Status</th>
+                                      <th className="!py-1.5 !px-2 !text-left align-middle">
+                                        {isThai ? "ผู้สแกน" : "Scanned By"}
+                                      </th>
                                     </tr>
                                   </thead>
-                                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-[10px] sm:text-[11px] leading-tight">
+                                  <tbody className="divide-y divide-[#e5eaee] dark:divide-[#1e3a5f] text-[10.5px] sm:text-[11.5px] leading-tight">
                                     {paginatedValidItems.map((item, idx) => {
                                       const bKey = item.batch.trim().toUpperCase();
                                       const matchedLoc = findInboundLocation(item.batch);
-                                      const isVerified = item.status === "verified" || isItemMachineIssued(item);
+                                      const isIssued = isItemMachineIssued(item, order.orderNo);
+                                      const isConfirmedPrepared = item.status === "verified" && !isIssued;
+                                      const isScannedPendingConfirm = item.status === "scanned" && !isIssued;
                                       const rowNumber = startIndex + idx + 1;
 
                                       const sapRec = sapMasterMap.get(bKey);
@@ -8558,24 +9618,26 @@ export function SlitFilmManagement({
                                         <tr
                                           key={item.id}
                                           className={`transition-colors ${
-                                            isVerified
+                                            isIssued || isConfirmedPrepared
                                               ? "bg-emerald-50/60 dark:bg-emerald-950/20 text-slate-900 dark:text-slate-100"
+                                              : isScannedPendingConfirm
+                                              ? "bg-sky-50/60 dark:bg-sky-950/20 text-slate-900 dark:text-slate-100"
                                               : "hover:bg-slate-50 dark:hover:bg-[#152646] text-slate-800 dark:text-slate-200"
                                           }`}
                                         >
-                                          <td className="!py-1.5 !px-1.5 sm:!px-2.5 !text-center font-mono text-slate-400 align-middle">
+                                          <td className="!py-1.5 !px-2 !text-center font-mono text-slate-400 align-middle">
                                             {rowNumber}
                                           </td>
-                                          <td className="!py-1.5 !px-1.5 sm:!px-2.5 !text-center font-mono font-black text-amber-600 dark:text-amber-400 align-middle">
+                                          <td className="!py-1.5 !px-2 !text-center font-mono font-black text-amber-600 dark:text-amber-400 align-middle">
                                             {item.batch.trim()}
                                           </td>
-                                          <td className="!py-1.5 !px-1.5 sm:!px-2.5 !text-center font-mono font-semibold text-slate-700 dark:text-slate-200 align-middle">
+                                          <td className="!py-1.5 !px-2 !text-center font-mono font-semibold text-slate-700 dark:text-slate-200 align-middle">
                                             {dimensionDisplay}
                                           </td>
-                                          <td className="!py-1.5 !px-1.5 sm:!px-2.5 font-mono font-bold !text-right align-middle">
+                                          <td className="!py-1.5 !px-2 font-mono font-bold !text-right align-middle">
                                             {item.reqQty > 0 ? item.reqQty.toLocaleString() : "-"}
                                           </td>
-                                          <td className="!py-1.5 !px-1.5 sm:!px-2.5 !text-center font-mono align-middle">
+                                          <td className="!py-1.5 !px-2 !text-center font-mono align-middle">
                                             <div className="inline-flex items-center justify-center">
                                               {matchedLoc ? (
                                                 <span className="px-1.5 py-0.5 rounded text-[9.5px] sm:text-[10px] font-bold bg-cyan-100 dark:bg-cyan-950/80 text-cyan-800 dark:text-cyan-300 border border-cyan-300 dark:border-cyan-800">
@@ -8588,26 +9650,53 @@ export function SlitFilmManagement({
                                               )}
                                             </div>
                                           </td>
-                                          <td className="!py-1.5 !px-1.5 sm:!px-2.5 !text-center align-middle">
+                                          <td className="!py-1.5 !px-2 !text-center align-middle">
                                             <div className="inline-flex items-center justify-center">
-                                              {isVerified ? (
-                                                isItemMachineIssued(item) ? (
-                                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9.5px] sm:text-[10px] font-bold bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-300">
-                                                    <CheckCircle2 size={11} />
-                                                    <span>{isThai ? "จ่ายหน้าเครื่องแล้ว" : "Issued"}</span>
-                                                  </span>
-                                                ) : (
-                                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9.5px] sm:text-[10px] font-bold bg-teal-100 dark:bg-teal-900/60 text-teal-800 dark:text-teal-300">
-                                                    <Check size={11} />
-                                                    <span>{isThai ? "เตรียมแล้ว" : "Prepared"}</span>
-                                                  </span>
-                                                )
+                                              {isIssued ? (
+                                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9.5px] sm:text-[10px] font-bold bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-300">
+                                                  <CheckCircle2 size={11} />
+                                                  <span>{isThai ? "จ่ายหน้าเครื่องแล้ว" : "Issued"}</span>
+                                                </span>
+                                              ) : isConfirmedPrepared ? (
+                                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9.5px] sm:text-[10px] font-bold bg-teal-100 dark:bg-teal-900/60 text-teal-800 dark:text-teal-300">
+                                                  <Check size={11} />
+                                                  <span>{isThai ? "เตรียมแล้ว" : "Prepared"}</span>
+                                                </span>
+                                              ) : isScannedPendingConfirm ? (
+                                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9.5px] sm:text-[10px] font-bold bg-sky-100 dark:bg-sky-900/60 text-[#075985] dark:text-sky-300 border border-sky-300/70 dark:border-sky-800">
+                                                  <Clock size={11} />
+                                                  <span>{isThai ? "รอยืนยัน" : "Awaiting Confirm"}</span>
+                                                </span>
                                               ) : (
                                                 <span className="px-1.5 py-0.5 rounded text-[9.5px] sm:text-[10px] font-medium bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300">
                                                   {isThai ? "รอเตรียม" : "Pending"}
                                                 </span>
                                               )}
                                             </div>
+                                          </td>
+                                          <td className="!py-1.5 !px-2 !text-left align-middle text-[10px] sm:text-[11px] text-slate-700 dark:text-slate-300">
+                                            {item.scannedBy || item.confirmedBy || item.machineIssuedBy ? (
+                                              <div className="space-y-0.5 leading-tight">
+                                                {item.scannedBy && (
+                                                  <div className="inline-flex items-center gap-1 font-semibold text-slate-800 dark:text-slate-100">
+                                                    <User size={10} className="text-[#087eaf] dark:text-[#38bdf8] shrink-0" />
+                                                    <span>{item.scannedBy}</span>
+                                                  </div>
+                                                )}
+                                                {item.confirmedBy && item.confirmedBy !== item.scannedBy && (
+                                                  <div className="text-[9.5px] text-teal-700 dark:text-teal-300">
+                                                    {isThai ? `ยืนยัน: ${item.confirmedBy}` : `Confirmed: ${item.confirmedBy}`}
+                                                  </div>
+                                                )}
+                                                {item.machineIssuedBy && (
+                                                  <div className="text-[9.5px] text-emerald-700 dark:text-emerald-300">
+                                                    {isThai ? `จ่ายเครื่อง: ${item.machineIssuedBy}` : `Issued: ${item.machineIssuedBy}`}
+                                                  </div>
+                                                )}
+                                              </div>
+                                            ) : (
+                                              <span className="text-slate-400">-</span>
+                                            )}
                                           </td>
                                         </tr>
                                       );
@@ -8616,15 +9705,15 @@ export function SlitFilmManagement({
                                 </table>
 
                                 {/* Compact Pagination Footer for Pick List Orders Table */}
-                                <div className="px-1.5 py-1 sm:px-3 sm:py-1.5 bg-slate-50 dark:bg-[#0c1930] border-t border-slate-200 dark:border-[#1e3a5f] flex flex-nowrap items-center justify-between gap-1 sm:gap-2 text-[9.5px] sm:text-xs whitespace-nowrap overflow-x-auto">
-                                  <div className="text-slate-600 dark:text-slate-300 font-medium text-[9.5px] sm:text-[11px] whitespace-nowrap">
+                                <div className="px-2 py-1.5 sm:px-3 bg-[#f7f9fb] dark:bg-[#0c1930] border-t border-[#e5eaee] dark:border-[#1e3a5f] flex flex-nowrap items-center justify-between gap-1.5 sm:gap-2 text-[10.5px] sm:text-[11px] whitespace-nowrap overflow-x-auto">
+                                  <div className="text-[#5b6770] dark:text-slate-300 font-medium whitespace-nowrap">
                                     {isThai
                                       ? `แสดง ${totalItemsCount === 0 ? 0 : startIndex + 1}-${endIndex} จาก ${totalItemsCount}`
                                       : `${totalItemsCount === 0 ? 0 : startIndex + 1}-${endIndex} of ${totalItemsCount}`}
                                   </div>
 
-                                  <div className="flex items-center gap-1.5 sm:gap-2 flex-shrink-0">
-                                    <div className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                                    <div className="flex items-center gap-1 text-[11px] text-[#6a6d70] dark:text-slate-400">
                                       <span>{isThai ? "แถว:" : "Rows:"}</span>
                                       <select
                                         value={pickListItemPageSize}
@@ -8632,7 +9721,7 @@ export function SlitFilmManagement({
                                           setPickListItemPageSize(Number(e.target.value));
                                           setOrderPage(1);
                                         }}
-                                        className="h-[28px] px-2 !text-[12px] rounded-[4px] bg-white dark:bg-[#041029] border border-[#b9c9d2] dark:border-[#1e3a5f] text-slate-800 dark:text-slate-200 cursor-pointer focus:border-[#087eaf] focus:outline-none"
+                                        className="h-[26px] px-1.5 !text-[11px] font-medium rounded-[4px] bg-white dark:bg-[#041029] border border-[#b9c9d2] dark:border-[#1e3a5f] text-[#1d2d3e] dark:text-slate-200 cursor-pointer focus:border-[#087eaf] focus:outline-none"
                                       >
                                         <option value={5}>5</option>
                                         <option value={10}>10</option>
@@ -8645,7 +9734,7 @@ export function SlitFilmManagement({
                                         type="button"
                                         onClick={() => setOrderPage(1)}
                                         disabled={currentPage <= 1}
-                                        className={`${FIORI_BTN_ICON_SECONDARY} !h-[28px] !w-[28px]`}
+                                        className={OUTBOUND_BTN_ICON_COMPACT_SECONDARY}
                                         title={isThai ? "หน้าแรก" : "First page"}
                                       >
                                         <ChevronsLeft size={12} />
@@ -8654,13 +9743,13 @@ export function SlitFilmManagement({
                                         type="button"
                                         onClick={() => setOrderPage(currentPage - 1)}
                                         disabled={currentPage <= 1}
-                                        className={FIORI_BTN_COMPACT_SECONDARY}
+                                        className={OUTBOUND_BTN_COMPACT_SECONDARY}
                                       >
                                         <ChevronLeft size={12} />
                                         <span className="hidden sm:inline">{isThai ? "ก่อนหน้า" : "Prev"}</span>
                                       </button>
 
-                                      <div className="h-[28px] inline-flex items-center px-2.5 rounded-[4px] bg-[#edf7fb] dark:bg-[#111e38] font-mono text-[12px] font-bold text-[#075985] dark:text-[#38bdf8] border border-[#b9c9d2] dark:border-[#1e3a5f]">
+                                      <div className="h-[26px] inline-flex items-center px-2 rounded-[4px] bg-[#edf7fb] dark:bg-[#111e38] font-mono text-[11px] font-bold text-[#075985] dark:text-[#38bdf8] border border-[#b9c9d2] dark:border-[#1e3a5f]">
                                         {currentPage}/{totalPages}
                                       </div>
 
@@ -8668,7 +9757,7 @@ export function SlitFilmManagement({
                                         type="button"
                                         onClick={() => setOrderPage(currentPage + 1)}
                                         disabled={currentPage >= totalPages}
-                                        className={FIORI_BTN_COMPACT_SECONDARY}
+                                        className={OUTBOUND_BTN_COMPACT_SECONDARY}
                                       >
                                         <span className="hidden sm:inline">{isThai ? "ถัดไป" : "Next"}</span>
                                         <ChevronRight size={12} />
@@ -8677,7 +9766,7 @@ export function SlitFilmManagement({
                                         type="button"
                                         onClick={() => setOrderPage(totalPages)}
                                         disabled={currentPage >= totalPages}
-                                        className={`${FIORI_BTN_ICON_SECONDARY} !h-[28px] !w-[28px]`}
+                                        className={OUTBOUND_BTN_ICON_COMPACT_SECONDARY}
                                         title={isThai ? "หน้าสุดท้าย" : "Last page"}
                                       >
                                         <ChevronsRight size={12} />
@@ -8690,34 +9779,47 @@ export function SlitFilmManagement({
                           })()}
 
                           {/* Compact Footer Action Bar for Order */}
-                          <div className="p-2.5 rounded-[4px] bg-[#f5f7fa] dark:bg-[#0c1930] border border-[#b9c9d2] dark:border-[#1e3a5f] flex flex-wrap items-center justify-between gap-2">
-                            <div className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                              <span>{isThai ? "ยอดรวมเตรียมแล้ว: " : "Verified Weight: "}</span>
-                              <span className="font-mono text-[#107e3e] dark:text-emerald-400 font-extrabold text-sm ml-1">
+                          <div className="px-2.5 py-1.5 rounded-[4px] bg-[#f7f9fb] dark:bg-[#0c1930] border border-[#d9e0e5] dark:border-[#1e3a5f] flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-[11.5px] font-semibold text-[#5b6770] dark:text-slate-300">
+                              <span>
+                                {isOrderConfirmed
+                                  ? isThai
+                                    ? "ยอดรวมเตรียมแล้ว: "
+                                    : "Verified Weight: "
+                                  : isThai
+                                  ? "ยอดรวมที่สแกน: "
+                                  : "Scanned Weight: "}
+                              </span>
+                              <span className="font-mono text-[#107e3e] dark:text-emerald-400 font-bold text-[12.5px] ml-1 tabular-nums">
                                 {verifiedWeight.toLocaleString()} kg
                               </span>
-                              <span className="text-slate-500 dark:text-slate-400 text-xs ml-1">
-                                ({verifiedItems.length}/{validItems.length} Batch)
+                              <span className="text-[#6a6d70] dark:text-slate-400 text-[11px] ml-1 font-mono tabular-nums">
+                                ({scannedItems.length}/{validItems.length} Batch)
                               </span>
                             </div>
 
-                            <div className="flex items-center gap-2 ml-auto">
-                              {scannedCount === totalCount && totalCount > 0 ? (
+                            <div className="flex items-center gap-1.5 ml-auto">
+                              {isOrderConfirmed ? (
+                                <span className="inline-flex h-[28px] items-center gap-1 px-2.5 rounded-[4px] text-[11px] font-bold bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800">
+                                  <CheckCircle2 size={13} />
+                                  <span>{isThai ? "ยืนยันเตรียมเบิกแล้ว" : "Confirmed Prepared"}</span>
+                                </span>
+                              ) : scannedCount === totalCount && totalCount > 0 ? (
                                 <button
                                   type="button"
                                   onClick={() => handleConfirmOutboundFinal(order.orderNo)}
-                                  className={FIORI_BTN_SUCCESS}
+                                  className={OUTBOUND_BTN_HEADER_SUCCESS}
                                 >
-                                  <CheckCircle2 size={14} />
+                                  <CheckCircle2 size={13} />
                                   <span>{isThai ? "ครบตามจำนวน/ยืนยัน" : "Completed / Confirm"}</span>
                                 </button>
                               ) : (
                                 <button
                                   type="button"
                                   onClick={() => handleSaveOutboundDraft(order.orderNo)}
-                                  className={FIORI_BTN_SECONDARY}
+                                  className={OUTBOUND_BTN_HEADER_SECONDARY}
                                 >
-                                  <Save size={14} />
+                                  <Save size={13} />
                                   <span>{isThai ? "บันทึกไว้ก่อน" : "Save Draft"}</span>
                                 </button>
                               )}
@@ -8730,7 +9832,7 @@ export function SlitFilmManagement({
                 })}
               </div>
             ) : (
-              <div className="p-6 text-center text-slate-400 text-xs">
+              <div className="p-5 text-center text-[#6a6d70] dark:text-slate-400 text-[11.5px]">
                 <span className="sm:hidden">
                   {isThai ? "ยังไม่มีใบสั่งเบิกในเครื่องจักรนี้" : "No pick list orders for this machine."}
                 </span>
@@ -8739,6 +9841,7 @@ export function SlitFilmManagement({
                 </span>
               </div>
             )}
+            </div>
           </div>
         </section>
       )}
@@ -9006,6 +10109,7 @@ export function SlitFilmManagement({
                                       <col className="w-20 sm:w-28" />
                                       <col className="w-20 sm:w-28" />
                                       <col className="w-24 sm:w-36" />
+                                      <col className="w-32 sm:w-44" />
                                     </colgroup>
                                     <thead className="bg-slate-100 dark:bg-[#152646] text-slate-700 dark:text-slate-300 font-bold uppercase tracking-wider text-[10px] sm:text-[11px] border-b border-slate-200 dark:border-[#1e3a5f]">
                                       <tr>
@@ -9015,6 +10119,9 @@ export function SlitFilmManagement({
                                         <th className="!py-2 !px-1.5 sm:!p-2.5 sm:!px-3 !text-center whitespace-nowrap">{isThai ? "หน้ากว้าง" : "Width"}</th>
                                         <th className="!py-2 !px-1.5 sm:!p-2.5 sm:!px-3 !text-center whitespace-nowrap">Req Qty</th>
                                         <th className="!py-2 !px-1.5 sm:!p-2.5 sm:!px-3 !text-center whitespace-nowrap">Status</th>
+                                        <th className="!py-2 !px-1.5 sm:!p-2.5 sm:!px-3 !text-left whitespace-nowrap">
+                                          {isThai ? "ผู้สแกน / ผู้จ่าย" : "Scanned / Issued By"}
+                                        </th>
                                       </tr>
                                     </thead>
                                     <tbody className="divide-y divide-slate-200 dark:divide-[#1e3a5f]">
@@ -9107,6 +10214,41 @@ export function SlitFilmManagement({
                                                   {isThai ? "รอเตรียม" : "Pending Prep"}
                                                 </span>
                                               )}
+                                            </td>
+                                            <td className="!py-2 !px-1.5 sm:!p-2.5 sm:!px-3 !text-left whitespace-nowrap text-[10px] sm:text-[11px]">
+                                              {(() => {
+                                                const prepActor = item.scannedBy || order.confirmedBy;
+                                                const issueActor =
+                                                  item.machineIssuedBy ||
+                                                  (isIssuedAtMachine ? outRec?.scannedBy : undefined);
+                                                if (!prepActor && !issueActor) {
+                                                  return (
+                                                    <span className="text-slate-400 dark:text-slate-500">
+                                                      -
+                                                    </span>
+                                                  );
+                                                }
+                                                return (
+                                                  <div className="flex flex-col gap-0.5 leading-tight">
+                                                    {prepActor && (
+                                                      <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 font-medium">
+                                                        <User size={10} className="text-blue-500 shrink-0" />
+                                                        <span>
+                                                          {isThai ? "เตรียม:" : "Prep:"} {prepActor}
+                                                        </span>
+                                                      </span>
+                                                    )}
+                                                    {issueActor && (
+                                                      <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-semibold">
+                                                        <User size={10} className="text-emerald-500 shrink-0" />
+                                                        <span>
+                                                          {isThai ? "จ่าย:" : "Issued:"} {issueActor}
+                                                        </span>
+                                                      </span>
+                                                    )}
+                                                  </div>
+                                                );
+                                              })()}
                                             </td>
                                           </tr>
                                         );
@@ -10320,13 +11462,16 @@ export function SlitFilmManagement({
                     <th className="!px-2 !py-2 md:!py-1 md:!px-1.5 text-xs font-semibold uppercase tracking-wider whitespace-nowrap text-blue-700 dark:text-blue-400">
                       Location
                     </th>
+                    <th className="hidden md:table-cell py-1 px-1.5 text-xs font-semibold uppercase tracking-wider whitespace-nowrap text-slate-700 dark:text-slate-200">
+                      {isThai ? "ผู้สแกน" : "Scanned By"}
+                    </th>
                     <th className="!px-2 !py-2 md:!py-1 md:!px-1.5 text-xs font-semibold uppercase tracking-wider whitespace-nowrap text-center">จัดการ</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {paginatedList.length === 0 ? (
                     <tr>
-                      <td colSpan={13} className="!py-6 !px-3 md:!py-4 text-center text-slate-400 dark:text-slate-500 whitespace-normal md:whitespace-nowrap">
+                      <td colSpan={14} className="!py-6 !px-3 md:!py-4 text-center text-slate-400 dark:text-slate-500 whitespace-normal md:whitespace-nowrap">
                         <div className="flex flex-col items-center justify-center gap-1.5">
                           <Disc size={24} className="text-slate-300 dark:text-slate-600 animate-pulse" />
                           <div className="font-semibold text-xs">
@@ -10491,7 +11636,7 @@ export function SlitFilmManagement({
                             )}
                           </td>
 
-                          {/* 11. Location + Mobile grouped Prev Location */}
+                          {/* 11. Location + Mobile grouped Prev Location & Scanned By */}
                           <td className="!px-2 !py-2 md:!py-0 md:!px-1 whitespace-nowrap align-middle">
                             <span className="px-1.5 py-0.5 md:px-1 md:py-0 rounded bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 font-mono font-bold text-xs md:text-[11px] leading-none inline-block">
                               {row.location}
@@ -10500,6 +11645,24 @@ export function SlitFilmManagement({
                               <div className="md:hidden mt-0.5 text-[10px] font-mono text-amber-700 dark:text-amber-400">
                                 {isThai ? "เดิม:" : "Prev:"} {prevLoc}
                               </div>
+                            )}
+                            {row.scannedBy && (
+                              <div className="md:hidden mt-0.5 text-[10px] text-slate-600 dark:text-slate-300 flex items-center gap-0.5">
+                                <User size={9} className="text-[#087eaf] dark:text-[#38bdf8] shrink-0" />
+                                <span>{row.scannedBy}</span>
+                              </div>
+                            )}
+                          </td>
+
+                          {/* 11b. ผู้สแกน (Scanned By) - Desktop */}
+                          <td className="hidden md:table-cell py-0 px-1.5 whitespace-nowrap align-middle text-[11px] text-slate-700 dark:text-slate-200">
+                            {row.scannedBy ? (
+                              <span className="inline-flex items-center gap-1 font-semibold">
+                                <User size={11} className="text-[#087eaf] dark:text-[#38bdf8] shrink-0" />
+                                <span>{row.scannedBy}</span>
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">-</span>
                             )}
                           </td>
 
@@ -12708,6 +13871,16 @@ export function SlitFilmManagement({
               </div>
 
               <div className="p-2.5 rounded bg-slate-50 dark:bg-[#0c1930] border border-slate-200 dark:border-[#1e3a5f] sm:col-span-2">
+                <span className="font-semibold text-slate-500 dark:text-slate-400 block mb-0.5">
+                  {isThai ? "ผู้สแกน / ผู้ทำรายการ" : "Scanned By / Operator"}
+                </span>
+                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
+                  <User size={13} className="text-[#087eaf] dark:text-[#38bdf8]" />
+                  <span>{selectedRecord.scannedBy || "-"}</span>
+                </span>
+              </div>
+
+              <div className="p-2.5 rounded bg-slate-50 dark:bg-[#0c1930] border border-slate-200 dark:border-[#1e3a5f] sm:col-span-2">
                 <span className="font-semibold text-slate-500 dark:text-slate-400 block mb-0.5">{isThai ? "รายละเอียดสินค้า (Description)" : "Description"}</span>
                 {selectedRecord.hasSapData === false ? (
                   <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800">รอข้อมูล SAP</span>
@@ -13286,7 +14459,7 @@ export function SlitFilmManagement({
                   {isThai ? "สถานะการสแกน:" : "Progress:"}
                 </span>
                 <span className="font-bold text-[#075985] dark:text-[#38bdf8] text-xs">
-                  {activePickListOrder.items.filter((i) => i.status === "verified").length} / {activePickListOrder.items.length} {isThai ? "รายการสำเร็จ" : "verified"}
+                  {activePickListOrder.items.filter((i) => i.status === "verified" || i.status === "scanned").length} / {activePickListOrder.items.length} {isThai ? "รายการที่สแกน" : "scanned"}
                 </span>
               </div>
 
@@ -13333,7 +14506,7 @@ export function SlitFilmManagement({
                     </thead>
                     <tbody className="divide-y divide-slate-200 dark:divide-[#1e3a5f]">
                       {activePickListOrder.items.map((item) => {
-                        const isVerified = item.status === "verified";
+                        const isVerified = item.status === "verified" || item.status === "scanned";
                         return (
                           <tr
                             key={item.id}

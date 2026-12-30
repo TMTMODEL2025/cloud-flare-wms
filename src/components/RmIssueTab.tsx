@@ -139,7 +139,20 @@ interface ResolvedIssueTarget {
 }
 
 function normalizeScanCode(raw: string): string {
-  const cleaned = cleanBarcode(raw || "")
+  let rawClean = String(raw || "")
+    .replace(/[\x00-\x1F\x7F\u00A0\u200B-\u200D\uFEFF]/g, "")
+    .trim()
+    .toUpperCase();
+  if (rawClean.startsWith("*") && rawClean.endsWith("*") && rawClean.length > 2) {
+    rawClean = rawClean.slice(1, -1).trim();
+  }
+  if (/[*|;,]/.test(rawClean)) {
+    const firstSegment = rawClean.split(/[*|;,]/)[0].trim();
+    if (/^0*10\d{6,14}$/.test(firstSegment) || /^\d{10}$/.test(firstSegment)) {
+      rawClean = firstSegment;
+    }
+  }
+  const cleaned = cleanBarcode(rawClean)
     .replace(/[\x00-\x1F\x7F\u200B-\u200D\uFEFF]/g, "")
     .trim()
     .toUpperCase();
@@ -1323,8 +1336,8 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
                 <Camera size={13} className="text-[#38bdf8] shrink-0" />
                 <span>
                   {isThai
-                    ? "สแกนบาร์โค้ด Batch / BAHCH HU"
-                    : "Scan Batch / BAHCH HU Barcode"}
+                    ? "สแกน QR Code / บาร์โค้ด Batch / BAHCH HU"
+                    : "Scan Batch / BAHCH HU QR / Barcode"}
                 </span>
               </span>
               <span className="text-[10px] font-mono text-amber-300/90">
@@ -1335,6 +1348,9 @@ export const RmIssueTab: React.FC<RmIssueTabProps> = ({
               onScan={handleCameraScan}
               onClose={() => setShowCameraScanner(false)}
               isThai={isThai}
+              barcodeOnly={false}
+              allowQrAndBarcode={true}
+              preserveFullCode={true}
               compactTopLayout={true}
             />
           </div>
