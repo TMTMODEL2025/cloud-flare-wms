@@ -27,6 +27,7 @@ export interface CameraBarcodeScannerProps {
   placeholderText?: string;
   barcodeOnly?: boolean;
   compactTopLayout?: boolean;
+  preserveFullCode?: boolean;
 }
 
 // 1D and 2D barcode formats strictly used in industrial warehouse operations
@@ -79,6 +80,7 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
   isThai = true,
   barcodeOnly = false,
   compactTopLayout = false,
+  preserveFullCode = false,
 }) => {
   const containerId = useRef(`barcode-reader-${Math.random().toString(36).substring(2, 9)}`).current;
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -95,6 +97,10 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
   const lastScanTimeRef = useRef<number>(0);
   const rafIdRef = useRef<number | null>(null);
   const lastScannedRef = useRef<{ text: string; time: number }>({ text: "", time: 0 });
+  const onScanRef = useRef(onScan);
+  useEffect(() => {
+    onScanRef.current = onScan;
+  }, [onScan]);
 
   const [isScanning, setIsScanning] = useState(false);
   const [isNativeMode, setIsNativeMode] = useState<boolean>(true);
@@ -147,7 +153,20 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
   // Safe handler when a barcode is detected (with cooldown & validation)
   const handleDetectedCode = useCallback(
     (raw: string) => {
-      const cleaned = cleanBarcode(raw);
+      let cleaned: string;
+      if (preserveFullCode) {
+        cleaned = String(raw || "")
+          .replace(/[\x00-\x1F\x7F\u00A0\u200B-\u200D\uFEFF]/g, "")
+          .replace(/[\r\n\t]+/g, "")
+          .trim()
+          .toUpperCase()
+          .replace(/^\][A-Z0-9]{2,3}/i, "");
+        if (cleaned.startsWith("*") && cleaned.endsWith("*") && cleaned.length > 2) {
+          cleaned = cleaned.slice(1, -1).trim();
+        }
+      } else {
+        cleaned = cleanBarcode(raw);
+      }
       if (!cleaned) return;
 
       const now = Date.now();
@@ -167,9 +186,9 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
         } catch {}
       }
 
-      onScan(cleaned);
+      onScanRef.current(cleaned);
     },
-    [onScan]
+    [preserveFullCode]
   );
 
   // Frame processing loop for Native BarcodeDetector

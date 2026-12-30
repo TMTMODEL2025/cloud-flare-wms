@@ -1,5 +1,5 @@
-export const APP_VERSION = "v2.78.32";
+export const APP_VERSION = "v2.78.34";
 export const APP_BUILD_LABEL =
-  "v2.78.32 (RM Issue: Match Batchless Raw Material Staging Plan Rows with Stock & Deduct Plan Qty)";
+  "v2.78.34 (RM Inbound: Compact 2-Line Mobile List View for Internal Batch, Internal HU & External)";
 export const APP_UPDATED_DATE = "29/12/2026";
 

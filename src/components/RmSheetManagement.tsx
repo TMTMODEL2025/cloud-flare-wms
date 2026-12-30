@@ -829,8 +829,14 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     );
   };
 
-  // Build fast O(1) lookup maps by Batch, BATCH HU, and Material No.
-  const { sapByBatch, sapByHu, sapByMaterialNo, knownSapMaterialNos } = useMemo(() => {
+  // Build fast O(1) lookup maps by Batch, BATCH HU, and Material No. (plus fallback from all SAP & Staging)
+  const {
+    sapByBatch,
+    sapByHu,
+    sapByMaterialNo,
+    sapByAnyMaterialNo,
+    knownSapMaterialNos,
+  } = useMemo(() => {
     const cleanKey = (val: string | undefined | null) =>
       String(val || "")
         .replace(/[\x00-\x1F\x7F\u00A0\u200B-\u200D\uFEFF]/g, "")
@@ -839,32 +845,95 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     const byBatch = new Map<string, RmSapMasterItem>();
     const byHu = new Map<string, RmSapMasterItem>();
     const byMaterialNo = new Map<string, RmSapMasterItem[]>();
+    const byAnyMaterialNo = new Map<string, RmSapMasterItem[]>();
     const matSet = new Set<string>();
     rmSapItems.forEach((item) => {
       const normBatch = cleanKey(item.batch);
       const normHu = cleanKey(item.batchHu);
+      const canonicalHu = normHu ? normalizeRmHuCandidate(normHu) : "";
       if (normBatch) {
         byBatch.set(normBatch, item);
       }
       if (normHu) {
         byHu.set(normHu, item);
       }
+      if (canonicalHu && canonicalHu !== normHu) {
+        byHu.set(canonicalHu, item);
+      }
       const isBatchSap = (item.sapType || (item.batchHu ? "bundle" : "batch")) === "batch";
       const normMat = cleanKey(item.materialNo);
-      if (isBatchSap && normMat && normMat !== "-") {
-        const list = byMaterialNo.get(normMat) || [];
-        list.push(item);
-        byMaterialNo.set(normMat, list);
-        matSet.add(normMat);
+      if (normMat && normMat !== "-") {
+        const anyList = byAnyMaterialNo.get(normMat) || [];
+        anyList.push(item);
+        byAnyMaterialNo.set(normMat, anyList);
+        if (isBatchSap) {
+          const list = byMaterialNo.get(normMat) || [];
+          list.push(item);
+          byMaterialNo.set(normMat, list);
+          matSet.add(normMat);
+        }
       }
     });
     return {
       sapByBatch: byBatch,
       sapByHu: byHu,
       sapByMaterialNo: byMaterialNo,
+      sapByAnyMaterialNo: byAnyMaterialNo,
       knownSapMaterialNos: Array.from(matSet).sort((a, b) => a.localeCompare(b)),
     };
   }, [rmSapItems]);
+
+  // Fallback dimension lookup from Production Staging Plans (e.g. Raw Material / Batch / HU not yet in SAP Master)
+  const stagingSpecByCode = useMemo(() => {
+    const map = new Map<
+      string,
+      { thickness: string; width: string; length: string; grade: string; description: string }
+    >();
+    const cleanDim = (v: string | undefined) => {
+      const s = String(v || "").trim();
+      return s && s !== "-" ? s : "";
+    };
+    rmStagingOrders.forEach((order) => {
+      (order.items || []).forEach((it) => {
+        const t = cleanDim(it.thickness);
+        const w = cleanDim(it.width);
+        const l = cleanDim(it.length);
+        if (!t || !w || !l) return;
+        const spec = {
+          thickness: t,
+          width: w,
+          length: l,
+          grade: cleanDim(it.grade) || "-",
+          description: cleanDim(it.description) || "-",
+        };
+        const keys = [
+          it.rawMaterial,
+          it.materialNo,
+          it.batch,
+          it.batchHu,
+          it.batchHu ? normalizeRmHuCandidate(it.batchHu) : "",
+        ];
+        keys.forEach((rawK) => {
+          const k = String(rawK || "")
+            .replace(/[\x00-\x1F\x7F\u00A0\u200B-\u200D\uFEFF]/g, "")
+            .trim()
+            .toUpperCase();
+          if (k && k !== "-" && !map.has(k)) {
+            map.set(k, spec);
+          }
+        });
+      });
+    });
+    return map;
+  }, [rmStagingOrders]);
+
+  const pickValidRmDim = (...candidates: Array<string | undefined | null>): string => {
+    for (const item of candidates) {
+      const cleaned = String(item ?? "").trim();
+      if (cleaned && cleaned !== "-") return cleaned;
+    }
+    return "";
+  };
 
   // ============================================================================
   // Tab 1 State: +รับเข้า (Inbound)
@@ -891,6 +960,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
   const [externalQtyInput, setExternalQtyInput] = useState<string>("");
   const [externalWeightInput, setExternalWeightInput] = useState<string>("");
   const [isInboundCameraOpen, setIsInboundCameraOpen] = useState<boolean>(false);
+  const [isInboundSaving, setIsInboundSaving] = useState<boolean>(false);
 
   const knownExternalVendors = useMemo(() => {
     if (activeMode !== "inbound") return [];
@@ -992,9 +1062,28 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       activeBatchRecs.length === 0 ? issuedBatchStockMap.get(code) : undefined;
 
     const refRec = existingRec || otherLocationRecs[0] || issuedRec;
-    const certThickness = sapMatch?.certThickness || refRec?.certThickness || "";
-    const width = sapMatch?.width || refRec?.width || "";
-    const length = sapMatch?.length || refRec?.length || "";
+    const resolvedDescription =
+      pickValidRmDim(sapMatch?.description, refRec?.description) || "-";
+    const parsedDims = parseMaterialDescriptionDimensions(resolvedDescription);
+    const stagingSpec = stagingSpecByCode.get(code);
+    const certThickness = pickValidRmDim(
+      sapMatch?.certThickness,
+      refRec?.certThickness,
+      parsedDims.thickness,
+      stagingSpec?.thickness
+    );
+    const width = pickValidRmDim(
+      sapMatch?.width,
+      refRec?.width,
+      parsedDims.width,
+      stagingSpec?.width
+    );
+    const length = pickValidRmDim(
+      sapMatch?.length,
+      refRec?.length,
+      parsedDims.length,
+      stagingSpec?.length
+    );
 
     // หากยังไม่มีรายการ active ที่ Location นี้เลย ให้ถือว่าสต๊อกเดิมของ Location นี้เป็น 0 (แยกกองตาม Location ไม่ดึงยอดจากกองอื่นหรือ SAP มารวม)
     if (!existingRec) {
@@ -1003,8 +1092,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         certThickness,
         width,
         length,
-        grade: sapMatch?.grade || refRec?.grade || "-",
-        description: sapMatch?.description || refRec?.description || "-",
+        grade: pickValidRmDim(sapMatch?.grade, refRec?.grade, stagingSpec?.grade) || "-",
+        description:
+          resolvedDescription !== "-" ? resolvedDescription : stagingSpec?.description || "-",
         materialNo: sapMatch?.materialNo || refRec?.materialNo || "-",
         storageLocation:
           sapMatch?.storageLocation || refRec?.storageLocation || "2A06",
@@ -1071,7 +1161,11 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     targetLocation?: string,
     preferredBatch?: string
   ) => {
-    const code = rawCode.trim().toUpperCase();
+    const code = rawCode
+      .replace(/[\x00-\x1F\x7F\u00A0\u200B-\u200D\uFEFF]/g, "")
+      .trim()
+      .toUpperCase();
+    const canonicalHuCode = normalizeRmHuCandidate(code);
     const cleanTargetLoc = (targetLocation || "").trim().toUpperCase();
     const cleanPrefBatch = (preferredBatch || "").trim().toUpperCase();
     if (!code) {
@@ -1095,13 +1189,28 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     }
 
     const sapMatches = sapByMaterialNo.get(code) || [];
-    const fallbackSapByBatch = sapMatches.length === 0 ? sapByBatch.get(code) : undefined;
+    const fallbackSapByAnyMat =
+      sapMatches.length === 0 ? sapByAnyMaterialNo.get(code) || [] : [];
+    const fallbackSapByBatch =
+      sapMatches.length === 0 && fallbackSapByAnyMat.length === 0
+        ? sapByBatch.get(code) ||
+          sapByHu.get(code) ||
+          (canonicalHuCode ? sapByHu.get(canonicalHuCode) : undefined)
+        : undefined;
     const effectiveSapList =
-      sapMatches.length > 0 ? sapMatches : fallbackSapByBatch ? [fallbackSapByBatch] : [];
+      sapMatches.length > 0
+        ? sapMatches
+        : fallbackSapByAnyMat.length > 0
+        ? fallbackSapByAnyMat
+        : fallbackSapByBatch
+        ? [fallbackSapByBatch]
+        : [];
 
     const resolvedMaterialNo =
       sapMatches.length > 0
         ? (sapMatches[0].materialNo || code).trim().toUpperCase()
+        : fallbackSapByAnyMat.length > 0
+        ? (fallbackSapByAnyMat[0].materialNo || code).trim().toUpperCase()
         : fallbackSapByBatch?.materialNo && fallbackSapByBatch.materialNo !== "-"
         ? fallbackSapByBatch.materialNo.trim().toUpperCase()
         : code;
@@ -1111,7 +1220,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       if (r.internalSubMode === "bundle" || r.status === "issued") return false;
       const rMat = (r.materialNo || "").trim().toUpperCase();
       const rBatch = (r.batch || "").trim().toUpperCase();
-      if (sapMatches.length > 0 || !fallbackSapByBatch) {
+      if (sapMatches.length > 0 || fallbackSapByAnyMat.length > 0 || !fallbackSapByBatch) {
         return rMat === resolvedMaterialNo || (rMat === "-" && rBatch === code);
       }
       return rBatch === code;
@@ -1175,10 +1284,62 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           )
         : undefined;
 
+    // Fallback stock record (including bundle records) if needed solely for dimension/spec resolution
+    const anyStockSpecRec =
+      existingRec ||
+      otherLocationRecs[0] ||
+      issuedRec ||
+      rmStock.find(
+        (r) =>
+          (r.materialNo || "").trim().toUpperCase() === resolvedMaterialNo ||
+          (r.batch || "").trim().toUpperCase() === code
+      );
+    const sapWithDims = effectiveSapList.find(
+      (it) =>
+        pickValidRmDim(it.certThickness) &&
+        pickValidRmDim(it.width) &&
+        pickValidRmDim(it.length)
+    );
+    const stagingSpec =
+      stagingSpecByCode.get(resolvedMaterialNo) ||
+      stagingSpecByCode.get(code) ||
+      (resolvedBatch ? stagingSpecByCode.get(resolvedBatch) : undefined);
+
     const refRec = existingRec || otherLocationRecs[0] || issuedRec;
-    const certThickness = sapMatch?.certThickness || refRec?.certThickness || "";
-    const width = sapMatch?.width || refRec?.width || "";
-    const length = sapMatch?.length || refRec?.length || "";
+    const resolvedDescription =
+      pickValidRmDim(
+        sapMatch?.description,
+        sapWithDims?.description,
+        refRec?.description,
+        anyStockSpecRec?.description,
+        stagingSpec?.description
+      ) || "-";
+    const parsedDims = parseMaterialDescriptionDimensions(resolvedDescription);
+
+    const certThickness = pickValidRmDim(
+      sapMatch?.certThickness,
+      sapWithDims?.certThickness,
+      refRec?.certThickness,
+      anyStockSpecRec?.certThickness,
+      parsedDims.thickness,
+      stagingSpec?.thickness
+    );
+    const width = pickValidRmDim(
+      sapMatch?.width,
+      sapWithDims?.width,
+      refRec?.width,
+      anyStockSpecRec?.width,
+      parsedDims.width,
+      stagingSpec?.width
+    );
+    const length = pickValidRmDim(
+      sapMatch?.length,
+      sapWithDims?.length,
+      refRec?.length,
+      anyStockSpecRec?.length,
+      parsedDims.length,
+      stagingSpec?.length
+    );
 
     if (!existingRec) {
       return {
@@ -1186,8 +1347,15 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         certThickness,
         width,
         length,
-        grade: sapMatch?.grade || refRec?.grade || "-",
-        description: sapMatch?.description || refRec?.description || "-",
+        grade:
+          pickValidRmDim(
+            sapMatch?.grade,
+            sapWithDims?.grade,
+            refRec?.grade,
+            anyStockSpecRec?.grade,
+            stagingSpec?.grade
+          ) || "-",
+        description: resolvedDescription,
         materialNo: resolvedMaterialNo,
         resolvedBatch,
         storageLocation: sapMatch?.storageLocation || refRec?.storageLocation || "2A06",
@@ -1252,7 +1420,11 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
 
   // Helper: ตรวจสอบยอดคงเหลือปัจจุบันในหน้า "สต๊อก Bundle" สำหรับรหัส BAHCH HU ที่สแกน
   const getBundleCurrentStockInfo = (rawCode: string, fallbackBatch?: string) => {
-    const code = rawCode.trim().toUpperCase();
+    const rawUpper = rawCode
+      .replace(/[\x00-\x1F\x7F\u00A0\u200B-\u200D\uFEFF]/g, "")
+      .trim()
+      .toUpperCase();
+    const code = normalizeRmHuCandidate(rawUpper) || rawUpper;
     const cleanFallbackBatch = (fallbackBatch || "").trim().toUpperCase();
     if (!code && !cleanFallbackBatch) {
       return {
@@ -1273,53 +1445,76 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
 
     const sapMatch =
       (code ? sapByHu.get(code) || sapByBatch.get(code) : undefined) ||
+      (rawUpper && rawUpper !== code
+        ? sapByHu.get(rawUpper) || sapByBatch.get(rawUpper)
+        : undefined) ||
       (cleanFallbackBatch ? sapByBatch.get(cleanFallbackBatch) : undefined);
 
+    const matchesHuRecord = (r: RmStockRecord) => {
+      const recHu = r.batchHu ? r.batchHu.trim().toUpperCase() : "";
+      const recCanonicalHu = recHu ? normalizeRmHuCandidate(recHu) : "";
+      const recBatch = (r.batch || "").trim().toUpperCase();
+      return Boolean(
+        (code &&
+          (recHu === code ||
+            recCanonicalHu === code ||
+            r.id === `RM-HU-${code}` ||
+            (rawUpper && (recHu === rawUpper || r.id === `RM-HU-${rawUpper}`)))) ||
+          (cleanFallbackBatch && recBatch === cleanFallbackBatch) ||
+          (sapMatch?.batch && recBatch === sapMatch.batch.trim().toUpperCase())
+      );
+    };
+
     const existingRec = rmStock.find(
-      (r) =>
-        r.internalSubMode === "bundle" &&
-        r.status !== "issued" &&
-        ((code && r.batchHu && r.batchHu.trim().toUpperCase() === code) ||
-          (code && r.id === `RM-HU-${code}`) ||
-          (cleanFallbackBatch && r.batch.trim().toUpperCase() === cleanFallbackBatch))
+      (r) => r.internalSubMode === "bundle" && r.status !== "issued" && matchesHuRecord(r)
     );
     const issuedRec = !existingRec
       ? rmStock.find(
-          (r) =>
-            r.internalSubMode === "bundle" &&
-            r.status === "issued" &&
-            ((code && r.batchHu && r.batchHu.trim().toUpperCase() === code) ||
-              (code && r.id === `RM-HU-${code}`) ||
-              (cleanFallbackBatch && r.batch.trim().toUpperCase() === cleanFallbackBatch))
+          (r) => r.internalSubMode === "bundle" && r.status === "issued" && matchesHuRecord(r)
         )
       : undefined;
 
+    const stagingSpec =
+      stagingSpecByCode.get(code) ||
+      (rawUpper && rawUpper !== code ? stagingSpecByCode.get(rawUpper) : undefined) ||
+      (sapMatch?.batch
+        ? stagingSpecByCode.get(sapMatch.batch.trim().toUpperCase())
+        : undefined) ||
+      (sapMatch?.materialNo
+        ? stagingSpecByCode.get(sapMatch.materialNo.trim().toUpperCase())
+        : undefined) ||
+      (cleanFallbackBatch ? stagingSpecByCode.get(cleanFallbackBatch) : undefined);
+
     const description =
-      sapMatch?.description && sapMatch.description !== "-"
-        ? sapMatch.description
-        : existingRec?.description && existingRec.description !== "-"
-        ? existingRec.description
-        : issuedRec?.description && issuedRec.description !== "-"
-        ? issuedRec.description
-        : "-";
+      pickValidRmDim(
+        sapMatch?.description,
+        existingRec?.description,
+        issuedRec?.description,
+        stagingSpec?.description
+      ) || "-";
 
     const parsedDims = parseMaterialDescriptionDimensions(description);
-    const pickDim = (a?: string, b?: string, c?: string) => {
-      const candidates = [a, b, c];
-      for (const item of candidates) {
-        const cleaned = (item || "").trim();
-        if (cleaned && cleaned !== "-") return cleaned;
-      }
-      return "";
-    };
-
-    const certThickness = pickDim(
+    const certThickness = pickValidRmDim(
       sapMatch?.certThickness,
-      existingRec?.certThickness || issuedRec?.certThickness,
-      parsedDims.thickness
+      existingRec?.certThickness,
+      issuedRec?.certThickness,
+      parsedDims.thickness,
+      stagingSpec?.thickness
     );
-    const width = pickDim(sapMatch?.width, existingRec?.width || issuedRec?.width, parsedDims.width);
-    const length = pickDim(sapMatch?.length, existingRec?.length || issuedRec?.length, parsedDims.length);
+    const width = pickValidRmDim(
+      sapMatch?.width,
+      existingRec?.width,
+      issuedRec?.width,
+      parsedDims.width,
+      stagingSpec?.width
+    );
+    const length = pickValidRmDim(
+      sapMatch?.length,
+      existingRec?.length,
+      issuedRec?.length,
+      parsedDims.length,
+      stagingSpec?.length
+    );
 
     if (!existingRec && issuedRec) {
       return {
@@ -1402,23 +1597,6 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     };
   };
 
-  const computeBundleAddedWeightKg = (
-    addedQty: number,
-    certThickness: string | number | undefined,
-    width: string | number | undefined,
-    length: string | number | undefined,
-    existingQty: number,
-    existingWeightKg: number
-  ): number => {
-    if (addedQty <= 0) return 0;
-    const formulaWeight = calculateRmFormulaWeightKg(addedQty, certThickness, width, length);
-    if (formulaWeight > 0) return formulaWeight;
-    if (existingQty > 0 && existingWeightKg > 0) {
-      return Number(((existingWeightKg / existingQty) * addedQty).toFixed(3));
-    }
-    return 0;
-  };
-
   // Resolve active SAP/Stock spec & existing stock in หน้าสต๊อก for current typed/scanned barcode & location
   const activeInboundSpec = useMemo(() => {
     const code = inboundBarcodeInput.trim().toUpperCase();
@@ -1489,6 +1667,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     sapByBatch,
     sapByHu,
     sapByMaterialNo,
+    sapByAnyMaterialNo,
+    stagingSpecByCode,
     rmStock,
   ]);
 
@@ -1528,23 +1708,46 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     return { addedQty, addedWeightKg };
   };
 
-  const autoCalculatedInboundWeight = useMemo(() => {
-    const qty = parseFloat(inboundQtyInput.replace(/,/g, "")) || 0;
-    if (inboundCategory === "internal" && internalSubMode === "bundle") {
-      return computeBundleAddedWeightKg(
-        qty,
-        activeInboundSpec.certThickness,
-        activeInboundSpec.width,
-        activeInboundSpec.length,
-        activeInboundSpec.existingQty,
-        activeInboundSpec.existingWeightKg
-      );
+  const computeInboundWeightWithFallback = (
+    qty: number,
+    certThickness: string | number | undefined,
+    width: string | number | undefined,
+    length: string | number | undefined,
+    existingQty: number,
+    existingWeightKg: number,
+    sapMatch?: RmSapMasterItem
+  ): number => {
+    if (qty <= 0) return 0;
+    const formulaWeight = calculateRmFormulaWeightKg(qty, certThickness, width, length);
+    if (formulaWeight > 0) return formulaWeight;
+    if (existingQty > 0 && existingWeightKg > 0) {
+      return Number(((existingWeightKg / existingQty) * qty).toFixed(3));
     }
-    return calculateRmFormulaWeightKg(
+    if (sapMatch) {
+      const { sapQty, sapWeightKg } = resolveRmSapBatchQtyAndWeight(
+        sapMatch,
+        certThickness,
+        width,
+        length
+      );
+      if (sapQty > 0 && sapWeightKg > 0) {
+        return Number(((sapWeightKg / sapQty) * qty).toFixed(3));
+      }
+    }
+    return 0;
+  };
+
+  const autoCalculatedInboundWeight = useMemo(() => {
+    const qty = parseFloat(inboundQtyInput.replace(/,/g, "").trim()) || 0;
+    if (qty <= 0) return 0;
+    return computeInboundWeightWithFallback(
       qty,
       activeInboundSpec.certThickness,
       activeInboundSpec.width,
-      activeInboundSpec.length
+      activeInboundSpec.length,
+      activeInboundSpec.existingQty,
+      activeInboundSpec.existingWeightKg,
+      activeInboundSpec.sapMatch
     );
   }, [inboundQtyInput, inboundCategory, internalSubMode, activeInboundSpec]);
 
@@ -1619,6 +1822,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     options?: { forceBatchMode?: boolean; isReturn?: boolean }
   ) => {
     e?.preventDefault();
+    if (isInboundSaving) return;
 
     const cleanLoc = String(overrideLocation ?? inboundLocation).trim().toUpperCase();
     if (!cleanLoc) {
@@ -1639,8 +1843,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       return;
     }
 
-    const rawScanned = String(overrideBarcode ?? inboundBarcodeInput)
-      .replace(/[\x00-\x1F\x7F\u200B-\u200D\uFEFF]/g, "")
+    const rawScannedInput = String(overrideBarcode ?? inboundBarcodeInput)
+      .replace(/[\x00-\x1F\x7F\u00A0\u200B-\u200D\uFEFF]/g, "")
       .trim()
       .toUpperCase();
 
@@ -1668,6 +1872,10 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         : effectiveCategory === "internal"
         ? (internalSubMode as RmInternalSubMode)
         : "batch";
+    const rawScanned =
+      effectiveSubMode === "bundle"
+        ? normalizeRmHuCandidate(rawScannedInput) || rawScannedInput
+        : rawScannedInput;
     const isInternalMaterialScan =
       effectiveCategory === "internal" &&
       effectiveSubMode === "batch" &&
@@ -1734,12 +1942,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         ? parseFloat(rawQtyStr.replace(/,/g, "")) || 1
         : 0;
 
-    // Clear barcode input immediately so operator can continue rapid scanning
-    setInboundBarcodeInput("");
-    if (effectiveSubMode !== "bundle") {
-      focusBarcodeInput();
-    }
-
+    setIsInboundSaving(true);
+    try {
     if (effectiveSubMode === "bundle") {
       // ----------------------------------------------------------------------
       // โหมดรับภายใน Bundle: สแกนบาร์โค้ดจาก BAHCH HU ที่เครื่อง CL03, 04, 05, 06
@@ -1766,13 +1970,14 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         scannedHu;
 
       const addedQty = Number(parsedStrictQty.toFixed(2));
-      const addedWeightKg = computeBundleAddedWeightKg(
+      const addedWeightKg = computeInboundWeightWithFallback(
         addedQty,
         certThickness,
         width,
         length,
         existingQty,
-        existingWeightKg
+        existingWeightKg,
+        sapMatch
       );
 
       const accumulatedQty = Number((existingQty + addedQty).toFixed(2));
@@ -1837,6 +2042,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       }, { addedQty, addedWeightKg });
       setStockTableType("bundle");
 
+      setInboundBarcodeInput("");
       setInboundLocation("");
       if (typeof window !== "undefined") {
         window.localStorage.removeItem(STICKY_RM_LOCATION_KEY);
@@ -1903,9 +2109,40 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         : rawScanned;
 
       const certThickness =
-        sapMatch?.certThickness || refRec?.certThickness || "-";
-      const width = sapMatch?.width || refRec?.width || "-";
-      const length = sapMatch?.length || refRec?.length || "-";
+        pickValidRmDim(
+          matInfo?.certThickness,
+          batchInfo?.certThickness,
+          sapMatch?.certThickness,
+          refRec?.certThickness
+        ) || "-";
+      const width =
+        pickValidRmDim(
+          matInfo?.width,
+          batchInfo?.width,
+          sapMatch?.width,
+          refRec?.width
+        ) || "-";
+      const length =
+        pickValidRmDim(
+          matInfo?.length,
+          batchInfo?.length,
+          sapMatch?.length,
+          refRec?.length
+        ) || "-";
+      const resolvedDescription =
+        pickValidRmDim(
+          matInfo?.description,
+          batchInfo?.description,
+          sapMatch?.description,
+          refRec?.description
+        ) || "-";
+      const resolvedGrade =
+        pickValidRmDim(
+          matInfo?.grade,
+          batchInfo?.grade,
+          sapMatch?.grade,
+          refRec?.grade
+        ) || "-";
 
       const docIdentityKey =
         useMaterialLookup &&
@@ -1927,11 +2164,14 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       if (effectiveCategory === "internal") {
         // จำนวนที่สแกนรับเพิ่มใน Location นี้
         const addedQty = parsedInputQty > 0 ? parsedInputQty : 1;
-        const addedWeightKg = calculateRmFormulaWeightKg(
+        const addedWeightKg = computeInboundWeightWithFallback(
           addedQty,
           certThickness,
           width,
-          length
+          length,
+          existingQty,
+          existingWeightKg,
+          sapMatch
         );
 
         const accumulatedQty = Number((existingQty + addedQty).toFixed(2));
@@ -1951,13 +2191,13 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
             storageLocation:
               sapMatch?.storageLocation || refRec?.storageLocation || "2A06",
             materialNo: resolvedMaterialNo,
-            description: sapMatch?.description || refRec?.description || "-",
+            description: resolvedDescription,
             batch: resolvedBatch,
             batchHu: sapMatch?.batchHu || refRec?.batchHu || "",
             certThickness,
             width,
             length,
-            grade: sapMatch?.grade || refRec?.grade || "-",
+            grade: resolvedGrade,
             unrestricted: accumulatedWeightKg > 0 ? accumulatedWeightKg.toFixed(3) : "0",
             weightKg: accumulatedWeightKg,
             initialWeightKg:
@@ -1980,9 +2220,11 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           },
           { addedQty, addedWeightKg, isReturn: isReturnMode }
         );
+        setInboundBarcodeInput("");
         setInboundQtyInput("");
         setSelectedMaterialBatch("");
         setStockTableType("batch");
+        focusBarcodeInput();
 
         const displayCodeLabel = useMaterialLookup
           ? saved.batch && saved.batch !== saved.materialNo
@@ -2039,13 +2281,13 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           storageLocation:
             sapMatch?.storageLocation || refRec?.storageLocation || "2A06",
           materialNo: resolvedMaterialNo,
-          description: sapMatch?.description || refRec?.description || "-",
+          description: resolvedDescription,
           batch: resolvedBatch,
           batchHu: sapMatch?.batchHu || refRec?.batchHu || "",
           certThickness,
           width,
           length,
-          grade: sapMatch?.grade || refRec?.grade || "-",
+          grade: resolvedGrade,
           unrestricted: accumulatedWeightKg > 0 ? accumulatedWeightKg.toFixed(3) : "0",
           weightKg: accumulatedWeightKg,
           initialWeightKg:
@@ -2066,10 +2308,12 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           scanTimestamp: timestamp,
           updatedAt: new Date().toISOString(),
         }, { addedQty, addedWeightKg });
+        setInboundBarcodeInput("");
         setStockTableType("batch");
 
         setExternalQtyInput("");
         setExternalWeightInput("");
+        focusBarcodeInput();
 
         playBeep("success");
         setLastScannedBanner({
@@ -2093,6 +2337,23 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           "Completed"
         );
       }
+    }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      playBeep("warning");
+      setLastScannedBanner({
+        type: "error",
+        message: isThai
+          ? `ไม่สามารถบันทึกรายการรับเข้าได้ กรุณาลองใหม่อีกครั้ง`
+          : `Failed to save inbound record. Please try again.`,
+        detail: msg,
+      });
+      showToast(
+        isThai ? `บันทึกไม่สำเร็จ: ${msg}` : `Save failed: ${msg}`,
+        "error"
+      );
+    } finally {
+      setIsInboundSaving(false);
     }
   };
 
@@ -3252,6 +3513,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                   isThai={isThai}
                   barcodeOnly={true}
                   compactTopLayout={true}
+                  preserveFullCode={true}
                   placeholderText={
                     cameraScanTarget === "location"
                       ? "Location"
@@ -3264,7 +3526,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                   onClose={() => setIsInboundCameraOpen(false)}
                   onScan={(decodedText) => {
                     const cleaned = String(decodedText || "")
-                      .replace(/[\x00-\x1F\x7F\u200B-\u200D\uFEFF]/g, "")
+                      .replace(/[\x00-\x1F\x7F\u00A0\u200B-\u200D\uFEFF]/g, "")
                       .trim()
                       .toUpperCase();
                     if (!cleaned) return;
@@ -3272,10 +3534,64 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     if (cameraScanTarget === "location") {
                       setInboundLocation(cleaned);
                       playBeep("success");
+                      setLastScannedBanner({
+                        type: "success",
+                        message: isThai
+                          ? `สแกน Location: [${cleaned}] แล้ว — กรุณาสแกนบาร์โค้ดรายการรับเข้า`
+                          : `Location [${cleaned}] scanned — scan item barcode next`,
+                      });
                       focusBarcodeInput();
                     } else {
-                      setInboundBarcodeInput(cleaned);
-                      handleInboundSubmit(undefined, cleaned);
+                      const isInternalBundle =
+                        inboundCategory === "internal" && internalSubMode === "bundle";
+                      const finalCode = isInternalBundle
+                        ? normalizeRmHuCandidate(cleaned) || cleaned
+                        : cleaned;
+                      setInboundBarcodeInput(finalCode);
+                      setSelectedMaterialBatch("");
+                      setBundleQtyError("");
+
+                      const hasLoc = inboundLocation.trim() !== "";
+                      const existingQtyVal = parseFloat(inboundQtyInput.replace(/,/g, "").trim());
+                      const hasValidQty = !Number.isNaN(existingQtyVal) && existingQtyVal > 0;
+
+                      if (inboundCategory === "internal") {
+                        // โหมดรับภายในบนมือถือ: หากยังไม่ได้กรอกจำนวนหรือ Location ให้นำรหัสที่สแกนมาใส่ช่องก่อน
+                        // เพื่อให้แสดงสเปค + คำนวณน้ำหนัก (KG) ทันทีเมื่อใส่จำนวน แล้วค่อยกดปุ่มบันทึก
+                        if (hasLoc && hasValidQty) {
+                          void handleInboundSubmit(undefined, finalCode);
+                        } else {
+                          playBeep("success");
+                          setLastScannedBanner({
+                            type: "success",
+                            message: isThai
+                              ? hasLoc
+                                ? `สแกนรหัส [${finalCode}] แล้ว — กรุณาระบุจำนวน (แผ่น) เพื่อคำนวณน้ำหนักแล้วกดบันทึก`
+                                : `สแกนรหัส [${finalCode}] แล้ว — กรุณาระบุ Location และจำนวน (แผ่น) แล้วกดบันทึก`
+                              : hasLoc
+                              ? `Scanned [${finalCode}] — enter Quantity to calculate weight and tap Save`
+                              : `Scanned [${finalCode}] — enter Location and Quantity, then tap Save`,
+                          });
+                          setTimeout(() => {
+                            if (!hasLoc) {
+                              locationInputRef.current?.focus();
+                            } else {
+                              qtyInputRef.current?.focus();
+                            }
+                          }, 80);
+                        }
+                      } else if (hasLoc) {
+                        void handleInboundSubmit(undefined, finalCode);
+                      } else {
+                        playBeep("success");
+                        setLastScannedBanner({
+                          type: "warning",
+                          message: isThai
+                            ? `สแกน Batch [${finalCode}] แล้ว — กรุณาระบุ Location ก่อนกดบันทึก`
+                            : `Scanned Batch [${finalCode}] — please enter Location before saving`,
+                        });
+                        setTimeout(() => locationInputRef.current?.focus(), 80);
+                      }
                     }
                   }}
                 />
@@ -3529,7 +3845,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                 </div>
               </div>
             ) : (
-            <form onSubmit={(e) => handleInboundSubmit(e)} className="space-y-2 sm:space-y-2.5">
+            <form noValidate onSubmit={(e) => handleInboundSubmit(e)} className="space-y-2 sm:space-y-2.5">
               {inboundCategory === "internal" && internalSubMode === "batch" ? (
                 /* SAP Fiori Balanced Form Row for "รับภายใน Batch" (Compact 3-Row Mobile / Single-Row Desktop) */
                 <div className="grid grid-cols-12 xl:grid-cols-[minmax(185px,1.2fr)_minmax(235px,1.6fr)_minmax(94px,0.75fr)_minmax(110px,0.85fr)_auto] gap-1.5 sm:gap-2.5 items-end">
@@ -3658,6 +3974,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     <input
                       ref={qtyInputRef}
                       type="number"
+                      inputMode="decimal"
                       min="0"
                       step="any"
                       value={inboundQtyInput}
@@ -3691,10 +4008,19 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                   <div className="col-span-4 sm:col-span-3 xl:col-span-1">
                     <button
                       type="submit"
+                      disabled={isInboundSaving}
                       className={`${FIORI_BTN_SUCCESS} !h-[28px] sm:!h-[30px] !text-[11px] sm:!text-[11.5px] w-full xl:w-auto px-2.5 sm:px-3.5`}
                     >
                       <CheckCircle2 size={13} />
-                      <span>{isThai ? "บันทึก" : "Save"}</span>
+                      <span>
+                        {isInboundSaving
+                          ? isThai
+                            ? "กำลังบันทึก..."
+                            : "Saving..."
+                          : isThai
+                          ? "บันทึก"
+                          : "Save"}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -3893,10 +4219,19 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                   <div className="col-span-4 sm:col-span-2 lg:col-span-1">
                     <button
                       type="submit"
+                      disabled={isInboundSaving}
                       className={`${FIORI_BTN_PRIMARY} !h-[28px] sm:!h-[30px] !text-[11px] sm:!text-[11.5px] w-full lg:w-auto px-2.5 sm:px-3.5`}
                     >
                       <CheckCircle2 size={13} />
-                      <span>{isThai ? "บันทึก" : "Save"}</span>
+                      <span>
+                        {isInboundSaving
+                          ? isThai
+                            ? "กำลังบันทึก..."
+                            : "Saving..."
+                          : isThai
+                          ? "บันทึก"
+                          : "Save"}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -4022,9 +4357,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                       <input
                         ref={qtyInputRef}
                         type="number"
+                        inputMode="decimal"
                         min="0.01"
                         step="any"
-                        required
                         aria-invalid={Boolean(bundleQtyError)}
                         value={inboundQtyInput}
                         onChange={(e) => {
@@ -4064,10 +4399,19 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     <div className="col-span-4 sm:col-span-3 lg:col-span-1">
                       <button
                         type="submit"
+                        disabled={isInboundSaving}
                         className={`${FIORI_BTN_BUNDLE} !h-[28px] sm:!h-[30px] !text-[11px] sm:!text-[11.5px] w-full lg:w-auto px-2.5 sm:px-3.5 whitespace-nowrap`}
                       >
                         <CheckCircle2 size={13} />
-                        <span>{isThai ? "บันทึก" : "Save"}</span>
+                        <span>
+                          {isInboundSaving
+                            ? isThai
+                              ? "กำลังบันทึก..."
+                              : "Saving..."
+                            : isThai
+                            ? "บันทึก"
+                            : "Save"}
+                        </span>
                       </button>
                     </div>
                   </div>
@@ -4143,13 +4487,13 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                       </div>
                     )}
 
-                  {/* แสดงสูตรขนาดแผ่น (ถ้าพบข้อมูลใน SAP/สต๊อก) */}
+                  {/* แสดงสูตรขนาดแผ่น (ถ้าพบข้อมูลใน SAP/สต๊อก) หรือแจ้งเตือนหากยังไม่พบขนาด */}
                   {Boolean(
                     activeInboundSpec.certThickness &&
                       activeInboundSpec.width &&
                       activeInboundSpec.length &&
                       activeInboundSpec.certThickness !== "-"
-                  ) && (
+                  ) ? (
                     <div className="px-3 py-2 rounded-[4px] bg-[#f5f7f9] dark:bg-[#0c1930] border border-[#d9e0e5] dark:border-[#1e3a5f] flex flex-wrap items-center justify-between gap-2 text-[12px] font-mono tabular-nums">
                       <span className="text-[#556b82] dark:text-slate-400">
                         {isThai ? "สเปคแผ่น:" : "Spec:"}{" "}
@@ -4161,7 +4505,16 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         {`${Number(inboundQtyInput) > 0 ? Number(inboundQtyInput) : 0} × ${activeInboundSpec.certThickness} × ${activeInboundSpec.width} × ${activeInboundSpec.length} × 0.00000785`}
                       </span>
                     </div>
-                  )}
+                  ) : inboundBarcodeInput.trim() !== "" && autoCalculatedInboundWeight <= 0 ? (
+                    <div className="px-3 py-1.5 rounded-[4px] bg-[#fef7ec] dark:bg-amber-950/30 border border-[#f5cfa0] dark:border-amber-700/60 text-[11px] font-medium text-[#b45309] dark:text-amber-300 flex items-center gap-1.5">
+                      <AlertTriangle size={13} className="shrink-0" />
+                      <span>
+                        {isThai
+                          ? `ยังไม่พบขนาดแผ่น (หนา × กว้าง × ยาว) ของรหัส "${inboundBarcodeInput.trim()}" ในข้อมูล SAP/สต๊อก — ยังสามารถบันทึกจำนวนได้ และระบบจะคำนวณน้ำหนักให้อัตโนมัติเมื่ออัปโหลดข้อมูล SAP`
+                          : `Sheet dimensions not found in SAP/Stock for "${inboundBarcodeInput.trim()}" — you can still save quantity; weight will auto-calculate once SAP data is uploaded.`}
+                      </span>
+                    </div>
+                  ) : null}
 
                   {/* แสดงการเช็คยอดในหน้าสต๊อก + ยอดบวกเพิ่ม (+) สำหรับโหมด รับภายใน Batch และ รับภายใน Bundle */}
                   {inboundBarcodeInput.trim() !== "" &&
@@ -4442,86 +4795,94 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     </div>
                   </div>
 
-                  {/* โหมดมือถือ: แสดงเป็นระเบียบแบบ Card อ่านง่ายไม่ต้องเลื่อนซ้าย-ขวา */}
+                  {/* โหมดมือถือ: แสดงแบบรายการกระชับ 2 บรรทัด สะอาดตา ไม่กินพื้นที่ */}
                   <div className="md:hidden divide-y divide-[#e5eaee] dark:divide-[#1e3a5f]">
-                    {paginatedRows.map((r) => (
-                      <div key={r.id} className="p-2.5 space-y-1.5">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="space-y-1 min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {r.materialNo && r.materialNo !== "-" && (
-                                <span className="px-2 py-0.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/60 text-[#087eaf] dark:text-sky-300 font-mono font-bold text-[12px]">
-                                  {r.materialNo}
-                                </span>
-                              )}
-                              {r.batch && r.batch !== r.materialNo && (
-                                <span className="px-2 py-0.5 rounded-[4px] bg-emerald-500/15 text-[#107e3e] dark:text-emerald-300 font-mono font-bold text-[11px]">
-                                  Batch: {r.batch}
-                                </span>
-                              )}
-                              <span className="px-2 py-0.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/60 text-[#075985] dark:text-sky-300 font-mono font-bold text-[11px]">
-                                Loc: {r.location}
+                    {paginatedRows.map((r) => {
+                      const primaryCode =
+                        r.materialNo && r.materialNo !== "-" ? r.materialNo : r.batch;
+                      const showSubBatch =
+                        Boolean(r.batch && r.batch !== "-" && r.batch !== primaryCode);
+                      const hasDims = Boolean(
+                        r.certThickness &&
+                          r.certThickness !== "-" &&
+                          r.width &&
+                          r.width !== "-" &&
+                          r.length &&
+                          r.length !== "-"
+                      );
+                      const metaParts: string[] = [];
+                      if (showSubBatch) metaParts.push(`Batch ${r.batch}`);
+                      if (r.grade && r.grade !== "-") metaParts.push(r.grade);
+                      if (r.description && r.description !== "-") metaParts.push(r.description);
+
+                      return (
+                        <div
+                          key={r.id}
+                          className="px-2.5 py-2 hover:bg-[#f7f9fb] dark:hover:bg-[#0d1b33]/60 transition-colors"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0 flex items-center gap-1.5 text-[11.5px] leading-tight">
+                              <span className="font-mono font-bold text-[#087eaf] dark:text-sky-300 truncate">
+                                {primaryCode}
                               </span>
-                              <span className="px-2 py-0.5 rounded-[4px] bg-[#f5f7f9] dark:bg-[#0c1930] text-[#32363a] dark:text-slate-300 font-mono font-semibold text-[11px]">
+                              <span className="text-slate-300 dark:text-slate-600 shrink-0">·</span>
+                              <span className="font-mono font-semibold text-[#1d2d3e] dark:text-slate-200 shrink-0">
+                                {r.location}
+                              </span>
+                              <span className="font-mono font-semibold text-[10.5px] text-[#107e3e] dark:text-emerald-400 shrink-0">
                                 {r.machine}
                               </span>
-                              {r.grade && r.grade !== "-" && (
-                                <span className="px-2 py-0.5 rounded-[4px] bg-amber-500/15 text-[#b45309] dark:text-amber-300 font-mono font-semibold text-[11px]">
-                                  {r.grade}
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <div className="text-right font-mono tabular-nums leading-tight">
+                                <span className="text-[11.5px] font-bold text-[#075985] dark:text-sky-300">
+                                  {Number(r.inboundQty || 1).toLocaleString()}
+                                </span>
+                                <span className="text-[10px] font-sans text-[#556b82] dark:text-slate-400 ml-0.5">
+                                  {isThai ? "แผ่น" : "pcs"}
+                                </span>
+                                <span className="mx-1 text-slate-300 dark:text-slate-600">|</span>
+                                <span className="text-[11px] font-semibold text-[#107e3e] dark:text-emerald-400">
+                                  {Number(r.weightKg || 0).toLocaleString(undefined, {
+                                    minimumFractionDigits: 2,
+                                    maximumFractionDigits: 2,
+                                  })}
+                                </span>
+                                <span className="text-[9.5px] font-sans text-[#556b82] dark:text-slate-400 ml-0.5">
+                                  kg
+                                </span>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => deleteRmStockFromCloud(r.id)}
+                                className="inline-flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[4px] text-slate-400 hover:text-[#b91c1c] hover:bg-[#fee2e2] dark:hover:text-rose-300 dark:hover:bg-rose-950/60 transition-colors cursor-pointer"
+                                title={isThai ? "ลบรายการ" : "Delete"}
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {(metaParts.length > 0 || hasDims) && (
+                            <div className="mt-0.5 flex items-center justify-between gap-2 text-[10.5px] text-[#556b82] dark:text-slate-400 leading-tight">
+                              <span className="truncate min-w-0">
+                                {metaParts.join(" · ") || "-"}
+                              </span>
+                              {hasDims && (
+                                <span className="font-mono tabular-nums shrink-0 text-[#32363a] dark:text-slate-300">
+                                  {r.certThickness}×{formatRmWholeDimension(r.width)}×
+                                  {formatRmWholeDimension(r.length)}
                                 </span>
                               )}
                             </div>
-                            <div className="text-[12px] text-[#556b82] dark:text-slate-300 font-medium line-clamp-1">
-                              {r.description}
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => deleteRmStockFromCloud(r.id)}
-                            className={FIORI_BTN_ICON_DANGER}
-                            title={isThai ? "ลบรายการ" : "Delete"}
-                          >
-                            <Trash2 size={14} />
-                          </button>
+                          )}
                         </div>
-
-                        <div className="grid grid-cols-3 gap-2 pt-0.5 text-[11px] font-mono tabular-nums">
-                          <div className="px-2.5 py-1.5 rounded-[4px] bg-[#f5f7f9] dark:bg-[#0c1930] border border-[#e5eaee] dark:border-[#1e3a5f]">
-                            <span className="block text-[10px] text-[#556b82] dark:text-slate-400">
-                              {isThai ? "ขนาด (มม.)" : "Size"}
-                            </span>
-                            <span className="font-bold text-[#1d2d3e] dark:text-slate-200">
-                              {r.certThickness}×{formatRmWholeDimension(r.width)}×{formatRmWholeDimension(r.length)}
-                            </span>
-                          </div>
-
-                          <div className="px-2.5 py-1.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/30 border border-[#b9c9d2] dark:border-sky-800/50 text-right">
-                            <span className="block text-[10px] text-[#075985] dark:text-sky-400">
-                              {isThai ? "จำนวน" : "Qty"}
-                            </span>
-                            <span className="font-bold text-[#075985] dark:text-sky-300">
-                              {Number(r.inboundQty || 1).toLocaleString()}{" "}
-                              {isThai ? "แผ่น" : "pcs"}
-                            </span>
-                          </div>
-
-                          <div className="px-2.5 py-1.5 rounded-[4px] bg-[#f1faf4] dark:bg-emerald-950/30 border border-[#b7dfc6] dark:border-emerald-800/50 text-right">
-                            <span className="block text-[10px] text-[#107e3e] dark:text-emerald-400">
-                              {isThai ? "น้ำหนัก (KG)" : "Weight"}
-                            </span>
-                            <span className="font-bold text-[#107e3e] dark:text-emerald-300">
-                              {Number(r.weightKg || 0).toLocaleString(undefined, {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                     {totalItems === 0 && (
-                      <div className="text-center py-8 text-[13px] text-slate-400">
+                      <div className="text-center py-6 text-[12px] text-slate-400">
                         {isThai ? "ไม่มีข้อมูล" : "No records"}
                       </div>
                     )}
@@ -4701,7 +5062,98 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                 </div>
               </div>
 
-              <div className="overflow-x-auto">
+              {/* โหมดมือถือ: แสดงแบบรายการกระชับ 2 บรรทัด สะอาดตา ไม่ต้องเลื่อนซ้าย-ขวา */}
+              <div className="md:hidden divide-y divide-[#e5eaee] dark:divide-[#1e3a5f]">
+                {filteredInternalBundleRecords.slice(0, 100).map((r) => {
+                  const huCode = r.batchHu || r.batch || "-";
+                  const showSubBatch = Boolean(r.batch && r.batch !== "-" && r.batch !== huCode);
+                  const hasDims = Boolean(
+                    r.certThickness &&
+                      r.certThickness !== "-" &&
+                      r.width &&
+                      r.width !== "-" &&
+                      r.length &&
+                      r.length !== "-"
+                  );
+                  const metaParts: string[] = [];
+                  if (showSubBatch) metaParts.push(`Batch ${r.batch}`);
+                  if (r.description && r.description !== "-") metaParts.push(r.description);
+
+                  return (
+                    <div
+                      key={r.id}
+                      className="px-2.5 py-2 hover:bg-[#f7f9fb] dark:hover:bg-[#0d1b33]/60 transition-colors"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex items-center gap-1.5 text-[11.5px] leading-tight">
+                          <span className="font-mono font-bold text-[#4338ca] dark:text-indigo-300 truncate">
+                            {huCode}
+                          </span>
+                          <span className="text-slate-300 dark:text-slate-600 shrink-0">·</span>
+                          <span className="font-mono font-semibold text-[#1d2d3e] dark:text-slate-200 shrink-0">
+                            {r.location}
+                          </span>
+                          <span className="font-mono font-semibold text-[10.5px] text-[#4338ca] dark:text-indigo-400 shrink-0">
+                            {r.machine}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <div className="text-right font-mono tabular-nums leading-tight">
+                            <span className="text-[11.5px] font-bold text-[#075985] dark:text-sky-300">
+                              {Number(r.inboundQty || 1).toLocaleString()}
+                            </span>
+                            <span className="text-[10px] font-sans text-[#556b82] dark:text-slate-400 ml-0.5">
+                              {isThai ? "แผ่น" : "pcs"}
+                            </span>
+                            <span className="mx-1 text-slate-300 dark:text-slate-600">|</span>
+                            <span className="text-[11px] font-semibold text-[#107e3e] dark:text-emerald-400">
+                              {Number(r.weightKg || 0).toLocaleString(undefined, {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </span>
+                            <span className="text-[9.5px] font-sans text-[#556b82] dark:text-slate-400 ml-0.5">
+                              kg
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => deleteRmStockFromCloud(r.id)}
+                            className="inline-flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[4px] text-slate-400 hover:text-[#b91c1c] hover:bg-[#fee2e2] dark:hover:text-rose-300 dark:hover:bg-rose-950/60 transition-colors cursor-pointer"
+                            title={isThai ? "ลบรายการ" : "Delete"}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {(metaParts.length > 0 || hasDims) && (
+                        <div className="mt-0.5 flex items-center justify-between gap-2 text-[10.5px] text-[#556b82] dark:text-slate-400 leading-tight">
+                          <span className="truncate min-w-0">
+                            {metaParts.join(" · ") || "-"}
+                          </span>
+                          {hasDims && (
+                            <span className="font-mono tabular-nums shrink-0 text-[#32363a] dark:text-slate-300">
+                              {r.certThickness}×{formatRmWholeDimension(r.width)}×
+                              {formatRmWholeDimension(r.length)}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {filteredInternalBundleRecords.length === 0 && (
+                  <div className="text-center py-6 text-[12px] text-slate-400">
+                    {isThai ? "ไม่มีข้อมูล" : "No records"}
+                  </div>
+                )}
+              </div>
+
+              {/* โหมดหน้าจอคอมพิวเตอร์ / แท็บเล็ตแนวนอน */}
+              <div className="hidden md:block overflow-x-auto">
                 <table key="rm-inbound-internal-bundle-table" className="rm-stock-table w-full text-xs">
                   <thead>
                     <tr>
@@ -4794,82 +5246,95 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                 </div>
               </div>
 
-              {/* โหมดมือถือ: Card View สำหรับรับภายนอก */}
+              {/* โหมดมือถือ: แสดงแบบรายการกระชับ 2 บรรทัด สะอาดตา ไม่กินพื้นที่ */}
               <div className="md:hidden divide-y divide-[#e5eaee] dark:divide-[#1e3a5f]">
-                {filteredExternalRecords.slice(0, 50).map((r) => (
-                  <div key={r.id} className="p-2.5 space-y-1.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="px-2 py-0.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/60 text-[#087eaf] dark:text-sky-300 font-mono font-bold text-[12px]">
+                {filteredExternalRecords.slice(0, 50).map((r) => {
+                  const hasDims = Boolean(
+                    r.certThickness &&
+                      r.certThickness !== "-" &&
+                      r.width &&
+                      r.width !== "-" &&
+                      r.length &&
+                      r.length !== "-"
+                  );
+                  const metaParts: string[] = [];
+                  if (r.materialNo && r.materialNo !== "-") metaParts.push(r.materialNo);
+                  if (r.grade && r.grade !== "-") metaParts.push(r.grade);
+                  if (r.description && r.description !== "-") metaParts.push(r.description);
+
+                  return (
+                    <div
+                      key={r.id}
+                      className="px-2.5 py-2 hover:bg-[#f7f9fb] dark:hover:bg-[#0d1b33]/60 transition-colors"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex items-center gap-1.5 text-[11.5px] leading-tight">
+                          <span className="font-mono font-bold text-[#087eaf] dark:text-sky-300 truncate">
                             {r.batch}
                           </span>
-                          <span className="px-2 py-0.5 rounded-[4px] bg-[#f5f7f9] dark:bg-[#0c1930] text-[#075985] dark:text-sky-300 font-mono font-bold text-[11px]">
-                            Loc: {r.location}
+                          <span className="text-slate-300 dark:text-slate-600 shrink-0">·</span>
+                          <span className="font-mono font-semibold text-[#1d2d3e] dark:text-slate-200 shrink-0">
+                            {r.location}
                           </span>
                           {r.manufacturer && r.manufacturer !== "-" && (
-                            <span className="px-2 py-0.5 rounded-[4px] bg-indigo-500/15 text-[#4338ca] dark:text-indigo-300 font-semibold text-[11px]">
-                              {r.manufacturer}
-                            </span>
+                            <>
+                              <span className="text-slate-300 dark:text-slate-600 shrink-0">·</span>
+                              <span className="font-semibold text-[10.5px] text-[#4338ca] dark:text-indigo-300 truncate max-w-[85px]">
+                                {r.manufacturer}
+                              </span>
+                            </>
                           )}
-                          {r.grade && r.grade !== "-" && (
-                            <span className="px-2 py-0.5 rounded-[4px] bg-amber-500/15 text-[#b45309] dark:text-amber-300 font-mono font-semibold text-[11px]">
-                              {r.grade}
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <div className="text-right font-mono tabular-nums leading-tight">
+                            <span className="text-[11.5px] font-bold text-[#075985] dark:text-sky-300">
+                              {Number(r.inboundQty || 1).toLocaleString()}
+                            </span>
+                            <span className="text-[10px] font-sans text-[#556b82] dark:text-slate-400 ml-0.5">
+                              {isThai ? "แผ่น" : "pcs"}
+                            </span>
+                            <span className="mx-1 text-slate-300 dark:text-slate-600">|</span>
+                            <span className="text-[11px] font-semibold text-[#107e3e] dark:text-emerald-400">
+                              {Number(r.weightKg || 0).toLocaleString(undefined, {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </span>
+                            <span className="text-[9.5px] font-sans text-[#556b82] dark:text-slate-400 ml-0.5">
+                              kg
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => deleteRmStockFromCloud(r.id)}
+                            className="inline-flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[4px] text-slate-400 hover:text-[#b91c1c] hover:bg-[#fee2e2] dark:hover:text-rose-300 dark:hover:bg-rose-950/60 transition-colors cursor-pointer"
+                            title={isThai ? "ลบรายการ" : "Delete"}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {(metaParts.length > 0 || hasDims) && (
+                        <div className="mt-0.5 flex items-center justify-between gap-2 text-[10.5px] text-[#556b82] dark:text-slate-400 leading-tight">
+                          <span className="truncate min-w-0">
+                            {metaParts.join(" · ") || "-"}
+                          </span>
+                          {hasDims && (
+                            <span className="font-mono tabular-nums shrink-0 text-[#32363a] dark:text-slate-300">
+                              {r.certThickness}×{formatRmWholeDimension(r.width)}×
+                              {formatRmWholeDimension(r.length)}
                             </span>
                           )}
                         </div>
-                        <div className="text-[12px] text-[#556b82] dark:text-slate-300 font-medium line-clamp-1">
-                          {r.materialNo !== "-" ? `${r.materialNo} • ` : ""}
-                          {r.description}
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => deleteRmStockFromCloud(r.id)}
-                        className={FIORI_BTN_ICON_DANGER}
-                        title={isThai ? "ลบรายการ" : "Delete"}
-                      >
-                        <Trash2 size={14} />
-                      </button>
+                      )}
                     </div>
-
-                    <div className="grid grid-cols-3 gap-2 pt-0.5 text-[11px] font-mono tabular-nums">
-                      <div className="px-2.5 py-1.5 rounded-[4px] bg-[#f5f7f9] dark:bg-[#0c1930] border border-[#e5eaee] dark:border-[#1e3a5f]">
-                        <span className="block text-[10px] text-[#556b82] dark:text-slate-400">
-                          Vendor
-                        </span>
-                        <span className="font-bold text-[#1d2d3e] dark:text-slate-200 truncate block">
-                          {r.manufacturer || "-"}
-                        </span>
-                      </div>
-
-                      <div className="px-2.5 py-1.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/30 border border-[#b9c9d2] dark:border-sky-800/50 text-right">
-                        <span className="block text-[10px] text-[#075985] dark:text-sky-400">
-                          {isThai ? "จำนวน" : "Qty"}
-                        </span>
-                        <span className="font-bold text-[#075985] dark:text-sky-300">
-                          {Number(r.inboundQty || 1).toLocaleString()}{" "}
-                          {isThai ? "แผ่น" : "pcs"}
-                        </span>
-                      </div>
-
-                      <div className="px-2.5 py-1.5 rounded-[4px] bg-[#f1faf4] dark:bg-emerald-950/30 border border-[#b7dfc6] dark:border-emerald-800/50 text-right">
-                        <span className="block text-[10px] text-[#107e3e] dark:text-emerald-400">
-                          {isThai ? "น้ำหนัก (KG)" : "Weight"}
-                        </span>
-                        <span className="font-bold text-[#107e3e] dark:text-emerald-300">
-                          {Number(r.weightKg || 0).toLocaleString(undefined, {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
                 {filteredExternalRecords.length === 0 && (
-                  <div className="text-center py-8 text-[13px] text-slate-400">
+                  <div className="text-center py-6 text-[12px] text-slate-400">
                     {isThai ? "ไม่มีข้อมูล" : "No records"}
                   </div>
                 )}
@@ -6370,6 +6835,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                   isThai={isThai}
                   barcodeOnly={true}
                   compactTopLayout={true}
+                  preserveFullCode={true}
                   placeholderText={
                     returnCameraTarget === "location" ? "Location" : "Batch / BAHCH HU"
                   }
