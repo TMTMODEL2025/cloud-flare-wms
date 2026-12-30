@@ -99,7 +99,9 @@ export interface RmStockRecord {
   hasSapData?: boolean;
   pendingPreSapQty?: number; // จำนวนที่รับเข้าก่อนอัปโหลด SAP (รอ + เพิ่มเมื่ออัปโหลด SAP)
   pendingPreSapWeightKg?: number; // น้ำหนักที่รับเข้าก่อนอัปโหลด SAP (รอ + เพิ่มเมื่ออัปโหลด SAP)
-  isBlocked?: boolean; // สถานะงาน Block (รับเข้าเป็นงาน Block)
+  isBlocked?: boolean; // สถานะงาน Block (รับเข้าเป็นงาน Block หรือ Block ภายหลัง)
+  blockedQty?: number; // จำนวนแผ่นที่ถูก Block (รองรับ Block บางส่วน เช่น 2 จาก 20 แผ่น)
+  transferDocNo?: string; // เลขใบโอนย้าย (บังคับกรอกและห้ามซ้ำสำหรับรับภายใน)
   remark?: string;
   scanTimestamp: string;
   updatedAt: string;
@@ -127,6 +129,8 @@ export interface RmTransactionRecord {
   manufacturer?: string;
   operator?: string;
   isBlocked?: boolean;
+  blockedQty?: number;
+  transferDocNo?: string;
   remark?: string;
   timestamp: string;
   dateYmd: string;
@@ -636,6 +640,21 @@ function sanitizeRmStockPayload(record: RmStockRecord): RmStockRecord {
     pendingPreSapQty: Math.max(0, Number(record.pendingPreSapQty) || 0),
     pendingPreSapWeightKg: Math.max(0, Number(record.pendingPreSapWeightKg) || 0),
     isBlocked: Boolean(record.isBlocked),
+    blockedQty: (() => {
+      const safeQty = Math.max(0, Number(record.inboundQty) || 0);
+      if (!record.isBlocked) return 0;
+      const rawBlk = Number(record.blockedQty);
+      if (Number.isFinite(rawBlk) && rawBlk > 0) {
+        const rounded = Number(rawBlk.toFixed(2));
+        return safeQty > 0 ? Math.min(safeQty, rounded) : rounded;
+      }
+      return safeQty;
+    })(),
+    transferDocNo: String(record.transferDocNo || "")
+      .replace(/[\x00-\x1F\x7F\u00A0\u200B-\u200D\uFEFF]/g, "")
+      .trim()
+      .toUpperCase()
+      .slice(0, 64),
     remark: String(record.remark || "").slice(0, 256),
     scanTimestamp: String(record.scanTimestamp || formatNowTimestamp().timestamp).slice(0, 64),
     updatedAt: new Date().toISOString(),
@@ -1317,12 +1336,92 @@ export async function refreshAllRmDataFromCloud(): Promise<{
 // ============================================================================
 // Mutations: Inbound (รับภายใน Batch, รับภายใน Bundle / BATCH HU, รับภายนอก)
 // ============================================================================
+export function normalizeRmTransferDocNo(raw?: string | null): string {
+  return String(raw || "")
+    .replace(/[\x00-\x1F\x7F\u00A0\u200B-\u200D\uFEFF]/g, "")
+    .trim()
+    .toUpperCase();
+}
+
+export function findDuplicateRmTransferDoc(
+  transferDocNo: string,
+  stockList: RmStockRecord[],
+  txList: RmTransactionRecord[]
+): {
+  transferDocNo: string;
+  code: string;
+  location: string;
+  timestamp: string;
+} | null {
+  const norm = normalizeRmTransferDocNo(transferDocNo);
+  if (!norm) return null;
+
+  const matchedStock = stockList.find(
+    (r) => normalizeRmTransferDocNo(r.transferDocNo) === norm
+  );
+  if (matchedStock) {
+    return {
+      transferDocNo: norm,
+      code:
+        matchedStock.internalSubMode === "bundle" && matchedStock.batchHu
+          ? matchedStock.batchHu
+          : matchedStock.materialNo && matchedStock.materialNo !== "-"
+          ? matchedStock.materialNo
+          : matchedStock.batch,
+      location: matchedStock.location || "-",
+      timestamp: matchedStock.scanTimestamp || "",
+    };
+  }
+
+  const matchedTx = txList.find(
+    (tx) =>
+      tx.txType === "inbound" &&
+      normalizeRmTransferDocNo(tx.transferDocNo) === norm
+  );
+  if (matchedTx) {
+    return {
+      transferDocNo: norm,
+      code:
+        matchedTx.internalSubMode === "bundle" && matchedTx.batchHu
+          ? matchedTx.batchHu
+          : matchedTx.materialNo && matchedTx.materialNo !== "-"
+          ? matchedTx.materialNo
+          : matchedTx.batch,
+      location: matchedTx.toLocation || "-",
+      timestamp: matchedTx.timestamp || "",
+    };
+  }
+
+  return null;
+}
+
 export async function saveRmInboundToCloud(
   record: RmStockRecord,
   txMeta?: { addedQty?: number; addedWeightKg?: number; isReturn?: boolean }
 ): Promise<RmStockRecord> {
   const cleanRecord = sanitizeRmStockPayload(record);
   const { dateYmd, timestamp } = formatNowTimestamp();
+  const isReturnTx = Boolean(txMeta?.isReturn);
+
+  // Hard guard: require unique Transfer Document No. for non-return Internal Inbound
+  if (cleanRecord.inboundType === "internal" && !isReturnTx) {
+    const cleanTransferDoc = normalizeRmTransferDocNo(cleanRecord.transferDocNo);
+    if (!cleanTransferDoc) {
+      throw new Error("RM_TRANSFER_DOC_REQUIRED: กรุณาระบุเลขใบโอนย้ายก่อนบันทึกรับภายใน");
+    }
+    const cachedStock = readChannelCache<RmStockRecord[]>("stock", RM_STOCK_CACHE_KEY, []);
+    const cachedTx = readChannelCache<RmTransactionRecord[]>(
+      "transactions",
+      RM_TX_CACHE_KEY,
+      []
+    );
+    const dup = findDuplicateRmTransferDoc(cleanTransferDoc, cachedStock, cachedTx);
+    if (dup) {
+      throw new Error(
+        `RM_TRANSFER_DOC_DUPLICATE: เลขใบโอนย้าย ${dup.transferDocNo} ถูกใช้รับเข้าแล้ว (${dup.code} ที่ ${dup.location})`
+      );
+    }
+  }
 
   const txQty =
     txMeta?.addedQty !== undefined && txMeta.addedQty > 0
@@ -1332,7 +1431,6 @@ export async function saveRmInboundToCloud(
     txMeta?.addedWeightKg !== undefined && txMeta.addedWeightKg >= 0
       ? Number(txMeta.addedWeightKg)
       : cleanRecord.weightKg;
-  const isReturnTx = Boolean(txMeta?.isReturn);
 
   const txId = sanitizeRmDocId(
     `RMTX-${isReturnTx ? "RET" : "IN"}-${cleanRecord.batchHu || cleanRecord.batch}-${Date.now()}`,
@@ -1372,13 +1470,17 @@ export async function saveRmInboundToCloud(
     manufacturer: cleanRecord.manufacturer,
     operator: getActiveRecorderDisplay().label,
     isBlocked: Boolean(cleanRecord.isBlocked),
+    transferDocNo: cleanRecord.transferDocNo || "",
     remark: (() => {
+      const transferPrefix = cleanRecord.transferDocNo
+        ? `[ใบโอนย้าย: ${cleanRecord.transferDocNo}] `
+        : "";
       const baseRemark = isReturnTx
         ? `คืนคลัง (${matBatchLabel}) +${txQty.toLocaleString()} แผ่น -> ${cleanRecord.location} (รวม ${cleanRecord.inboundQty.toLocaleString()} แผ่น)`
         : cleanRecord.inboundType === "internal"
         ? cleanRecord.internalSubMode === "bundle"
-          ? `รับภายใน Bundle (BATCH HU: ${cleanRecord.batchHu}) +${txQty.toLocaleString()} แผ่น จากเครื่อง ${cleanRecord.machine} -> ${cleanRecord.location}`
-          : `รับภายใน (${matBatchLabel}) +${txQty.toLocaleString()} แผ่น จากเครื่อง ${cleanRecord.machine} -> ${cleanRecord.location} (รวมกอง ${cleanRecord.inboundQty.toLocaleString()} แผ่น)`
+          ? `${transferPrefix}รับภายใน Bundle (BATCH HU: ${cleanRecord.batchHu}) +${txQty.toLocaleString()} แผ่น จากเครื่อง ${cleanRecord.machine} -> ${cleanRecord.location}`
+          : `${transferPrefix}รับภายใน (${matBatchLabel}) +${txQty.toLocaleString()} แผ่น จากเครื่อง ${cleanRecord.machine} -> ${cleanRecord.location} (รวมกอง ${cleanRecord.inboundQty.toLocaleString()} แผ่น)`
         : `รับภายนอก (Batch: ${cleanRecord.batch}) +${txQty.toLocaleString()} แผ่น -> ${cleanRecord.location} (รวมกอง ${cleanRecord.inboundQty.toLocaleString()} แผ่น)`;
       if (!cleanRecord.isBlocked) return baseRemark;
       const noteText = (cleanRecord.remark || "").trim();
@@ -1452,6 +1554,47 @@ export function isRmItemBlocked(
   return Boolean(condText && /\bblock/i.test(condText));
 }
 
+export function getRmBlockedQty(
+  record?: {
+    isBlocked?: boolean;
+    blockedQty?: number;
+    inboundQty?: number;
+    conditionText?: string;
+  } | null,
+  totalQtyFallback?: number,
+  extraConditionText?: string | null
+): number {
+  const totalQty = Math.max(
+    0,
+    Number(totalQtyFallback !== undefined ? totalQtyFallback : record?.inboundQty) || 0
+  );
+  if (!isRmItemBlocked(record, extraConditionText)) return 0;
+  const rawBlocked = Number(record?.blockedQty);
+  if (Number.isFinite(rawBlocked) && rawBlocked > 0) {
+    const rounded = Number(rawBlocked.toFixed(2));
+    return totalQty > 0 ? Math.min(totalQty, rounded) : rounded;
+  }
+  return totalQty;
+}
+
+export function getRmIssuableQty(
+  record?: {
+    isBlocked?: boolean;
+    blockedQty?: number;
+    inboundQty?: number;
+    conditionText?: string;
+  } | null,
+  totalQtyFallback?: number,
+  extraConditionText?: string | null
+): number {
+  const totalQty = Math.max(
+    0,
+    Number(totalQtyFallback !== undefined ? totalQtyFallback : record?.inboundQty) || 0
+  );
+  const blocked = getRmBlockedQty(record, totalQty, extraConditionText);
+  return Math.max(0, Number((totalQty - blocked).toFixed(2)));
+}
+
 export async function issueRmStockToCloud(
   params: IssueRmStockParams
 ): Promise<{ record: RmStockRecord; transaction: RmTransactionRecord }> {
@@ -1467,18 +1610,30 @@ export async function issueRmStockToCloud(
     baseStagingIssuedQty,
   } = params;
 
-  // Hard server-boundary guard: strictly forbid issuing blocked RM stock
+  // Hard guard: strictly forbid issuing blocked RM stock (supports partial block qty)
   const cachedStockForGuard = readChannelCache<RmStockRecord[]>("stock", RM_STOCK_CACHE_KEY, []);
   const existingCachedRec = cachedStockForGuard.find((r) => r.id === record.id);
-  if (isRmItemBlocked(record) || isRmItemBlocked(existingCachedRec)) {
+  const guardSource = existingCachedRec || record;
+  const guardBlocked = isRmItemBlocked(existingCachedRec) || isRmItemBlocked(record);
+  const existingBlockedQty = getRmBlockedQty(guardSource, existingCachedRec?.inboundQty);
+  const remainingAfterIssue = Math.max(0, Number(record.inboundQty) || 0);
+  if (guardBlocked) {
     const blockedCode =
       (record.internalSubMode === "bundle" && record.batchHu) ||
       record.batch ||
       existingCachedRec?.batch ||
       record.id;
-    throw new Error(
-      `RM_STOCK_BLOCKED: ห้ามจ่ายออกเหล็กแผ่นที่ถูก BLOCK (${blockedCode}) โดยเด็ดขาด`
-    );
+    const isFullBlock =
+      existingBlockedQty <= 0 ||
+      (existingCachedRec && existingBlockedQty >= (Number(existingCachedRec.inboundQty) || 0) - 0.0001) ||
+      remainingAfterIssue <= 0.0001;
+    if (isFullBlock || remainingAfterIssue < existingBlockedQty - 0.0001) {
+      throw new Error(
+        `RM_STOCK_BLOCKED: ห้ามจ่ายออกเหล็กแผ่นที่ถูก BLOCK (${blockedCode}${
+          existingBlockedQty > 0 ? ` จำนวน ${existingBlockedQty} แผ่น` : ""
+        }) โดยเด็ดขาด`
+      );
+    }
   }
 
   const { dateYmd, timestamp } = formatNowTimestamp();
@@ -1487,6 +1642,12 @@ export async function issueRmStockToCloud(
 
   const cleanRecord = sanitizeRmStockPayload({
     ...record,
+    isBlocked: guardBlocked && existingBlockedQty > 0,
+    blockedQty: guardBlocked && existingBlockedQty > 0 ? existingBlockedQty : 0,
+    remark:
+      guardBlocked && existingBlockedQty > 0
+        ? existingCachedRec?.remark || record.remark || ""
+        : record.remark || "",
     issuedOrderNo: cleanOrderNo || record.issuedOrderNo || "",
     issuedMachineId: cleanMachine || record.issuedMachineId || "",
     issuedAt: timestamp,
@@ -1859,11 +2020,106 @@ export async function relocateRmStockInCloud(params: {
   return updatedRecords.length;
 }
 
+export async function blockRmStockInCloud(params: {
+  recordId: string;
+  blockedQty: number;
+  blockRemark?: string;
+  mode?: "set" | "add";
+}): Promise<RmStockRecord | null> {
+  const { recordId, blockedQty, blockRemark = "", mode = "set" } = params;
+  const targetId = String(recordId || "").trim();
+  const reqQty = Math.max(0, Number(blockedQty) || 0);
+  if (!targetId || reqQty <= 0) return null;
+
+  const { dateYmd, timestamp } = formatNowTimestamp();
+  const currentStock = readChannelCache<RmStockRecord[]>("stock", RM_STOCK_CACHE_KEY, []);
+  const currentTx = readChannelCache<RmTransactionRecord[]>("transactions", RM_TX_CACHE_KEY, []);
+
+  let updatedRecord: RmStockRecord | null = null;
+  let newTx: RmTransactionRecord | null = null;
+
+  const nextStock = currentStock.map((rec) => {
+    if (rec.id !== targetId) return rec;
+    const totalQty = Math.max(0, Number(rec.inboundQty) || 0);
+    const prevBlocked = getRmBlockedQty(rec, totalQty);
+    const rawNext = mode === "add" ? prevBlocked + reqQty : reqQty;
+    const clampedNext =
+      totalQty > 0
+        ? Math.min(totalQty, Number(rawNext.toFixed(2)))
+        : Number(rawNext.toFixed(2));
+    const cleanNote = String(blockRemark || "").trim().slice(0, 200);
+    const mergedRemark = cleanNote || String(rec.remark || "").trim();
+    const updated = sanitizeRmStockPayload({
+      ...rec,
+      isBlocked: clampedNext > 0,
+      blockedQty: clampedNext,
+      remark: mergedRemark,
+      updatedAt: new Date().toISOString(),
+    });
+    updatedRecord = updated;
+    const remarkParts = [
+      `BLOCK ภายหลัง (${rec.batchHu || rec.batch}) จำนวน ${clampedNext.toLocaleString()}${
+        totalQty > 0 ? `/${totalQty.toLocaleString()}` : ""
+      } แผ่น ที่ ${rec.location || "-"}`,
+      cleanNote ? `หมายเหตุ: ${cleanNote}` : "",
+    ].filter(Boolean);
+    newTx = {
+      id: sanitizeRmDocId(`RMTX-BLK-${rec.batchHu || rec.batch}-${Date.now()}`, "RMTX"),
+      txType: "adjust",
+      inboundType: rec.inboundType,
+      internalSubMode: rec.internalSubMode,
+      batch: rec.batch,
+      batchHu: rec.batchHu || "",
+      materialNo: rec.materialNo,
+      description: rec.description,
+      weightKg: rec.weightKg,
+      inboundQty: clampedNext,
+      fromLocation: rec.location || "-",
+      toLocation: rec.location || "-",
+      machineId: rec.machine,
+      grade: rec.grade,
+      thickness: rec.certThickness,
+      width: rec.width,
+      length: rec.length,
+      manufacturer: rec.manufacturer,
+      operator: getActiveRecorderDisplay().label,
+      isBlocked: true,
+      blockedQty: clampedNext,
+      remark: remarkParts.join(" · ").slice(0, 256),
+      timestamp,
+      dateYmd,
+      updatedAt: new Date().toISOString(),
+    };
+    return updated;
+  });
+
+  if (!updatedRecord || !newTx) return null;
+
+  writeChannelCache("stock", RM_STOCK_CACHE_KEY, nextStock);
+  setRmCache(RM_STOCK_COLLECTION, nextStock);
+  const nextTx = [newTx, ...currentTx];
+  writeChannelCache("transactions", RM_TX_CACHE_KEY, nextTx);
+  setRmCache(`${RM_TRANSACTIONS_COLLECTION}:${getRmTxCutoffYmd(RM_TX_LOOKBACK_DAYS)}`, nextTx);
+  notifyLocalRmChannels("stock", "transactions");
+
+  try {
+    await Promise.all([
+      d1RmSyncStock({ upserts: [updatedRecord] }),
+      d1RmSyncTransactions([newTx]),
+    ]);
+  } catch (error) {
+    handleRmD1Error(error, `${RM_STOCK_COLLECTION}/${targetId}`);
+  }
+
+  return updatedRecord;
+}
+
 export async function unblockRmStockInCloud(params: {
   recordId: string;
   unblockRemark?: string;
+  unblockQty?: number;
 }): Promise<RmStockRecord | null> {
-  const { recordId, unblockRemark = "" } = params;
+  const { recordId, unblockRemark = "", unblockQty } = params;
   const targetId = String(recordId || "").trim();
   if (!targetId) return null;
 
@@ -1876,17 +2132,29 @@ export async function unblockRmStockInCloud(params: {
 
   const nextStock = currentStock.map((rec) => {
     if (rec.id !== targetId) return rec;
+    const totalQty = Math.max(0, Number(rec.inboundQty) || 0);
+    const prevBlockedQty = getRmBlockedQty(rec, totalQty);
     const prevBlockRemark = String(rec.remark || "").trim();
     const cleanUnblockNote = String(unblockRemark || "").trim().slice(0, 200);
-    const updated: RmStockRecord = {
+    const releaseQty =
+      unblockQty !== undefined && Number.isFinite(Number(unblockQty)) && Number(unblockQty) > 0
+        ? Math.min(prevBlockedQty, Number(Number(unblockQty).toFixed(2)))
+        : prevBlockedQty;
+    const nextBlockedQty = Math.max(0, Number((prevBlockedQty - releaseQty).toFixed(2)));
+    const stillBlocked = nextBlockedQty > 0.0001;
+
+    const updated = sanitizeRmStockPayload({
       ...rec,
-      isBlocked: false,
-      remark: "",
+      isBlocked: stillBlocked,
+      blockedQty: stillBlocked ? nextBlockedQty : 0,
+      remark: stillBlocked ? prevBlockRemark : "",
       updatedAt: new Date().toISOString(),
-    };
+    });
     updatedRecord = updated;
     const remarkParts = [
-      `ปลด BLOCK (${rec.batchHu || rec.batch}) ที่ ${rec.location || "-"}`,
+      stillBlocked
+        ? `ปลด BLOCK บางส่วน (${rec.batchHu || rec.batch}) -${releaseQty.toLocaleString()} แผ่น (คงเหลือ BLOCK ${nextBlockedQty.toLocaleString()} แผ่น) ที่ ${rec.location || "-"}`
+        : `ปลด BLOCK ทั้งหมด (${rec.batchHu || rec.batch}) ที่ ${rec.location || "-"}`,
       prevBlockRemark ? `หมายเหตุเดิม: ${prevBlockRemark}` : "",
       cleanUnblockNote ? `เหตุผล: ${cleanUnblockNote}` : "",
     ].filter(Boolean);
@@ -1900,7 +2168,7 @@ export async function unblockRmStockInCloud(params: {
       materialNo: rec.materialNo,
       description: rec.description,
       weightKg: rec.weightKg,
-      inboundQty: rec.inboundQty,
+      inboundQty: releaseQty,
       fromLocation: rec.location || "-",
       toLocation: rec.location || "-",
       machineId: rec.machine,
@@ -1910,7 +2178,8 @@ export async function unblockRmStockInCloud(params: {
       length: rec.length,
       manufacturer: rec.manufacturer,
       operator: getActiveRecorderDisplay().label,
-      isBlocked: false,
+      isBlocked: stillBlocked,
+      blockedQty: stillBlocked ? nextBlockedQty : 0,
       remark: remarkParts.join(" · ").slice(0, 256),
       timestamp,
       dateYmd,

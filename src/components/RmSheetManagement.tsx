@@ -32,6 +32,7 @@ import {
   Box,
   Boxes,
   RefreshCw,
+  Lock,
   Unlock,
 } from "lucide-react";
 import { CameraBarcodeScanner } from "./CameraBarcodeScanner";
@@ -74,7 +75,11 @@ import {
   saveRmInboundToCloud,
   deleteRmStockFromCloud,
   relocateRmStockInCloud,
+  blockRmStockInCloud,
   unblockRmStockInCloud,
+  getRmBlockedQty,
+  normalizeRmTransferDocNo,
+  findDuplicateRmTransferDoc,
   saveRmSapChunksToCloud,
   clearRmSapChunksFromCloud,
   saveRmMachinesToCloud,
@@ -1033,6 +1038,8 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
   const [externalWeightInput, setExternalWeightInput] = useState<string>("");
   const [isInboundBlocked, setIsInboundBlocked] = useState<boolean>(false);
   const [inboundBlockRemark, setInboundBlockRemark] = useState<string>("");
+  const [transferDocInput, setTransferDocInput] = useState<string>("");
+  const [transferDocError, setTransferDocError] = useState<string>("");
   const [isInboundCameraOpen, setIsInboundCameraOpen] = useState<boolean>(false);
   const [isInboundSaving, setIsInboundSaving] = useState<boolean>(false);
 
@@ -1062,10 +1069,25 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     message: "ระบุ Location แล้วสแกนบาร์โค้ด Material No. หรือ BAHCH HU เพื่อรับเข้าคลังเหล็กแผ่น RM",
   });
 
+  const transferDocInputRef = useRef<HTMLInputElement | null>(null);
   const locationInputRef = useRef<HTMLInputElement | null>(null);
   const barcodeInputRef = useRef<HTMLInputElement | null>(null);
   const qtyInputRef = useRef<HTMLInputElement | null>(null);
   const newMachineInputRef = useRef<HTMLInputElement | null>(null);
+
+  const normalizedTransferDocInput = useMemo(
+    () => normalizeRmTransferDocNo(transferDocInput),
+    [transferDocInput]
+  );
+
+  const duplicateTransferDocInfo = useMemo(() => {
+    if (!normalizedTransferDocInput) return null;
+    return findDuplicateRmTransferDoc(
+      normalizedTransferDocInput,
+      rmStock,
+      rmTransactions
+    );
+  }, [normalizedTransferDocInput, rmStock, rmTransactions]);
 
   useEffect(() => {
     if (typeof window !== "undefined" && inboundLocation.trim()) {
@@ -1851,7 +1873,19 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
   const [stockCompareFilter, setStockCompareFilter] = useState<
     "ALL" | "matched" | "unscanned" | "no_sap" | "blocked"
   >("ALL");
-  const [unblockingRecordId, setUnblockingRecordId] = useState<string | null>(null);
+  const [blockModalState, setBlockModalState] = useState<{
+    recordId: string;
+    kind: "batch" | "bundle";
+    code: string;
+    location: string;
+    totalQty: number;
+    currentBlockedQty: number;
+    blockRemark: string;
+    mode: "block" | "unblock";
+  } | null>(null);
+  const [blockQtyInput, setBlockQtyInput] = useState<string>("");
+  const [blockRemarkInput, setBlockRemarkInput] = useState<string>("");
+  const [isSavingBlock, setIsSavingBlock] = useState<boolean>(false);
   const [stockPage, setStockPage] = useState<number>(1);
   const [stockPageSize, setStockPageSize] = useState<number>(20);
   const [internalBatchPage, setInternalBatchPage] = useState<number>(1);
@@ -1963,6 +1997,82 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     e?.preventDefault();
     if (isInboundSaving) return;
 
+    const isReturnMode = Boolean(options?.isReturn);
+    const effectiveCategory: RmInboundCategory =
+      options?.forceBatchMode || isReturnMode ? "internal" : inboundCategory;
+    const isInternalNonReturn = effectiveCategory === "internal" && !isReturnMode;
+    const cleanTransferDoc = normalizeRmTransferDocNo(transferDocInput);
+
+    if (
+      !options?.forceBatchMode &&
+      !isReturnMode &&
+      effectiveCategory === "internal" &&
+      !internalSubMode
+    ) {
+      playBeep("warning");
+      showToast(
+        isThai
+          ? "กรุณากดเลือก 'รับภายใน Batch' หรือ 'รับภายใน HU' ก่อนทำรายการ"
+          : "Please select 'Internal Batch' or 'Internal HU' first",
+        "warning"
+      );
+      return;
+    }
+
+    if (isInternalNonReturn) {
+      if (!cleanTransferDoc) {
+        const msg = isThai
+          ? "กรุณากรอกเลขใบโอนย้ายก่อนบันทึกรับเข้า"
+          : "Transfer Document No. is required";
+        setTransferDocError(msg);
+        playBeep("warning");
+        setLastScannedBanner({
+          type: "warning",
+          message: msg,
+        });
+        showToast(msg, "warning");
+        transferDocInputRef.current?.focus();
+        return;
+      }
+
+      const dupInfo = findDuplicateRmTransferDoc(
+        cleanTransferDoc,
+        rmStock,
+        rmTransactions
+      );
+      if (dupInfo) {
+        const msg = isThai
+          ? `เลขใบโอนย้าย "${dupInfo.transferDocNo}" ถูกใช้รับเข้าแล้ว (${dupInfo.code} ที่ ${dupInfo.location}${dupInfo.timestamp ? ` • ${dupInfo.timestamp}` : ""}) ห้ามทำรายการซ้ำ`
+          : `Duplicate Transfer Doc "${dupInfo.transferDocNo}" already used (${dupInfo.code} at ${dupInfo.location})`;
+        setTransferDocError(msg);
+        playBeep("error");
+        setLastScannedBanner({
+          type: "error",
+          message: isThai
+            ? `ห้ามรับเข้าซ้ำ! เลขใบโอนย้าย "${dupInfo.transferDocNo}" ถูกใช้ไปแล้ว`
+            : `Duplicate Transfer Doc "${dupInfo.transferDocNo}"`,
+          detail: msg,
+        });
+        showToast(msg, "error");
+        const { background, color, buttonsStyling, customClass } = getBaseSwalOptions();
+        await Swal.fire({
+          background,
+          color,
+          buttonsStyling,
+          customClass,
+          icon: "error",
+          title: isThai ? "เลขใบโอนย้ายซ้ำ!" : "Duplicate Transfer Doc",
+          text: msg,
+          confirmButtonText: isThai ? "ตกลง" : "OK",
+          confirmButtonColor: "#bb0000",
+        });
+        transferDocInputRef.current?.focus();
+        transferDocInputRef.current?.select();
+        return;
+      }
+      setTransferDocError("");
+    }
+
     const cleanLoc = String(overrideLocation ?? inboundLocation).trim().toUpperCase();
     if (!cleanLoc) {
       playBeep("warning");
@@ -1987,24 +2097,6 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       .trim()
       .toUpperCase();
 
-    const isReturnMode = Boolean(options?.isReturn);
-    const effectiveCategory: RmInboundCategory =
-      options?.forceBatchMode || isReturnMode ? "internal" : inboundCategory;
-    if (
-      !options?.forceBatchMode &&
-      !isReturnMode &&
-      effectiveCategory === "internal" &&
-      !internalSubMode
-    ) {
-      playBeep("warning");
-      showToast(
-        isThai
-          ? "กรุณากดเลือก 'รับภายใน Batch' หรือ 'รับภายใน HU' ก่อนทำรายการ"
-          : "Please select 'Internal Batch' or 'Internal HU' first",
-        "warning"
-      );
-      return;
-    }
     const effectiveSubMode: RmInternalSubMode =
       options?.forceBatchMode || isReturnMode
         ? "batch"
@@ -2199,6 +2291,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         pendingPreSapQty: nextPendingPreSapQty,
         pendingPreSapWeightKg: nextPendingPreSapWeightKg,
         isBlocked: isInboundBlocked || Boolean(existingRec?.isBlocked),
+        transferDocNo: cleanTransferDoc,
         remark: isInboundBlocked
           ? inboundBlockRemark.trim() || existingRec?.remark || ""
           : existingRec?.remark || "",
@@ -2218,29 +2311,31 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       setBundleWeightInput("");
       setIsBundleWeightManual(false);
       setBundleBatchInput("");
+      setTransferDocInput("");
+      setTransferDocError("");
       setIsInboundBlocked(false);
       setInboundBlockRemark("");
       setTimeout(() => {
-        locationInputRef.current?.focus();
+        transferDocInputRef.current?.focus();
       }, 60);
       playBeep("success");
       setLastScannedBanner({
         type: "success",
         message: isThai
-          ? `${wasMarkedBlock ? "[BLOCK] " : ""}รับภายใน HU สำเร็จ! เครื่อง ${activeMachine} • BAHCH HU: [${saved.batchHu}] -> Location: ${saved.location}`
-          : `${wasMarkedBlock ? "[BLOCK] " : ""}HU Inbound Saved! Machine ${activeMachine} • BAHCH HU: [${saved.batchHu}] -> ${saved.location}`,
+          ? `${wasMarkedBlock ? "[BLOCK] " : ""}รับภายใน HU สำเร็จ! ใบโอนย้าย: ${saved.transferDocNo || cleanTransferDoc} • เครื่อง ${activeMachine} • BAHCH HU: [${saved.batchHu}] -> ${saved.location}`
+          : `${wasMarkedBlock ? "[BLOCK] " : ""}HU Inbound Saved! Doc: ${saved.transferDocNo || cleanTransferDoc} • ${activeMachine} • [${saved.batchHu}] -> ${saved.location}`,
         detail: isThai
           ? `${savedBlockNote ? `หมายเหตุ Block: ${savedBlockNote} • ` : ""}สต๊อกเดิม ${existingQty.toLocaleString()} + เพิ่ม ${addedQty.toLocaleString()} = รวม ${saved.inboundQty.toLocaleString()} แผ่น • น้ำหนักรวม: ${saved.weightKg.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 3 })} KG (+${addedWeightKg.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 3 })} KG)`
           : `${savedBlockNote ? `Block Note: ${savedBlockNote} • ` : ""}Prev ${existingQty} + ${addedQty} = Total ${saved.inboundQty} pcs • Total Weight: ${saved.weightKg} KG (+${addedWeightKg} KG)`,
       });
       showToast(
         isThai
-          ? `${wasMarkedBlock ? "[BLOCK] " : ""}รับเข้า Bundle HU ${saved.batchHu} (+${addedQty.toLocaleString()} แผ่น -> รวม ${saved.inboundQty.toLocaleString()} แผ่น) -> ${saved.location}`
-          : `${wasMarkedBlock ? "[BLOCK] " : ""}Saved Bundle HU ${saved.batchHu} (+${addedQty} -> Total ${saved.inboundQty}) -> ${saved.location}`,
+          ? `${wasMarkedBlock ? "[BLOCK] " : ""}รับเข้า Bundle HU ${saved.batchHu} (ใบโอนย้าย ${saved.transferDocNo || cleanTransferDoc}) -> ${saved.location}`
+          : `${wasMarkedBlock ? "[BLOCK] " : ""}Saved Bundle HU ${saved.batchHu} (Doc ${saved.transferDocNo || cleanTransferDoc}) -> ${saved.location}`,
         "success"
       );
       onLogTransaction?.(
-        `${wasMarkedBlock ? "[BLOCK] " : ""}RM Internal Bundle Inbound HU ${saved.batchHu} (Batch ${saved.batch}) +${addedQty} pcs (+${addedWeightKg} KG) => Total ${saved.inboundQty} pcs / ${saved.weightKg} KG from ${activeMachine} -> ${saved.location}${savedBlockNote ? ` | Remark: ${savedBlockNote}` : ""}`,
+        `${wasMarkedBlock ? "[BLOCK] " : ""}RM Internal Bundle Inbound HU ${saved.batchHu} (Doc ${saved.transferDocNo || cleanTransferDoc}, Batch ${saved.batch}) +${addedQty} pcs (+${addedWeightKg} KG) => Total ${saved.inboundQty} pcs / ${saved.weightKg} KG from ${activeMachine} -> ${saved.location}${savedBlockNote ? ` | Remark: ${savedBlockNote}` : ""}`,
         saved.batchHu,
         "Completed"
       );
@@ -2387,6 +2482,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
             pendingPreSapQty: 0,
             pendingPreSapWeightKg: 0,
             isBlocked: isInboundBlocked || Boolean(existingRec?.isBlocked),
+            transferDocNo: isReturnMode ? "" : cleanTransferDoc,
             remark: isInboundBlocked
               ? inboundBlockRemark.trim() || existingRec?.remark || ""
               : existingRec?.remark || "",
@@ -2400,10 +2496,18 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         setInboundBarcodeInput("");
         setInboundQtyInput("");
         setSelectedMaterialBatch("");
+        if (!isReturnMode) {
+          setTransferDocInput("");
+          setTransferDocError("");
+        }
         setIsInboundBlocked(false);
         setInboundBlockRemark("");
         setStockTableType("batch");
-        focusBarcodeInput();
+        if (!isReturnMode) {
+          setTimeout(() => transferDocInputRef.current?.focus(), 60);
+        } else {
+          focusBarcodeInput();
+        }
 
         const displayCodeLabel = useMaterialLookup
           ? saved.batch && saved.batch !== saved.materialNo
@@ -2415,20 +2519,20 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         setLastScannedBanner({
           type: "success",
           message: isThai
-            ? `${wasMarkedBlock ? "[BLOCK] " : ""}รับภายใน (${activeMachine}) • ${displayCodeLabel} -> กอง ${saved.location}`
-            : `${wasMarkedBlock ? "[BLOCK] " : ""}Internal (${activeMachine}) ${displayCodeLabel} saved to ${saved.location}`,
+            ? `${wasMarkedBlock ? "[BLOCK] " : ""}รับภายใน (${activeMachine})${saved.transferDocNo ? ` • ใบโอนย้าย: ${saved.transferDocNo}` : ""} • ${displayCodeLabel} -> กอง ${saved.location}`
+            : `${wasMarkedBlock ? "[BLOCK] " : ""}Internal (${activeMachine})${saved.transferDocNo ? ` • Doc: ${saved.transferDocNo}` : ""} ${displayCodeLabel} saved to ${saved.location}`,
           detail: isThai
             ? `${savedBlockNote ? `หมายเหตุ Block: ${savedBlockNote} • ` : ""}กอง ${saved.location}: เดิม ${existingQty.toLocaleString()} + รับเข้า ${addedQty.toLocaleString()} = ${saved.inboundQty.toLocaleString()} แผ่น (${saved.weightKg.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 3 })} KG)${otherLocationRecs.length > 0 ? ` • แยกกองจาก ${otherLocationRecs.map((o) => o.location).join(", ")}` : ""}`
             : `${savedBlockNote ? `Block Note: ${savedBlockNote} • ` : ""}${saved.location}: Prev ${existingQty} + ${addedQty} = ${saved.inboundQty} pcs (${saved.weightKg} KG)`,
         });
         showToast(
           isThai
-            ? `${wasMarkedBlock ? "[BLOCK] " : ""}${useMaterialLookup ? `Material ${saved.materialNo}` : `Batch ${saved.batch}`} (${saved.location}): ${saved.inboundQty.toLocaleString()} แผ่น`
-            : `${wasMarkedBlock ? "[BLOCK] " : ""}${useMaterialLookup ? `Material ${saved.materialNo}` : `Batch ${saved.batch}`} (${saved.location}): ${saved.inboundQty} pcs`,
+            ? `${wasMarkedBlock ? "[BLOCK] " : ""}${useMaterialLookup ? `Material ${saved.materialNo}` : `Batch ${saved.batch}`}${saved.transferDocNo ? ` (${saved.transferDocNo})` : ""}: ${saved.inboundQty.toLocaleString()} แผ่น`
+            : `${wasMarkedBlock ? "[BLOCK] " : ""}${useMaterialLookup ? `Material ${saved.materialNo}` : `Batch ${saved.batch}`}: ${saved.inboundQty} pcs`,
           "success"
         );
         onLogTransaction?.(
-          `${wasMarkedBlock ? "[BLOCK] " : ""}RM Internal (${activeMachine}) Inbound Material ${saved.materialNo} / Batch ${saved.batch} (+${addedQty} -> Total ${saved.inboundQty} at ${saved.location})${savedBlockNote ? ` | Remark: ${savedBlockNote}` : ""}`,
+          `${wasMarkedBlock ? "[BLOCK] " : ""}RM Internal (${activeMachine}) Inbound${saved.transferDocNo ? ` Doc ${saved.transferDocNo}` : ""} Material ${saved.materialNo} / Batch ${saved.batch} (+${addedQty} -> Total ${saved.inboundQty} at ${saved.location})${savedBlockNote ? ` | Remark: ${savedBlockNote}` : ""}`,
           saved.materialNo !== "-" ? saved.materialNo : saved.batch,
           "Completed"
         );
@@ -2657,7 +2761,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     return rmStock.filter((r) => {
       if (r.inboundType !== "internal" || r.internalSubMode !== "batch") return false;
       if (!q) return true;
-      return `${r.storageLocation} ${r.location} ${r.materialNo} ${r.description} ${r.batch} ${r.grade} ${r.manufacturer} ${r.machine}`
+      return `${r.transferDocNo || ""} ${r.storageLocation} ${r.location} ${r.materialNo} ${r.description} ${r.batch} ${r.grade} ${r.manufacturer} ${r.machine}`
         .toLowerCase()
         .includes(q);
     });
@@ -2669,7 +2773,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     return rmStock.filter((r) => {
       if (r.inboundType !== "internal" || r.internalSubMode !== "bundle") return false;
       if (!q) return true;
-      return `${r.location} ${r.batch} ${r.batchHu} ${r.description} ${r.machine}`
+      return `${r.transferDocNo || ""} ${r.location} ${r.batch} ${r.batchHu} ${r.description} ${r.machine}`
         .toLowerCase()
         .includes(q);
     });
@@ -2775,6 +2879,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       salesItem: string;
       conditionText: string;
       isBlocked?: boolean;
+      blockedQty?: number;
       blockRemark?: string;
     }> = [];
 
@@ -3006,6 +3111,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           salesItem: sap.salesItem ?? scanned.salesItem ?? "0",
           conditionText: sap.conditionText ?? scanned.conditionText ?? "",
           isBlocked: Boolean(scanned.isBlocked),
+          blockedQty: getRmBlockedQty(scanned, qtyNum),
           blockRemark: scanned.remark || "",
         });
       });
@@ -3100,6 +3206,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         salesItem: r.salesItem ?? "0",
         conditionText: r.conditionText ?? "",
         isBlocked: Boolean(r.isBlocked),
+        blockedQty: getRmBlockedQty(r, qtyNum),
         blockRemark: r.remark || "",
       });
     });
@@ -3115,76 +3222,172 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
     return batchStockComparison.filter((r) => r.sapCategory === stockBatchCategoryFilter);
   }, [batchStockComparison, stockBatchCategoryFilter]);
 
-  const handleUnblockBatchStockRow = useCallback(
-    async (row: {
-      recordId?: string;
-      batch: string;
-      scannedLocation?: string;
-      blockRemark?: string;
-    }) => {
-      if (!row.recordId || unblockingRecordId) return;
-      const locInfo =
-        row.scannedLocation && row.scannedLocation !== "-"
-          ? ` (${row.scannedLocation})`
-          : "";
-      const noteInfo = row.blockRemark
-        ? isThai
-          ? `\nหมายเหตุ Block เดิม: ${row.blockRemark}`
-          : `\nBlock note: ${row.blockRemark}`
-        : "";
-      const { background, color, buttonsStyling, customClass } = getBaseSwalOptions();
-      const result = await Swal.fire({
-        background,
-        color,
-        buttonsStyling,
-        customClass,
-        icon: "question",
-        title: isThai
-          ? `ยืนยันการปลด BLOCK Batch ${row.batch}`
-          : `Confirm Unblock Batch ${row.batch}`,
-        text: `${
-          isThai
-            ? `ต้องการปลดสถานะ BLOCK ของ Batch ${row.batch}${locInfo} ใช่หรือไม่?`
-            : `Release BLOCK status for Batch ${row.batch}${locInfo}?`
-        }${noteInfo}`,
-        input: "text",
-        inputPlaceholder: isThai
-          ? "ระบุเหตุผลการปลด BLOCK (ไม่บังคับ)"
-          : "Unblock reason (optional)",
-        showCancelButton: true,
-        confirmButtonText: isThai ? "ยืนยันปลด BLOCK" : "Confirm Unblock",
-        cancelButtonText: isThai ? "ยกเลิก" : "Cancel",
-        confirmButtonColor: "#107e3e",
-        cancelButtonColor: "#64748b",
-        reverseButtons: true,
-      });
-      if (!result.isConfirmed) return;
+  const handleOpenBlockModal = useCallback(
+    (
+      row: {
+        recordId?: string;
+        batch: string;
+        batchHu?: string;
+        scannedLocation?: string;
+        qtyNum?: number;
+        inboundQty?: number;
+        blockedQty?: number;
+        blockRemark?: string;
+      },
+      kind: "batch" | "bundle",
+      mode: "block" | "unblock"
+    ) => {
+      if (!row.recordId || isSavingBlock) return;
+      const linkedRec = rmStock.find((rec) => rec.id === row.recordId);
+      const displayQty = kind === "bundle" ? Number(row.inboundQty) || 0 : Number(row.qtyNum) || 0;
+      const storedQty = Number(linkedRec?.inboundQty) || 0;
+      const totalQty = Math.max(0, storedQty > 0 ? storedQty : displayQty);
+      const currentBlockedQty = Math.max(
+        0,
+        Number(
+          linkedRec
+            ? getRmBlockedQty(linkedRec, totalQty)
+            : row.blockedQty || 0
+        )
+      );
+      const code =
+        kind === "bundle" && row.batchHu && row.batchHu !== "-"
+          ? row.batchHu
+          : row.batch;
+      const defaultQty =
+        mode === "unblock"
+          ? currentBlockedQty > 0
+            ? currentBlockedQty
+            : totalQty
+          : currentBlockedQty > 0
+          ? currentBlockedQty
+          : totalQty > 0
+          ? Math.min(1, totalQty)
+          : 1;
 
-      setUnblockingRecordId(row.recordId);
+      setBlockQtyInput(String(defaultQty));
+      setBlockRemarkInput(mode === "block" ? row.blockRemark || "" : "");
+      setBlockModalState({
+        recordId: row.recordId,
+        kind,
+        code,
+        location: row.scannedLocation || "-",
+        totalQty,
+        currentBlockedQty,
+        blockRemark: row.blockRemark || linkedRec?.remark || "",
+        mode,
+      });
+    },
+    [isSavingBlock, rmStock]
+  );
+
+  const handleSubmitBlockModal = useCallback(
+    async (e?: React.FormEvent) => {
+      e?.preventDefault();
+      if (!blockModalState || isSavingBlock) return;
+      const parsedQty = Number(
+        (parseFloat(blockQtyInput.replace(/,/g, "")) || 0).toFixed(2)
+      );
+      const maxQty =
+        blockModalState.mode === "unblock"
+          ? blockModalState.currentBlockedQty > 0
+            ? blockModalState.currentBlockedQty
+            : blockModalState.totalQty
+          : blockModalState.totalQty;
+
+      if (parsedQty <= 0) {
+        showToast(
+          isThai
+            ? "กรุณาระบุจำนวนมากกว่า 0 แผ่น"
+            : "Please enter a quantity greater than 0",
+          "warning"
+        );
+        return;
+      }
+      if (maxQty > 0 && parsedQty > maxQty + 0.0001) {
+        showToast(
+          isThai
+            ? `ระบุได้สูงสุด ${maxQty.toLocaleString()} แผ่น`
+            : `Maximum allowed is ${maxQty.toLocaleString()}`,
+          "warning"
+        );
+        return;
+      }
+
+      setIsSavingBlock(true);
       try {
-        const updated = await unblockRmStockInCloud({
-          recordId: row.recordId,
-          unblockRemark: typeof result.value === "string" ? result.value : "",
-        });
-        if (updated) {
-          onLogTransaction?.("RM_UNBLOCK", row.batch, "SUCCESS");
-          showToast(
-            isThai
-              ? `ปลด BLOCK Batch ${row.batch} เรียบร้อยแล้ว`
-              : `Unblocked Batch ${row.batch}`,
-            "success"
-          );
+        if (blockModalState.mode === "block") {
+          const updated = await blockRmStockInCloud({
+            recordId: blockModalState.recordId,
+            blockedQty: parsedQty,
+            blockRemark: blockRemarkInput.trim(),
+            mode: "set",
+          });
+          if (updated) {
+            onLogTransaction?.(
+              "RM_BLOCK",
+              `${blockModalState.code} (${parsedQty}/${blockModalState.totalQty})`,
+              "SUCCESS"
+            );
+            showToast(
+              isThai
+                ? `บันทึก BLOCK ${blockModalState.code} จำนวน ${parsedQty.toLocaleString()} แผ่นเรียบร้อยแล้ว`
+                : `Blocked ${parsedQty.toLocaleString()} pcs of ${blockModalState.code}`,
+              "success"
+            );
+            setBlockModalState(null);
+          } else {
+            showToast(
+              isThai ? "ไม่พบรายการสต๊อกที่ต้องการ BLOCK" : "Stock record not found",
+              "warning"
+            );
+          }
         } else {
-          showToast(
-            isThai ? "ไม่พบรายการสต๊อกที่ต้องการปลด BLOCK" : "Stock record not found",
-            "warning"
-          );
+          const isFullRelease =
+            maxQty > 0 && parsedQty >= maxQty - 0.0001;
+          const updated = await unblockRmStockInCloud({
+            recordId: blockModalState.recordId,
+            unblockRemark: blockRemarkInput.trim(),
+            unblockQty: isFullRelease ? undefined : parsedQty,
+          });
+          if (updated) {
+            onLogTransaction?.(
+              "RM_UNBLOCK",
+              `${blockModalState.code} (-${parsedQty})`,
+              "SUCCESS"
+            );
+            showToast(
+              isThai
+                ? isFullRelease
+                  ? `ปลด BLOCK ${blockModalState.code} ทั้งหมดเรียบร้อยแล้ว`
+                  : `ปลด BLOCK ${blockModalState.code} จำนวน ${parsedQty.toLocaleString()} แผ่นเรียบร้อยแล้ว`
+                : isFullRelease
+                ? `Unblocked all of ${blockModalState.code}`
+                : `Unblocked ${parsedQty.toLocaleString()} pcs of ${blockModalState.code}`,
+              "success"
+            );
+            setBlockModalState(null);
+          } else {
+            showToast(
+              isThai
+                ? "ไม่พบรายการสต๊อกที่ต้องการปลด BLOCK"
+                : "Stock record not found",
+              "warning"
+            );
+          }
         }
       } finally {
-        setUnblockingRecordId(null);
+        setIsSavingBlock(false);
       }
     },
-    [isThai, onLogTransaction, unblockingRecordId]
+    [
+      blockModalState,
+      blockQtyInput,
+      blockRemarkInput,
+      isSavingBlock,
+      isThai,
+      onLogTransaction,
+    ]
   );
 
   const filteredBatchStockComparison = useMemo(() => {
@@ -3288,6 +3491,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
       thickness: string;
       width: string;
       length: string;
+      isBlocked?: boolean;
+      blockedQty?: number;
+      blockRemark?: string;
     }> = [];
 
     sapBundleItems.forEach((sap, idx) => {
@@ -3424,6 +3630,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         thickness: resolvedThickness,
         width: resolvedWidth,
         length: resolvedLength,
+        isBlocked: Boolean(scanned?.isBlocked),
+        blockedQty: scanned ? getRmBlockedQty(scanned, resolvedQty) : 0,
+        blockRemark: scanned?.remark || "",
       });
     });
 
@@ -3459,6 +3668,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
         thickness: pickDim(r.certThickness, batchSapDims?.certThickness, descDims.thickness),
         width: pickDim(r.width, batchSapDims?.width, descDims.width),
         length: pickDim(r.length, batchSapDims?.length, descDims.length),
+        isBlocked: Boolean(r.isBlocked),
+        blockedQty: getRmBlockedQty(r, Number(r.inboundQty) || 0),
+        blockRemark: r.remark || "",
       });
     });
 
@@ -3494,11 +3706,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
   const filteredBundleStockComparison = useMemo(() => {
     const q = stockSearch.trim().toLowerCase();
     return bundleStockComparison.filter((r) => {
-      if (
-        stockCompareFilter !== "ALL" &&
-        stockCompareFilter !== "blocked" &&
-        r.compareStatus !== stockCompareFilter
-      ) {
+      if (stockCompareFilter === "blocked") {
+        if (!r.isBlocked) return false;
+      } else if (stockCompareFilter !== "ALL" && r.compareStatus !== stockCompareFilter) {
         return false;
       }
       if (!q) return true;
@@ -3508,7 +3718,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           : r.inboundType === "external"
           ? "รับภายนอก external"
           : "";
-      return `${inboundLabel} ${r.scannedLocation} ${r.machine} ${r.batch} ${r.batchHu} ${r.description}`
+      return `${inboundLabel} ${r.scannedLocation} ${r.machine} ${r.batch} ${r.batchHu} ${r.description} ${r.isBlocked ? "block" : ""} ${r.blockRemark || ""}`
         .toLowerCase()
         .includes(q);
     });
@@ -3829,24 +4039,35 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                       const hasValidQty = !Number.isNaN(existingQtyVal) && existingQtyVal > 0;
 
                       if (inboundCategory === "internal") {
-                        // โหมดรับภายในบนมือถือ: หากยังไม่ได้กรอกจำนวนหรือ Location ให้นำรหัสที่สแกนมาใส่ช่องก่อน
-                        // เพื่อให้แสดงสเปค + คำนวณน้ำหนัก (KG) ทันทีเมื่อใส่จำนวน แล้วค่อยกดปุ่มบันทึก
-                        if (hasLoc && hasValidQty) {
+                        const hasTransferDoc = normalizedTransferDocInput !== "";
+                        const isTransferDup = Boolean(duplicateTransferDocInfo);
+                        // โหมดรับภายในบนมือถือ: หากยังไม่ได้กรอกเลขใบโอนย้าย/จำนวน/Location หรือเลขซ้ำ ให้นำรหัสที่สแกนมาใส่ช่องก่อน
+                        if (hasTransferDoc && !isTransferDup && hasLoc && hasValidQty) {
                           void handleInboundSubmit(undefined, finalCode);
                         } else {
-                          playBeep("success");
+                          playBeep(isTransferDup ? "error" : "success");
                           setLastScannedBanner({
-                            type: "success",
+                            type: isTransferDup ? "error" : "success",
                             message: isThai
-                              ? hasLoc
+                              ? isTransferDup
+                                ? `เลขใบโอนย้าย "${duplicateTransferDocInfo?.transferDocNo}" ซ้ำ! กรุณาเปลี่ยนเลขใหม่ก่อนบันทึก`
+                                : !hasTransferDoc
+                                ? `สแกนรหัส [${finalCode}] แล้ว — กรุณากรอกเลขใบโอนย้ายก่อนบันทึก`
+                                : hasLoc
                                 ? `สแกนรหัส [${finalCode}] แล้ว — กรุณาระบุจำนวน (แผ่น) เพื่อคำนวณน้ำหนักแล้วกดบันทึก`
                                 : `สแกนรหัส [${finalCode}] แล้ว — กรุณาระบุ Location และจำนวน (แผ่น) แล้วกดบันทึก`
+                              : isTransferDup
+                              ? `Duplicate Transfer Doc "${duplicateTransferDocInfo?.transferDocNo}"`
+                              : !hasTransferDoc
+                              ? `Scanned [${finalCode}] — please enter Transfer Doc No. before saving`
                               : hasLoc
                               ? `Scanned [${finalCode}] — enter Quantity to calculate weight and tap Save`
                               : `Scanned [${finalCode}] — enter Location and Quantity, then tap Save`,
                           });
                           setTimeout(() => {
-                            if (!hasLoc) {
+                            if (!hasTransferDoc || isTransferDup) {
+                              transferDocInputRef.current?.focus();
+                            } else if (!hasLoc) {
                               locationInputRef.current?.focus();
                             } else {
                               qtyInputRef.current?.focus();
@@ -4122,41 +4343,70 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
             ) : (
             <form noValidate onSubmit={(e) => handleInboundSubmit(e)} className="space-y-2 sm:space-y-2.5">
               {inboundCategory === "internal" && internalSubMode === "batch" ? (
-                /* SAP Fiori Balanced Form Row for "รับภายใน Batch" (Compact 3-Row Mobile / Single-Row Desktop) */
-                <div className="grid grid-cols-12 xl:grid-cols-[minmax(185px,1.2fr)_minmax(235px,1.6fr)_minmax(94px,0.75fr)_minmax(110px,0.85fr)_auto] gap-1.5 sm:gap-2.5 items-end">
-                  {/* Location + สแกน */}
-                  <div className="col-span-12 sm:col-span-5 xl:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
-                    <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px]`}>
-                      <MapPin size={11} className="text-[#087eaf] dark:text-[#38bdf8] shrink-0" />
-                      <span>Location</span>
-                    </label>
-
-                    <div className="flex items-center gap-1.5">
-                      <div className="relative flex-1 min-w-0 flex items-center">
+                /* SAP Fiori Balanced Form Row for "รับภายใน Batch" (incl. Required Unique ใบโอนย้าย) */
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-12 xl:grid-cols-[minmax(145px,1fr)_minmax(170px,1.1fr)_minmax(215px,1.45fr)_minmax(86px,0.65fr)_minmax(98px,0.75fr)_auto] gap-1.5 sm:gap-2.5 items-end">
+                    {/* เลขใบโอนย้าย (บังคับกรอก & ห้ามซ้ำ) */}
+                    <div className="col-span-12 sm:col-span-4 xl:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
+                      <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px]`}>
+                        <ClipboardList size={11} className="text-[#b45309] dark:text-amber-400 shrink-0" />
+                        <span>
+                          {isThai ? "เลขใบโอนย้าย" : "Transfer Doc No."}{" "}
+                          <span className="text-[#bb0000] dark:text-rose-400">*</span>
+                        </span>
+                      </label>
+                      <div className="relative flex items-center">
                         <input
-                          ref={locationInputRef}
+                          ref={transferDocInputRef}
                           type="text"
-                          value={inboundLocation}
-                          onChange={(e) => setInboundLocation(e.target.value.toUpperCase())}
+                          required
+                          aria-invalid={Boolean(duplicateTransferDocInfo || transferDocError)}
+                          value={transferDocInput}
+                          onChange={(e) => {
+                            setTransferDocInput(e.target.value.toUpperCase());
+                            if (transferDocError) setTransferDocError("");
+                          }}
                           onKeyDown={(e) => {
                             if (e.key === "Enter") {
                               e.preventDefault();
-                              if (inboundLocation.trim()) {
-                                playBeep("success");
+                              if (!normalizedTransferDocInput) {
+                                setTransferDocError(
+                                  isThai ? "กรุณากรอกเลขใบโอนย้าย" : "Required"
+                                );
+                                playBeep("warning");
+                                return;
+                              }
+                              if (duplicateTransferDocInfo) {
+                                playBeep("error");
+                                showToast(
+                                  isThai
+                                    ? `เลขใบโอนย้าย "${duplicateTransferDocInfo.transferDocNo}" ถูกใช้ไปแล้ว ห้ามทำรายการซ้ำ`
+                                    : `Duplicate Transfer Doc "${duplicateTransferDocInfo.transferDocNo}"`,
+                                  "error"
+                                );
+                                return;
+                              }
+                              if (!inboundLocation.trim()) {
+                                locationInputRef.current?.focus();
+                              } else {
                                 focusBarcodeInput();
                               }
                             }
                           }}
-                          list="rm-fac03-location-list"
-                          placeholder={isThai ? "Location (เช่น FAC03/1-01)" : "Location (e.g. FAC03/1-01)"}
-                          className={`${FIORI_CONTROL_INPUT} !h-[28px] sm:!h-[30px] w-full pl-2.5 pr-6 font-mono font-semibold`}
+                          placeholder={isThai ? "กรอกเลขใบโอนย้าย *" : "Transfer doc *"}
+                          className={`${FIORI_CONTROL_INPUT} !h-[28px] sm:!h-[30px] w-full pl-2.5 pr-6 font-mono font-semibold uppercase ${
+                            duplicateTransferDocInfo || transferDocError
+                              ? "!border-[#bb0000] !ring-1 !ring-[#bb0000]/25 !text-[#bb0000] dark:!border-rose-500 dark:!text-rose-300"
+                              : ""
+                          }`}
                         />
-                        {inboundLocation && (
+                        {transferDocInput && (
                           <button
                             type="button"
                             onClick={() => {
-                              setInboundLocation("");
-                              locationInputRef.current?.focus();
+                              setTransferDocInput("");
+                              setTransferDocError("");
+                              transferDocInputRef.current?.focus();
                             }}
                             className="absolute right-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                           >
@@ -4164,140 +4414,196 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                           </button>
                         )}
                       </div>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCameraScanTarget("location");
-                          setIsInboundCameraOpen((v) =>
-                            cameraScanTarget === "location" ? !v : true
-                          );
-                        }}
-                        className={`${FIORI_BTN_SECONDARY} !h-[28px] sm:!h-[30px] !px-2 sm:!px-2.5 !text-[10.5px] sm:!text-[11.5px]`}
-                      >
-                        <Camera size={12} />
-                        <span>{isThai ? "สแกน" : "Scan"}</span>
-                      </button>
                     </div>
-                  </div>
 
-                  {/* Material No. + สแกน Material No. */}
-                  <div className="col-span-12 sm:col-span-7 xl:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
-                    <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px]`}>
-                      <Barcode size={11} className="text-[#107e3e] dark:text-emerald-400 shrink-0" />
-                      <span>Material No.</span>
-                    </label>
+                    {/* Location + สแกน */}
+                    <div className="col-span-12 sm:col-span-8 xl:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
+                      <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px]`}>
+                        <MapPin size={11} className="text-[#087eaf] dark:text-[#38bdf8] shrink-0" />
+                        <span>Location</span>
+                      </label>
 
-                    <div className="flex items-center gap-1.5">
-                      <div className="relative flex-1 min-w-0 flex items-center">
-                        <input
-                          ref={barcodeInputRef}
-                          type="text"
-                          list="rm-sap-material-list"
-                          value={inboundBarcodeInput}
-                          onChange={(e) => {
-                            setInboundBarcodeInput(e.target.value.toUpperCase());
-                            setSelectedMaterialBatch("");
-                          }}
-                          placeholder="Material No."
-                          className={`${FIORI_CONTROL_INPUT} !h-[28px] sm:!h-[30px] w-full pl-2.5 pr-6 font-mono font-semibold`}
-                        />
-                        <datalist id="rm-sap-material-list">
-                          {knownSapMaterialNos.map((matNo) => (
-                            <option key={matNo} value={matNo} />
-                          ))}
-                        </datalist>
-                        {inboundBarcodeInput && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setInboundBarcodeInput("");
-                              setSelectedMaterialBatch("");
-                              focusBarcodeInput();
+                      <div className="flex items-center gap-1.5">
+                        <div className="relative flex-1 min-w-0 flex items-center">
+                          <input
+                            ref={locationInputRef}
+                            type="text"
+                            value={inboundLocation}
+                            onChange={(e) => setInboundLocation(e.target.value.toUpperCase())}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                if (inboundLocation.trim()) {
+                                  playBeep("success");
+                                  focusBarcodeInput();
+                                }
+                              }
                             }}
-                            className="absolute right-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                          >
-                            <X size={12} />
-                          </button>
-                        )}
-                      </div>
+                            list="rm-fac03-location-list"
+                            placeholder={isThai ? "Location (เช่น FAC03/1-01)" : "Location (e.g. FAC03/1-01)"}
+                            className={`${FIORI_CONTROL_INPUT} !h-[28px] sm:!h-[30px] w-full pl-2.5 pr-6 font-mono font-semibold`}
+                          />
+                          {inboundLocation && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInboundLocation("");
+                                locationInputRef.current?.focus();
+                              }}
+                              className="absolute right-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                            >
+                              <X size={12} />
+                            </button>
+                          )}
+                        </div>
 
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCameraScanTarget("location");
+                            setIsInboundCameraOpen((v) =>
+                              cameraScanTarget === "location" ? !v : true
+                            );
+                          }}
+                          className={`${FIORI_BTN_SECONDARY} !h-[28px] sm:!h-[30px] !px-2 sm:!px-2.5 !text-[10.5px] sm:!text-[11.5px]`}
+                        >
+                          <Camera size={12} />
+                          <span>{isThai ? "สแกน" : "Scan"}</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Material No. + สแกน Material No. */}
+                    <div className="col-span-12 sm:col-span-6 xl:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
+                      <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px]`}>
+                        <Barcode size={11} className="text-[#107e3e] dark:text-emerald-400 shrink-0" />
+                        <span>Material No.</span>
+                      </label>
+
+                      <div className="flex items-center gap-1.5">
+                        <div className="relative flex-1 min-w-0 flex items-center">
+                          <input
+                            ref={barcodeInputRef}
+                            type="text"
+                            list="rm-sap-material-list"
+                            value={inboundBarcodeInput}
+                            onChange={(e) => {
+                              setInboundBarcodeInput(e.target.value.toUpperCase());
+                              setSelectedMaterialBatch("");
+                            }}
+                            placeholder="Material No."
+                            className={`${FIORI_CONTROL_INPUT} !h-[28px] sm:!h-[30px] w-full pl-2.5 pr-6 font-mono font-semibold`}
+                          />
+                          <datalist id="rm-sap-material-list">
+                            {knownSapMaterialNos.map((matNo) => (
+                              <option key={matNo} value={matNo} />
+                            ))}
+                          </datalist>
+                          {inboundBarcodeInput && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setInboundBarcodeInput("");
+                                setSelectedMaterialBatch("");
+                                focusBarcodeInput();
+                              }}
+                              className="absolute right-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                            >
+                              <X size={12} />
+                            </button>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCameraScanTarget("barcode");
+                            setIsInboundCameraOpen((v) =>
+                              cameraScanTarget === "barcode" ? !v : true
+                            );
+                          }}
+                          className={`${FIORI_BTN_SECONDARY} !h-[28px] sm:!h-[30px] !px-2 sm:!px-2.5 !text-[10.5px] sm:!text-[11.5px]`}
+                        >
+                          <Camera size={12} />
+                          <span className="sm:hidden">{isThai ? "สแกน" : "Scan"}</span>
+                          <span className="hidden sm:inline">
+                            {isThai ? "สแกน Material No." : "Scan Material No."}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* จำนวน (แผ่น) */}
+                    <div className="col-span-4 sm:col-span-2 xl:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
+                      <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px] truncate`}>
+                        <span>{isThai ? "จำนวน (แผ่น)" : "Quantity"}</span>
+                      </label>
+                      <input
+                        ref={qtyInputRef}
+                        type="number"
+                        inputMode="decimal"
+                        min="0"
+                        step="any"
+                        value={inboundQtyInput}
+                        onChange={(e) => setInboundQtyInput(e.target.value)}
+                        placeholder="1"
+                        className={`${FIORI_CONTROL_INPUT} !h-[28px] sm:!h-[30px] w-full px-2 sm:px-2.5 font-mono font-semibold tabular-nums text-right`}
+                      />
+                    </div>
+
+                    {/* น้ำหนัก (KG) */}
+                    <div className="col-span-4 sm:col-span-2 xl:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
+                      <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px] truncate`}>
+                        <span>{isThai ? "น้ำหนัก (KG)" : "Weight (KG)"}</span>
+                      </label>
+                      <input
+                        type="text"
+                        readOnly
+                        value={
+                          autoCalculatedInboundWeight > 0
+                            ? autoCalculatedInboundWeight.toLocaleString(undefined, {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 3,
+                              })
+                            : "0.00"
+                        }
+                        className="w-full h-[28px] sm:h-[30px] px-2 sm:px-2.5 rounded-[4px] !text-[11.5px] font-mono font-bold tabular-nums text-right border border-[#b7dfc6] dark:border-emerald-700/60 bg-[#f1faf4] dark:bg-emerald-950/30 text-[#107e3e] dark:text-emerald-300 cursor-not-allowed"
+                      />
+                    </div>
+
+                    {/* ปุ่ม บันทึก */}
+                    <div className="col-span-4 sm:col-span-2 xl:col-span-1">
                       <button
-                        type="button"
-                        onClick={() => {
-                          setCameraScanTarget("barcode");
-                          setIsInboundCameraOpen((v) =>
-                            cameraScanTarget === "barcode" ? !v : true
-                          );
-                        }}
-                        className={`${FIORI_BTN_SECONDARY} !h-[28px] sm:!h-[30px] !px-2 sm:!px-2.5 !text-[10.5px] sm:!text-[11.5px]`}
+                        type="submit"
+                        disabled={isInboundSaving || Boolean(duplicateTransferDocInfo)}
+                        className={`${FIORI_BTN_SUCCESS} !h-[28px] sm:!h-[30px] !text-[11px] sm:!text-[11.5px] w-full xl:w-auto px-2.5 sm:px-3.5`}
                       >
-                        <Camera size={12} />
-                        <span className="sm:hidden">{isThai ? "สแกน" : "Scan"}</span>
-                        <span className="hidden sm:inline">
-                          {isThai ? "สแกน Material No." : "Scan Material No."}
+                        <CheckCircle2 size={13} />
+                        <span>
+                          {isInboundSaving
+                            ? isThai
+                              ? "กำลังบันทึก..."
+                              : "Saving..."
+                            : isThai
+                            ? "บันทึก"
+                            : "Save"}
                         </span>
                       </button>
                     </div>
                   </div>
 
-                  {/* จำนวน (แผ่น) */}
-                  <div className="col-span-4 xl:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
-                    <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px] truncate`}>
-                      <span>{isThai ? "จำนวน (แผ่น)" : "Quantity"}</span>
-                    </label>
-                    <input
-                      ref={qtyInputRef}
-                      type="number"
-                      inputMode="decimal"
-                      min="0"
-                      step="any"
-                      value={inboundQtyInput}
-                      onChange={(e) => setInboundQtyInput(e.target.value)}
-                      placeholder="1"
-                      className={`${FIORI_CONTROL_INPUT} !h-[28px] sm:!h-[30px] w-full px-2 sm:px-2.5 font-mono font-semibold tabular-nums text-right`}
-                    />
-                  </div>
-
-                  {/* น้ำหนัก (KG) */}
-                  <div className="col-span-4 sm:col-span-5 xl:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
-                    <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px] truncate`}>
-                      <span>{isThai ? "น้ำหนัก (KG)" : "Weight (KG)"}</span>
-                    </label>
-                    <input
-                      type="text"
-                      readOnly
-                      value={
-                        autoCalculatedInboundWeight > 0
-                          ? autoCalculatedInboundWeight.toLocaleString(undefined, {
-                              minimumFractionDigits: 2,
-                              maximumFractionDigits: 3,
-                            })
-                          : "0.00"
-                      }
-                      className="w-full h-[28px] sm:h-[30px] px-2 sm:px-2.5 rounded-[4px] !text-[11.5px] font-mono font-bold tabular-nums text-right border border-[#b7dfc6] dark:border-emerald-700/60 bg-[#f1faf4] dark:bg-emerald-950/30 text-[#107e3e] dark:text-emerald-300 cursor-not-allowed"
-                    />
-                  </div>
-
-                  {/* ปุ่ม บันทึก */}
-                  <div className="col-span-4 sm:col-span-3 xl:col-span-1">
-                    <button
-                      type="submit"
-                      disabled={isInboundSaving}
-                      className={`${FIORI_BTN_SUCCESS} !h-[28px] sm:!h-[30px] !text-[11px] sm:!text-[11.5px] w-full xl:w-auto px-2.5 sm:px-3.5`}
-                    >
-                      <CheckCircle2 size={13} />
+                  {(duplicateTransferDocInfo || transferDocError) && (
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#bb0000] dark:text-rose-400">
+                      <AlertTriangle size={12} className="shrink-0" />
                       <span>
-                        {isInboundSaving
+                        {duplicateTransferDocInfo
                           ? isThai
-                            ? "กำลังบันทึก..."
-                            : "Saving..."
-                          : isThai
-                          ? "บันทึก"
-                          : "Save"}
+                            ? `เลขใบโอนย้าย "${duplicateTransferDocInfo.transferDocNo}" ถูกใช้รับเข้าแล้ว (${duplicateTransferDocInfo.code} ที่ ${duplicateTransferDocInfo.location}${duplicateTransferDocInfo.timestamp ? ` • ${duplicateTransferDocInfo.timestamp}` : ""}) — ห้ามทำรายการซ้ำ`
+                            : `Duplicate Transfer Doc "${duplicateTransferDocInfo.transferDocNo}" already used (${duplicateTransferDocInfo.code} at ${duplicateTransferDocInfo.location})`
+                          : transferDocError}
                       </span>
-                    </button>
-                  </div>
+                    </div>
+                  )}
                 </div>
               ) : inboundCategory === "external" ? (
                 /* SAP Fiori Form Row for "รับภายนอก": Location, Batch, จำนวน (แผ่น), น้ำหนัก (KG), Vendor + บันทึก */
@@ -4511,11 +4817,81 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                   </div>
                 </div>
               ) : (
-                /* SAP Fiori Single-Row Form for "รับภายใน Bundle": Location → BAHCH HU → จำนวน (แผ่น) → น้ำหนัก (KG) + บันทึก */
+                /* SAP Fiori Single-Row Form for "รับภายใน Bundle": ใบโอนย้าย → Location → BAHCH HU → จำนวน (แผ่น) → น้ำหนัก (KG) + บันทึก */
                 <div className="space-y-1.5">
-                  <div className="grid grid-cols-12 lg:grid-cols-[minmax(170px,1.2fr)_minmax(215px,1.6fr)_minmax(94px,0.75fr)_minmax(110px,0.85fr)_auto] gap-1.5 sm:gap-2.5 items-end">
+                  <div className="grid grid-cols-12 lg:grid-cols-[minmax(145px,1fr)_minmax(165px,1.1fr)_minmax(205px,1.4fr)_minmax(86px,0.65fr)_minmax(100px,0.75fr)_auto] gap-1.5 sm:gap-2.5 items-end">
+                    {/* 0. เลขใบโอนย้าย (บังคับกรอก & ห้ามซ้ำ) */}
+                    <div className="col-span-12 sm:col-span-4 lg:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
+                      <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px]`}>
+                        <ClipboardList size={11} className="text-[#b45309] dark:text-amber-400 shrink-0" />
+                        <span>
+                          {isThai ? "เลขใบโอนย้าย" : "Transfer Doc No."}{" "}
+                          <span className="text-[#bb0000] dark:text-rose-400">*</span>
+                        </span>
+                      </label>
+                      <div className="relative flex items-center">
+                        <input
+                          ref={transferDocInputRef}
+                          type="text"
+                          required
+                          aria-invalid={Boolean(duplicateTransferDocInfo || transferDocError)}
+                          value={transferDocInput}
+                          onChange={(e) => {
+                            setTransferDocInput(e.target.value.toUpperCase());
+                            if (transferDocError) setTransferDocError("");
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              if (!normalizedTransferDocInput) {
+                                setTransferDocError(
+                                  isThai ? "กรุณากรอกเลขใบโอนย้าย" : "Required"
+                                );
+                                playBeep("warning");
+                                return;
+                              }
+                              if (duplicateTransferDocInfo) {
+                                playBeep("error");
+                                showToast(
+                                  isThai
+                                    ? `เลขใบโอนย้าย "${duplicateTransferDocInfo.transferDocNo}" ถูกใช้ไปแล้ว ห้ามทำรายการซ้ำ`
+                                    : `Duplicate Transfer Doc "${duplicateTransferDocInfo.transferDocNo}"`,
+                                  "error"
+                                );
+                                return;
+                              }
+                              if (!inboundLocation.trim()) {
+                                locationInputRef.current?.focus();
+                              } else {
+                                focusBarcodeInput();
+                              }
+                            }
+                          }}
+                          placeholder={isThai ? "กรอกเลขใบโอนย้าย *" : "Transfer doc *"}
+                          className={`${FIORI_CONTROL_INPUT} !h-[28px] sm:!h-[30px] w-full pl-2.5 pr-6 font-mono font-semibold uppercase ${
+                            duplicateTransferDocInfo || transferDocError
+                              ? "!border-[#bb0000] !ring-1 !ring-[#bb0000]/25 !text-[#bb0000] dark:!border-rose-500 dark:!text-rose-300"
+                              : ""
+                          }`}
+                        />
+                        {transferDocInput && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTransferDocInput("");
+                              setTransferDocError("");
+                              transferDocInputRef.current?.focus();
+                            }}
+                            className="absolute right-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
                     {/* 1. Location + สแกน */}
-                    <div className="col-span-12 sm:col-span-5 lg:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
+                    <div className="col-span-12 sm:col-span-8 lg:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
                       <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px]`}>
                         <MapPin size={11} className="text-[#087eaf] dark:text-[#38bdf8] shrink-0" />
                         <span>Location</span>
@@ -4572,7 +4948,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     </div>
 
                     {/* 2. BAHCH HU + สแกน HU */}
-                    <div className="col-span-12 sm:col-span-7 lg:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
+                    <div className="col-span-12 sm:col-span-6 lg:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
                       <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px]`}>
                         <Barcode size={11} className="text-[#4338ca] dark:text-indigo-400 shrink-0" />
                         <span>BAHCH HU</span>
@@ -4630,7 +5006,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     </div>
 
                     {/* 3. จำนวน (แผ่น) */}
-                    <div className="col-span-4 lg:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
+                    <div className="col-span-4 sm:col-span-2 lg:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
                       <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px] truncate`}>
                         <span>
                           {isThai ? "จำนวน (แผ่น)" : "Quantity"}{" "}
@@ -4659,7 +5035,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     </div>
 
                     {/* 4. น้ำหนัก (KG) — คำนวณอัตโนมัติและคีย์ระบุเองได้ */}
-                    <div className="col-span-4 sm:col-span-5 lg:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
+                    <div className="col-span-4 sm:col-span-2 lg:col-span-1 space-y-0.5 sm:space-y-1 min-w-0">
                       <label className={`${FIORI_LABEL} !text-[10.5px] sm:!text-[11px] truncate`}>
                         <span>{isThai ? "น้ำหนัก (KG)" : "Weight (KG)"}</span>
                       </label>
@@ -4716,10 +5092,10 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     </div>
 
                     {/* ปุ่ม บันทึก */}
-                    <div className="col-span-4 sm:col-span-3 lg:col-span-1">
+                    <div className="col-span-4 sm:col-span-2 lg:col-span-1">
                       <button
                         type="submit"
-                        disabled={isInboundSaving}
+                        disabled={isInboundSaving || Boolean(duplicateTransferDocInfo)}
                         className={`${FIORI_BTN_BUNDLE} !h-[28px] sm:!h-[30px] !text-[11px] sm:!text-[11.5px] w-full lg:w-auto px-2.5 sm:px-3.5 whitespace-nowrap`}
                       >
                         <CheckCircle2 size={13} />
@@ -4735,6 +5111,19 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {(duplicateTransferDocInfo || transferDocError) && (
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#bb0000] dark:text-rose-400">
+                      <AlertTriangle size={12} className="shrink-0" />
+                      <span>
+                        {duplicateTransferDocInfo
+                          ? isThai
+                            ? `เลขใบโอนย้าย "${duplicateTransferDocInfo.transferDocNo}" ถูกใช้รับเข้าแล้ว (${duplicateTransferDocInfo.code} ที่ ${duplicateTransferDocInfo.location}${duplicateTransferDocInfo.timestamp ? ` • ${duplicateTransferDocInfo.timestamp}` : ""}) — ห้ามทำรายการซ้ำ`
+                            : `Duplicate Transfer Doc "${duplicateTransferDocInfo.transferDocNo}" already used (${duplicateTransferDocInfo.code} at ${duplicateTransferDocInfo.location})`
+                          : transferDocError}
+                      </span>
+                    </div>
+                  )}
 
                   {bundleQtyError && (
                     <p className="text-[11px] font-medium text-[#bb0000] dark:text-rose-400">
@@ -5303,6 +5692,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                       <thead>
                         <tr>
                           <th className="rm-col-left">{isThai ? "เครื่อง" : "Machine"}</th>
+                          <th className="rm-col-left">{isThai ? "ใบโอนย้าย" : "Transfer Doc"}</th>
                           <th className="rm-col-left">Location</th>
                           <th className="rm-col-left">Storage Location</th>
                           <th className="rm-col-left">Material No.</th>
@@ -5327,6 +5717,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               <span className="inline-block px-2 py-0.5 rounded-[4px] bg-emerald-500/15 text-[#107e3e] dark:text-emerald-300 font-mono font-bold text-[11px]">
                                 {r.machine}
                               </span>
+                            </td>
+                            <td className="rm-col-left font-mono font-semibold text-[#b45309] dark:text-amber-300 whitespace-nowrap">
+                              {r.transferDocNo || <span className="text-slate-400 font-normal">-</span>}
                             </td>
                             <td className="rm-col-left">
                               <span className="inline-block px-2 py-0.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/60 text-[#075985] dark:text-sky-300 font-mono font-bold text-[11px]">
@@ -5400,7 +5793,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         ))}
                         {totalItems === 0 && (
                           <tr>
-                            <td colSpan={16} className="rm-col-center py-8 text-[13px] text-slate-400">
+                            <td colSpan={17} className="rm-col-center py-8 text-[13px] text-slate-400">
                               {isThai ? "ไม่มีข้อมูล" : "No records"}
                             </td>
                           </tr>
@@ -5599,6 +5992,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                   <thead>
                     <tr>
                       <th className="rm-col-left">{isThai ? "เครื่อง" : "Machine"}</th>
+                      <th className="rm-col-left">{isThai ? "ใบโอนย้าย" : "Transfer Doc"}</th>
                       <th className="rm-col-left">Location</th>
                       <th className="rm-col-left">Batch</th>
                       <th className="rm-col-left">BAHCH HU</th>
@@ -5616,6 +6010,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                           <span className="inline-block px-2 py-0.5 rounded-[4px] bg-indigo-500/15 text-[#4338ca] dark:text-indigo-300 font-mono font-bold text-[11px]">
                             {r.machine}
                           </span>
+                        </td>
+                        <td className="rm-col-left font-mono font-semibold text-[#b45309] dark:text-amber-300 whitespace-nowrap">
+                          {r.transferDocNo || <span className="text-slate-400 font-normal">-</span>}
                         </td>
                         <td className="rm-col-left">
                           <span className="inline-block px-2 py-0.5 rounded-[4px] bg-[#edf7fb] dark:bg-sky-950/60 text-[#075985] dark:text-sky-300 font-mono font-bold text-[11px]">
@@ -5673,7 +6070,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                     ))}
                     {filteredInternalBundleRecords.length === 0 && (
                       <tr>
-                        <td colSpan={9} className="rm-col-center py-8 text-[13px] text-slate-400">
+                        <td colSpan={10} className="rm-col-center py-8 text-[13px] text-slate-400">
                           {isThai ? "ไม่มีข้อมูล" : "No records"}
                         </td>
                       </tr>
@@ -6558,23 +6955,21 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                       </span>
                     </button>
                   ))}
-                  {stockTableType === "batch" && (
-                    <button
-                      type="button"
-                      onClick={() => setStockCompareFilter("blocked")}
-                      className={`${
-                        stockCompareFilter === "blocked"
-                          ? "inline-flex items-center justify-center gap-1 rounded-[4px] border border-[#ea580c] bg-[#f97316] text-white font-semibold leading-none whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                          : stockCompareStatusCounts.blocked > 0
-                          ? "inline-flex items-center justify-center gap-1 rounded-[4px] border border-[#fdba74] bg-[#fff7ed] text-[#c2410c] hover:bg-[#ffedd5] dark:border-orange-700/80 dark:bg-orange-950/50 dark:text-orange-300 dark:hover:bg-orange-900/60 font-semibold leading-none whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                          : FIORI_BTN_COMPACT_SECONDARY
-                      } !h-[23px] sm:!h-[26px] !px-1.5 sm:!px-2 !text-[10px] sm:!text-[11px]`}
-                    >
-                      <span className="tabular-nums">
-                        Block ({stockCompareStatusCounts.blocked.toLocaleString()})
-                      </span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setStockCompareFilter("blocked")}
+                    className={`${
+                      stockCompareFilter === "blocked"
+                        ? "inline-flex items-center justify-center gap-1 rounded-[4px] border border-[#ea580c] bg-[#f97316] text-white font-semibold leading-none whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                        : stockCompareStatusCounts.blocked > 0
+                        ? "inline-flex items-center justify-center gap-1 rounded-[4px] border border-[#fdba74] bg-[#fff7ed] text-[#c2410c] hover:bg-[#ffedd5] dark:border-orange-700/80 dark:bg-orange-950/50 dark:text-orange-300 dark:hover:bg-orange-900/60 font-semibold leading-none whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                        : FIORI_BTN_COMPACT_SECONDARY
+                    } !h-[23px] sm:!h-[26px] !px-1.5 sm:!px-2 !text-[10px] sm:!text-[11px]`}
+                  >
+                    <span className="tabular-nums">
+                      Block ({stockCompareStatusCounts.blocked.toLocaleString()})
+                    </span>
+                  </button>
                 </div>
               </div>
 
@@ -6636,6 +7031,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                           </th>
                           <th className="rm-col-right bg-[#edf7fb] dark:bg-sky-950/50 text-[#107e3e] dark:text-emerald-300">
                             {isThai ? "น้ำหนัก (หน้างาน)" : "Stock Weight"}
+                          </th>
+                          <th className="rm-col-center bg-[#fff7ed] dark:bg-orange-950/45 text-[#c2410c] dark:text-orange-300 border-l border-[#d9e0e5] dark:border-[#1e3a5f]">
+                            BLOCK
                           </th>
                           <th className="rm-col-right bg-[#fef7ec] dark:bg-amber-950/40 text-[#92400e] dark:text-amber-300 border-l border-[#d9e0e5] dark:border-[#1e3a5f]">
                             {isThai ? "ผลต่าง (จำนวน)" : "Qty Diff"}
@@ -6809,6 +7207,75 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               )}
                             </td>
                             {(() => {
+                              const bQty = Number(r.blockedQty) || 0;
+                              const totalQ = Number(r.qtyNum) || 0;
+                              const normalQ = Math.max(0, Number((totalQ - bQty).toFixed(2)));
+                              const hasBlocked = Boolean(r.isBlocked && bQty > 0);
+                              return (
+                                <td className="rm-col-center bg-[#fffbf5] dark:bg-orange-950/15 border-l border-[#e5eaee] dark:border-[#1e3a5f] whitespace-nowrap">
+                                  <div className="inline-flex items-center justify-center gap-1">
+                                    {hasBlocked ? (
+                                      <span
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[3px] bg-[#ffedd5] dark:bg-orange-950/75 border border-[#fb923c] dark:border-orange-700 text-[#c2410c] dark:text-orange-300 font-mono font-bold text-[10.5px] tabular-nums"
+                                        title={
+                                          isThai
+                                            ? `ถูก BLOCK ${bQty.toLocaleString()} / ${totalQ.toLocaleString()} แผ่น (พร้อมจ่าย ${normalQ.toLocaleString()} แผ่น)${r.blockRemark ? ` • ${r.blockRemark}` : ""}`
+                                            : `Blocked ${bQty.toLocaleString()} / ${totalQ.toLocaleString()} pcs (${normalQ.toLocaleString()} available)`
+                                        }
+                                      >
+                                        {bQty.toLocaleString()}
+                                        {totalQ > 0 && bQty < totalQ - 0.0001 && (
+                                          <span className="text-[9.5px] font-normal opacity-80">
+                                            /{totalQ.toLocaleString()}
+                                          </span>
+                                        )}
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-400 font-mono text-[11px]">-</span>
+                                    )}
+                                    {r.recordId && (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={isSavingBlock && blockModalState?.recordId === r.recordId}
+                                          onClick={() => handleOpenBlockModal(r, "batch", "block")}
+                                          className="inline-flex h-[20px] items-center gap-0.5 px-1.5 rounded-[3px] border border-[#fdba74] bg-[#fff7ed] text-[#c2410c] hover:bg-[#f97316] hover:text-white hover:border-[#ea580c] dark:border-orange-700 dark:bg-orange-950/60 dark:text-orange-300 dark:hover:bg-orange-600 dark:hover:text-white text-[10px] font-semibold leading-none whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
+                                          title={
+                                            hasBlocked
+                                              ? isThai
+                                                ? `ปรับจำนวน BLOCK (${r.batch})`
+                                                : `Edit BLOCK qty (${r.batch})`
+                                              : isThai
+                                              ? `BLOCK ภายหลัง (${r.batch})`
+                                              : `Block stock (${r.batch})`
+                                          }
+                                        >
+                                          <Lock size={9.5} className="shrink-0" />
+                                          <span>{hasBlocked ? (isThai ? "แก้" : "Edit") : "BLOCK"}</span>
+                                        </button>
+                                        {hasBlocked && (
+                                          <button
+                                            type="button"
+                                            disabled={isSavingBlock && blockModalState?.recordId === r.recordId}
+                                            onClick={() => handleOpenBlockModal(r, "batch", "unblock")}
+                                            className="inline-flex h-[20px] items-center gap-0.5 px-1.5 rounded-[3px] border border-[#107e3e] bg-[#f1faf4] text-[#107e3e] hover:bg-[#107e3e] hover:text-white dark:border-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-600 dark:hover:text-white text-[10px] font-semibold leading-none whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
+                                            title={
+                                              isThai
+                                                ? `ปลด BLOCK (${r.batch})`
+                                                : `Unblock (${r.batch})`
+                                            }
+                                          >
+                                            <Unlock size={9.5} className="shrink-0" />
+                                            <span>{isThai ? "ปลด" : "Free"}</span>
+                                          </button>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                </td>
+                              );
+                            })()}
+                            {(() => {
                               // กรณี Batch เดียวกันกระจายอยู่หลาย Location: แสดงผลต่างรวมที่แถวแรกที่มีค่า SAP เพื่อไม่นับซ้ำ
                               const isSplitContinuation =
                                 r.compareStatus === "matched" &&
@@ -6915,31 +7382,13 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                                 <div className="flex items-center gap-1.5 flex-wrap">
                                   <span className="inline-block px-1.5 py-0.5 rounded-[3px] bg-[#ffedd5] dark:bg-orange-950/70 border border-[#fb923c] dark:border-orange-700 text-[#c2410c] dark:text-orange-300 font-bold text-[10px] whitespace-nowrap">
                                     BLOCK
+                                    {(Number(r.blockedQty) || 0) > 0 &&
+                                      ` ${(Number(r.blockedQty) || 0).toLocaleString()}${
+                                        r.qtyNum > 0 && (Number(r.blockedQty) || 0) < r.qtyNum - 0.0001
+                                          ? `/${r.qtyNum.toLocaleString()}`
+                                          : ""
+                                      }`}
                                   </span>
-                                  {r.recordId && (
-                                    <button
-                                      type="button"
-                                      disabled={unblockingRecordId === r.recordId}
-                                      onClick={() => handleUnblockBatchStockRow(r)}
-                                      className="inline-flex h-[22px] items-center gap-1 px-2 rounded-[4px] border border-[#107e3e] bg-[#f1faf4] text-[#107e3e] hover:bg-[#107e3e] hover:text-white dark:border-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-600 dark:hover:text-white text-[10.5px] font-semibold leading-none whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
-                                      title={
-                                        isThai
-                                          ? `ปลด BLOCK รายการ Batch ${r.batch}`
-                                          : `Unblock Batch ${r.batch}`
-                                      }
-                                    >
-                                      <Unlock size={11} className="shrink-0" />
-                                      <span>
-                                        {unblockingRecordId === r.recordId
-                                          ? isThai
-                                            ? "กำลังปลด..."
-                                            : "Unblocking..."
-                                          : isThai
-                                          ? "ปลด BLOCK"
-                                          : "Unblock"}
-                                      </span>
-                                    </button>
-                                  )}
                                   {r.blockRemark && (
                                     <span className="text-[11px] text-[#c2410c] dark:text-orange-300">
                                       {r.blockRemark}
@@ -6962,7 +7411,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         {totalItems === 0 && (
                           <tr>
                             <td
-                              colSpan={22}
+                              colSpan={23}
                               className="rm-col-center py-8 text-[13px] text-slate-400"
                             >
                               {isThai ? "ไม่มีข้อมูล" : "No records"}
@@ -7092,6 +7541,9 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                           </th>
                           <th className="rm-col-right bg-[#edf7fb] dark:bg-sky-950/50 text-[#107e3e] dark:text-emerald-300">
                             {isThai ? "น้ำหนัก (หน้างาน)" : "Stock Weight"}
+                          </th>
+                          <th className="rm-col-center bg-[#fff7ed] dark:bg-orange-950/45 text-[#c2410c] dark:text-orange-300 border-l border-[#d9e0e5] dark:border-[#1e3a5f]">
+                            BLOCK
                           </th>
                           <th className="rm-col-right bg-[#fef7ec] dark:bg-amber-950/40 text-[#92400e] dark:text-amber-300 border-l border-[#d9e0e5] dark:border-[#1e3a5f]">
                             {isThai ? "ผลต่าง (จำนวน)" : "Qty Diff"}
@@ -7226,6 +7678,76 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                               )}
                             </td>
                             {(() => {
+                              const bQty = Number(r.blockedQty) || 0;
+                              const totalQ = Number(r.inboundQty) || 0;
+                              const normalQ = Math.max(0, Number((totalQ - bQty).toFixed(2)));
+                              const hasBlocked = Boolean(r.isBlocked && bQty > 0);
+                              const codeLabel = r.batchHu || r.batch;
+                              return (
+                                <td className="rm-col-center bg-[#fffbf5] dark:bg-orange-950/15 border-l border-[#e5eaee] dark:border-[#1e3a5f] whitespace-nowrap">
+                                  <div className="inline-flex items-center justify-center gap-1">
+                                    {hasBlocked ? (
+                                      <span
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[3px] bg-[#ffedd5] dark:bg-orange-950/75 border border-[#fb923c] dark:border-orange-700 text-[#c2410c] dark:text-orange-300 font-mono font-bold text-[10.5px] tabular-nums"
+                                        title={
+                                          isThai
+                                            ? `ถูก BLOCK ${bQty.toLocaleString()} / ${totalQ.toLocaleString()} แผ่น (พร้อมจ่าย ${normalQ.toLocaleString()} แผ่น)${r.blockRemark ? ` • ${r.blockRemark}` : ""}`
+                                            : `Blocked ${bQty.toLocaleString()} / ${totalQ.toLocaleString()} pcs (${normalQ.toLocaleString()} available)`
+                                        }
+                                      >
+                                        {bQty.toLocaleString()}
+                                        {totalQ > 0 && bQty < totalQ - 0.0001 && (
+                                          <span className="text-[9.5px] font-normal opacity-80">
+                                            /{totalQ.toLocaleString()}
+                                          </span>
+                                        )}
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-400 font-mono text-[11px]">-</span>
+                                    )}
+                                    {r.recordId && (
+                                      <div className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          disabled={isSavingBlock && blockModalState?.recordId === r.recordId}
+                                          onClick={() => handleOpenBlockModal(r, "bundle", "block")}
+                                          className="inline-flex h-[20px] items-center gap-0.5 px-1.5 rounded-[3px] border border-[#fdba74] bg-[#fff7ed] text-[#c2410c] hover:bg-[#f97316] hover:text-white hover:border-[#ea580c] dark:border-orange-700 dark:bg-orange-950/60 dark:text-orange-300 dark:hover:bg-orange-600 dark:hover:text-white text-[10px] font-semibold leading-none whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
+                                          title={
+                                            hasBlocked
+                                              ? isThai
+                                                ? `ปรับจำนวน BLOCK (${codeLabel})`
+                                                : `Edit BLOCK qty (${codeLabel})`
+                                              : isThai
+                                              ? `BLOCK ภายหลัง (${codeLabel})`
+                                              : `Block stock (${codeLabel})`
+                                          }
+                                        >
+                                          <Lock size={9.5} className="shrink-0" />
+                                          <span>{hasBlocked ? (isThai ? "แก้" : "Edit") : "BLOCK"}</span>
+                                        </button>
+                                        {hasBlocked && (
+                                          <button
+                                            type="button"
+                                            disabled={isSavingBlock && blockModalState?.recordId === r.recordId}
+                                            onClick={() => handleOpenBlockModal(r, "bundle", "unblock")}
+                                            className="inline-flex h-[20px] items-center gap-0.5 px-1.5 rounded-[3px] border border-[#107e3e] bg-[#f1faf4] text-[#107e3e] hover:bg-[#107e3e] hover:text-white dark:border-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-600 dark:hover:text-white text-[10px] font-semibold leading-none whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
+                                            title={
+                                              isThai
+                                                ? `ปลด BLOCK (${codeLabel})`
+                                                : `Unblock (${codeLabel})`
+                                            }
+                                          >
+                                            <Unlock size={9.5} className="shrink-0" />
+                                            <span>{isThai ? "ปลด" : "Free"}</span>
+                                          </button>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+                                </td>
+                              );
+                            })()}
+                            {(() => {
                               const diffQty = Number(
                                 ((r.scannedQtyNum ?? 0) - (r.sapQtyNum ?? 0)).toFixed(2)
                               );
@@ -7327,7 +7849,7 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
                         {totalItems === 0 && (
                           <tr>
                             <td
-                              colSpan={17}
+                              colSpan={18}
                               className="rm-col-center py-8 text-[13px] text-slate-400"
                             >
                               {isThai ? "ไม่มีข้อมูล" : "No records"}
@@ -8210,6 +8732,250 @@ export const RmSheetManagement: React.FC<RmSheetManagementProps> = ({
           </div>
         </div>
       )}
+
+      {/* =====================================================================
+          SAP Fiori Post-Inbound BLOCK / Unblock Quantity Modal
+         ===================================================================== */}
+      {blockModalState &&
+        (() => {
+          const isBlockMode = blockModalState.mode === "block";
+          const maxQty = isBlockMode
+            ? blockModalState.totalQty
+            : blockModalState.currentBlockedQty > 0
+            ? blockModalState.currentBlockedQty
+            : blockModalState.totalQty;
+          const parsedInput = Math.max(
+            0,
+            Number((parseFloat(blockQtyInput.replace(/,/g, "")) || 0).toFixed(2))
+          );
+          const isInvalid = parsedInput <= 0 || (maxQty > 0 && parsedInput > maxQty + 0.0001);
+          const previewBlocked = isBlockMode
+            ? isInvalid
+              ? blockModalState.currentBlockedQty
+              : Math.min(blockModalState.totalQty, parsedInput)
+            : isInvalid
+            ? blockModalState.currentBlockedQty
+            : Math.max(0, Number((blockModalState.currentBlockedQty - parsedInput).toFixed(2)));
+          const previewAvailable = Math.max(
+            0,
+            Number((blockModalState.totalQty - previewBlocked).toFixed(2))
+          );
+
+          return (
+            <div
+              className="fixed inset-0 z-[80] bg-slate-900/55 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-4"
+              onClick={(e) => {
+                if (e.target === e.currentTarget && !isSavingBlock) {
+                  setBlockModalState(null);
+                }
+              }}
+            >
+              <form
+                onSubmit={handleSubmitBlockModal}
+                className="w-full max-w-md rounded-[8px] border border-[#d9e0e5] dark:border-[#1e3a5f] bg-white dark:bg-[#111e38] shadow-[0_16px_40px_rgba(15,23,42,0.28)] overflow-hidden"
+              >
+                {/* Header */}
+                <div
+                  className={`px-4 py-2.5 border-b flex items-center justify-between gap-2 ${
+                    isBlockMode
+                      ? "bg-[#fff7ed] dark:bg-orange-950/50 border-[#fed7aa] dark:border-orange-800/70"
+                      : "bg-[#f1faf4] dark:bg-emerald-950/45 border-[#bbf7d0] dark:border-emerald-800/70"
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {isBlockMode ? (
+                      <Lock size={15} className="text-[#ea580c] dark:text-orange-400 shrink-0" />
+                    ) : (
+                      <Unlock size={15} className="text-[#107e3e] dark:text-emerald-400 shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <h3 className="text-[13.5px] font-bold text-[#1d2d3e] dark:text-white leading-tight truncate">
+                        {isBlockMode
+                          ? isThai
+                            ? `บันทึก BLOCK ภายหลัง (${blockModalState.kind === "bundle" ? "Bundle" : "Batch"})`
+                            : `Set BLOCK Qty (${blockModalState.kind === "bundle" ? "Bundle" : "Batch"})`
+                          : isThai
+                          ? `ปลด BLOCK (${blockModalState.kind === "bundle" ? "Bundle" : "Batch"})`
+                          : `Release BLOCK Qty`}
+                      </h3>
+                      <p className="text-[11px] text-[#556b82] dark:text-slate-300 font-mono truncate">
+                        {blockModalState.code}
+                        {blockModalState.location && blockModalState.location !== "-"
+                          ? ` · ${blockModalState.location}`
+                          : ""}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSavingBlock}
+                    onClick={() => setBlockModalState(null)}
+                    className="p-1 rounded-[4px] text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-black/5 cursor-pointer disabled:opacity-40"
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+
+                {/* Body */}
+                <div className="p-4 space-y-3">
+                  {/* Current Stock Summary Strip */}
+                  <div className="grid grid-cols-3 rounded-[6px] border border-[#d9e0e5] dark:border-[#1e3a5f] divide-x divide-[#e5eaee] dark:divide-[#1e3a5f] overflow-hidden text-center">
+                    <div className="py-2 px-2 bg-[#f8fafc] dark:bg-[#0d1b33]">
+                      <div className="text-[10px] font-semibold text-[#556b82] dark:text-slate-400">
+                        {isThai ? "สต๊อกรวม" : "Total"}
+                      </div>
+                      <div className="text-[14px] font-mono font-bold text-[#1d2d3e] dark:text-white tabular-nums">
+                        {blockModalState.totalQty.toLocaleString()}
+                      </div>
+                    </div>
+                    <div className="py-2 px-2 bg-[#fff7ed] dark:bg-orange-950/30">
+                      <div className="text-[10px] font-semibold text-[#c2410c] dark:text-orange-300">
+                        {isThai ? "BLOCK หลังบันทึก" : "Blocked After"}
+                      </div>
+                      <div className="text-[14px] font-mono font-bold text-[#c2410c] dark:text-orange-400 tabular-nums">
+                        {previewBlocked.toLocaleString()}
+                      </div>
+                    </div>
+                    <div className="py-2 px-2 bg-[#f1faf4] dark:bg-emerald-950/25">
+                      <div className="text-[10px] font-semibold text-[#107e3e] dark:text-emerald-300">
+                        {isThai ? "พร้อมจ่ายออก" : "Issuable"}
+                      </div>
+                      <div className="text-[14px] font-mono font-bold text-[#107e3e] dark:text-emerald-400 tabular-nums">
+                        {previewAvailable.toLocaleString()}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Quantity Input */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11.5px] font-semibold text-[#32363a] dark:text-slate-200">
+                        {isBlockMode
+                          ? isThai
+                            ? `จำนวนที่ต้องการ BLOCK (แผ่น) *`
+                            : `Quantity to BLOCK (pcs) *`
+                          : isThai
+                          ? `จำนวนที่ต้องการปลด BLOCK (แผ่น) *`
+                          : `Quantity to Unblock (pcs) *`}
+                      </label>
+                      {maxQty > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setBlockQtyInput(String(maxQty))}
+                          className="text-[10.5px] font-bold text-[#087eaf] dark:text-[#38bdf8] hover:underline cursor-pointer"
+                        >
+                          {isThai
+                            ? `ทั้งหมด (${maxQty.toLocaleString()})`
+                            : `All (${maxQty.toLocaleString()})`}
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      step="any"
+                      min="0"
+                      max={maxQty > 0 ? maxQty : undefined}
+                      value={blockQtyInput}
+                      onChange={(e) => setBlockQtyInput(e.target.value)}
+                      autoFocus
+                      placeholder={
+                        isThai
+                          ? `ระบุ 1 - ${maxQty.toLocaleString()}`
+                          : `Enter 1 - ${maxQty.toLocaleString()}`
+                      }
+                      className={`w-full h-[36px] px-3 rounded-[4px] border bg-white dark:bg-[#041029] font-mono text-[14px] font-bold text-right text-[#1d2d3e] dark:text-white focus:outline-none ${
+                        isInvalid && blockQtyInput !== ""
+                          ? "border-rose-500 focus:border-rose-500"
+                          : isBlockMode
+                          ? "border-[#fdba74] focus:border-[#ea580c] dark:border-orange-700"
+                          : "border-[#86efac] focus:border-[#107e3e] dark:border-emerald-700"
+                      }`}
+                    />
+                    {isInvalid && blockQtyInput !== "" && (
+                      <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                        {isThai
+                          ? `กรุณาระบุจำนวนระหว่าง 1 ถึง ${maxQty.toLocaleString()} แผ่น`
+                          : `Enter a value between 1 and ${maxQty.toLocaleString()}`}
+                      </p>
+                    )}
+                    {isBlockMode && blockModalState.currentBlockedQty > 0 && (
+                      <p className="text-[10.5px] text-[#556b82] dark:text-slate-400">
+                        {isThai
+                          ? `จำนวน BLOCK เดิม: ${blockModalState.currentBlockedQty.toLocaleString()} แผ่น (ระบุยอดรวมที่ต้องการให้ BLOCK)`
+                          : `Current blocked: ${blockModalState.currentBlockedQty.toLocaleString()} pcs (enter total blocked qty)`}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Remark Input */}
+                  <div className="space-y-1">
+                    <label className="text-[11.5px] font-semibold text-[#32363a] dark:text-slate-200">
+                      {isBlockMode
+                        ? isThai
+                          ? "สาเหตุ / หมายเหตุ BLOCK (ไม่บังคับ)"
+                          : "Block Reason / Remark (optional)"
+                        : isThai
+                        ? "เหตุผลการปลด BLOCK (ไม่บังคับ)"
+                        : "Unblock Reason (optional)"}
+                    </label>
+                    <input
+                      type="text"
+                      value={blockRemarkInput}
+                      onChange={(e) => setBlockRemarkInput(e.target.value)}
+                      placeholder={
+                        isBlockMode
+                          ? isThai
+                            ? "เช่น ผิวมีรอย 2 แผ่น รอตรวจสอบ QC..."
+                            : "e.g. Surface scratch pending QC..."
+                          : isThai
+                          ? "เช่น QC ผ่านแล้ว พร้อมจ่ายออก..."
+                          : "e.g. Passed QC inspection..."
+                      }
+                      className="w-full h-[32px] px-2.5 rounded-[4px] border border-[#b9c9d2] dark:border-[#1e3a5f] bg-white dark:bg-[#041029] text-[12px] text-[#1d2d3e] dark:text-slate-100 placeholder-slate-400 focus:border-[#087eaf] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Footer */}
+                <div className="px-4 py-2.5 border-t border-[#e5eaee] dark:border-[#1e3a5f] bg-[#f5f7f9] dark:bg-[#0c1930]/80 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={isSavingBlock}
+                    onClick={() => setBlockModalState(null)}
+                    className={FIORI_BTN_SECONDARY}
+                  >
+                    {isThai ? "ยกเลิก" : "Cancel"}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isInvalid || isSavingBlock}
+                    className={`inline-flex h-[32px] items-center justify-center gap-1.5 rounded-[4px] border px-3 text-[12px] font-semibold leading-none whitespace-nowrap cursor-pointer transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                      isBlockMode
+                        ? "border-[#ea580c] bg-[#f97316] text-white hover:bg-[#ea580c]"
+                        : "border-[#107e3e] bg-[#107e3e] text-white hover:bg-[#0b5e2e]"
+                    }`}
+                  >
+                    {isBlockMode ? <Lock size={13} /> : <Unlock size={13} />}
+                    <span>
+                      {isSavingBlock
+                        ? isThai
+                          ? "กำลังบันทึก..."
+                          : "Saving..."
+                        : isBlockMode
+                        ? isThai
+                          ? "ยืนยัน BLOCK"
+                          : "Confirm BLOCK"
+                        : isThai
+                        ? "ยืนยันปลด BLOCK"
+                        : "Confirm Unblock"}
+                    </span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          );
+        })()}
     </div>
   );
 };

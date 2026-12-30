@@ -96,6 +96,7 @@ export interface Rm3DStackItem {
   heightMm: number;
   description: string;
   isBlocked: boolean;
+  blockedQty?: number;
   blockRemark?: string;
 }
 
@@ -784,15 +785,26 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
       rec?: RmStockRecord,
       rowBlocked?: boolean,
       rowConditionText?: string,
-      rowRemark?: string
-    ): { isBlocked: boolean; blockRemark?: string } => {
+      rowRemark?: string,
+      rowQty?: number
+    ): { isBlocked: boolean; blockedQty: number; blockRemark?: string } => {
       const condText = String(rowConditionText || rec?.conditionText || "").trim();
       const isBlocked = Boolean(
         rowBlocked || rec?.isBlocked || (condText && /\bblock/i.test(condText))
       );
+      const total = Math.max(0, Number(rowQty ?? rec?.inboundQty) || 0);
+      const rawBlk = Number(rec?.blockedQty);
+      const blockedQty = isBlocked
+        ? Number.isFinite(rawBlk) && rawBlk > 0
+          ? total > 0
+            ? Math.min(total, Number(rawBlk.toFixed(2)))
+            : Number(rawBlk.toFixed(2))
+          : total
+        : 0;
       const remarkText = String(rowRemark || rec?.remark || "").trim();
       return {
         isBlocked,
+        blockedQty,
         blockRemark: remarkText || (isBlocked && condText ? condText : undefined),
       };
     };
@@ -823,7 +835,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
         linkedStock,
         row.isBlocked,
         row.conditionText,
-        row.remark
+        row.remark,
+        Number(row.qtyNum) || 0
       );
       const thicknessMm =
         parseFloat(String(row.certThickness || "0").replace(/,/g, "")) || 0;
@@ -844,6 +857,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
         heightMm,
         description: row.description || "-",
         isBlocked: blockedInfo.isBlocked,
+        blockedQty: blockedInfo.blockedQty,
         blockRemark: blockedInfo.blockRemark,
       });
       itemsBySlot.set(parsed.canonical, list);
@@ -877,7 +891,8 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
         linkedStock,
         row.isBlocked,
         row.conditionText,
-        row.remark
+        row.remark,
+        Number(row.inboundQty) || 0
       );
       const rawThicknessStr =
         row.thickness && row.thickness !== "-"
@@ -902,6 +917,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
         heightMm: Number(thicknessMm.toFixed(2)),
         description: row.description || "-",
         isBlocked: blockedInfo.isBlocked,
+        blockedQty: blockedInfo.blockedQty,
         blockRemark: blockedInfo.blockRemark,
       });
       itemsBySlot.set(parsed.canonical, list);
@@ -962,6 +978,7 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
         heightMm,
         description: rec.description || "-",
         isBlocked: blockedInfo.isBlocked,
+        blockedQty: blockedInfo.blockedQty,
         blockRemark: blockedInfo.blockRemark,
       });
       itemsBySlot.set(parsed.canonical, list);
@@ -3285,7 +3302,9 @@ export const RmWarehouse3DView: React.FC<RmWarehouse3DViewProps> = ({
                       </span>
                       {item.isBlocked && (
                         <span className="inline-flex items-center px-1.5 py-0.5 rounded-[3px] bg-[#f97316] text-white text-[9.5px] font-bold leading-none shrink-0">
-                          BLOCK
+                          {item.blockedQty && item.blockedQty > 0 && item.qty > 0 && item.blockedQty < item.qty
+                            ? `BLOCK ${item.blockedQty.toLocaleString()}/${item.qty.toLocaleString()}`
+                            : "BLOCK"}
                         </span>
                       )}
                     </div>
